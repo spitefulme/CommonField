@@ -43,9 +43,13 @@ class ActionsScan(g.Worker):
         payload = {'state': state, 'context': g.CONTEXT, 'description': description,
                    'target_url': os.environ['SCAN_RUN_URL']}
         self.github('statuses/'+run['head_sha'], payload)
-        observed = self.github('commits/'+run['head_sha']+'/statuses?per_page=100')
-        if not any(all(row.get(k) == v for k, v in payload.items()) for row in observed):
-            raise g.Reject('status_readback_failed')
+        for attempt in range(10):
+            observed = self.github('commits/'+run['head_sha']+'/statuses?per_page=100')
+            if any(all(row.get(k) == v for k, v in payload.items()) for row in observed):
+                return
+            if attempt < 9:
+                g.time.sleep(1)
+        raise g.Reject('status_readback_failed')
 
     def candidate(self, run, root):
         sha = run['head_sha']
@@ -94,14 +98,22 @@ class ActionsScan(g.Worker):
         try:
             return self.analyze(run)
         except Exception:
-            self.publish_status(run, 'error', 'Sonar infrastructure/validation error; see workflow diagnostics')
+            try:
+                self.publish_status(run, 'error', 'Sonar infrastructure/validation error; see workflow diagnostics')
+            except Exception as status_error:
+                g.diagnostic(self.root/'diagnostics', 'error_status', status_error, 'uncertain', self.context)
             raise
 
     def analyze(self, run):
         if not self.token:
             raise g.Reject('sonar_credential_missing')
         self.phase = 'ci_phases'
-        if not self.phases(run):
+        for attempt in range(60):
+            if self.phases(run):
+                break
+            if attempt < 59:
+                g.time.sleep(3)
+        else:
             raise g.Reject('ci_phases_invalid')
         artifact = self.artifact(run, run['head_sha'])
         with tempfile.TemporaryDirectory(prefix='scan-', dir=self.root) as directory:
