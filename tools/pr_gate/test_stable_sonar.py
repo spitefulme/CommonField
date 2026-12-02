@@ -13,6 +13,30 @@ assert gate is not None
 
 
 class StableScanTests(unittest.TestCase):
+    def test_new_canvas_review_is_exact_issue_evidence_not_a_future_scanner_exemption(self):
+        record_path = pathlib.Path(gate.__file__).parents[2]/'docs/reviews/canvas-accessibility-review.json'
+        self.assertTrue(record_path.exists(), 'explicit reviewer decision record missing')
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record['reviewed_candidate'], 'd8ec442a0ab035d27c4224d778f9e2d1e10b2b5d')
+        reviewed_hash = 'f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2'
+        self.assertEqual(record['source_sha256'], reviewed_hash)
+        self.assertEqual(record['project'], 'commonfield-review')
+        self.assertEqual(record['source_path'], 'src/web/main.tsx')
+        self.assertEqual(record['automation_scope'], 'none; one-shot exact-issue dispositions only')
+        self.assertEqual({(row['key'], row['rule'], row['line']) for row in record['dispositions']}, {
+            ('fd42f47f-c79b-4a23-bfd9-fb578aead485', 'typescript:S6847', 1436),
+            ('63e41da8-40bd-48a9-8439-2341436b30ea', 'typescript:S6845', 1441),
+        })
+        self.assertEqual(len(record['dispositions']), 2)
+        for issue in record['dispositions']:
+            self.assertEqual(issue['component'], 'commonfield-review:src/web/main.tsx')
+            self.assertEqual(issue['source_sha256'], reviewed_hash)
+            self.assertEqual((issue['status'], issue['resolution']), ('RESOLVED', 'FALSE-POSITIVE'))
+            self.assertIn('https://www.w3.org/TR/wai-aria-1.2/#application', issue['rationale'])
+        # A manual reviewer decision must not silently become an automatic rule exception.
+        self.assertNotEqual(gate.CANVAS_SHA256, reviewed_hash)
+        self.assertNotIn('canvas-accessibility-review.json', pathlib.Path(gate.__file__).read_text())
+
     def test_legacy_polling_entrypoint_is_retired_before_credentials(self):
         from unittest.mock import patch
         with patch.object(gate.sys, 'argv', ['gate.py', '--config', '/does-not-exist', '--state-dir', '/does-not-exist']):
@@ -62,6 +86,53 @@ class HandoffTests(unittest.TestCase):
                 run[field] = value
                 with self.assertRaises(module.g.Reject):
                     module.project_for(run)
+
+    def test_status_readback_retries_eventually_consistent_github_reads(self):
+        from unittest.mock import patch
+        module = self.module()
+        worker = object.__new__(module.ActionsScan)
+        payloads = []
+        reads = []
+        def github(endpoint, payload=None):
+            if payload is not None:
+                payloads.append(payload)
+                return {}
+            reads.append(endpoint)
+            return [] if len(reads) == 1 else payloads
+        worker.github = github
+        with patch.dict(module.os.environ, {'SCAN_RUN_URL': 'https://example.invalid/run'}), patch.object(module.g.time, 'sleep'):
+            worker.publish_status(self.run_record(), 'pending', 'Waiting')
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(len(reads), 2)
+
+    def test_authenticated_ci_phases_retry_partial_api_reads_without_waiving_them(self):
+        from unittest.mock import patch
+        module = self.module()
+        worker = object.__new__(module.ActionsScan)
+        worker.token = 'synthetic-test-only'
+        phases = iter([False, True])
+        worker.phases = lambda run: next(phases)
+        def artifact(*args):
+            raise module.g.Reject('past_phases')
+        worker.artifact = artifact
+        with patch.object(module.g.time, 'sleep'), self.assertRaisesRegex(module.g.Reject, '^past_phases$'):
+            worker.analyze(self.run_record())
+
+    def test_status_error_does_not_hide_original_scan_diagnostic(self):
+        module = self.module()
+        worker = object.__new__(module.ActionsScan)
+        worker.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        worker.phase = 'test'
+        worker.context = {}
+        worker.prepare = lambda event: self.run_record()
+        def analyze(run):
+            raise module.g.Reject('original_scan_failure')
+        def publish(*args):
+            raise module.g.Reject('status_readback_failed')
+        worker.analyze = analyze
+        worker.publish_status = publish
+        with self.assertRaisesRegex(module.g.Reject, '^original_scan_failure$'):
+            worker.execute({})
 
     def test_pending_can_invalidate_an_old_status_before_scanner_or_tunnel_setup(self):
         from unittest.mock import patch
