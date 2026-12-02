@@ -88,6 +88,37 @@ the WAI-ARIA rationale, performs and reads back `FALSE-POSITIVE` / `RESOLVED`, t
 reads actual server metrics. No rule, exclusion, threshold, raw metric or other
 finding is suppressed. Changed source revokes automatic approval.
 
+### Explicit compound-canvas reviewer decision
+
+After separately reviewing the current compound editor, the user explicitly
+approved a narrow false-positive review instead of redesigning its semantics.
+The [immutable decision record](reviews/canvas-accessibility-review.json) binds
+that review to candidate `d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d`, the entire
+`src/web/main.tsx` SHA-256
+`f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2`, and exactly:
+
+| Review-project issue | Rule | Line | Verified disposition |
+| --- | --- | --- | --- |
+| `fd42f47f-c79b-4a23-bfd9-fb578aead485` | `typescript:S6847` | 1436 | RESOLVED / FALSE-POSITIVE |
+| `63e41da8-40bd-48a9-8439-2341436b30ea` | `typescript:S6845` | 1441 | RESOLVED / FALSE-POSITIVE |
+
+WAI-ARIA's `application` role explicitly covers focusable custom spatial editors
+without a corresponding widget role; its slide-editor example matches this
+keyboard/gesture model. The widget-superclass heuristic misclassifies this
+compound application container. It is named/described, preserves Tab entry and
+handles arrow-key pan only on the container itself, not native child editors.
+Using button/grid/toolbar instead would impose an incorrect interaction contract.
+This is a reviewed issue decision, not vendor acknowledgment or a claim of full
+assistive-technology conformance.
+
+The operator checked the exact Git source, server source, analysis revision,
+issue ID/component/rule/line, rationale-comment readback and transition readback.
+Only those two server issues were transitioned. No scanner exemption, rule,
+threshold, exclusion, baseline or application JSX changed. This record is **not**
+loaded as scanner policy and does not authorize automatic classification of new
+issues or future source drift. Sonar's normal issue-tracking persistence is not a
+fresh reviewer approval; changed/new findings require their own review.
+
 ## Operations and enforcement
 
 See [operator instructions](../tools/pr_gate/OPERATIONS.md) for one-time settings,

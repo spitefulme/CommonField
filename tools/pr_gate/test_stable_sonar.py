@@ -13,6 +13,30 @@ assert gate is not None
 
 
 class StableScanTests(unittest.TestCase):
+    def test_new_canvas_review_is_exact_issue_evidence_not_a_future_scanner_exemption(self):
+        record_path = pathlib.Path(gate.__file__).parents[2]/'docs/reviews/canvas-accessibility-review.json'
+        self.assertTrue(record_path.exists(), 'explicit reviewer decision record missing')
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record['reviewed_candidate'], 'd8ec442a0ab035d27c4224d778f9e2d1e10b2b5d')
+        reviewed_hash = 'f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2'
+        self.assertEqual(record['source_sha256'], reviewed_hash)
+        self.assertEqual(record['project'], 'commonfield-review')
+        self.assertEqual(record['source_path'], 'src/web/main.tsx')
+        self.assertEqual(record['automation_scope'], 'none; one-shot exact-issue dispositions only')
+        self.assertEqual({(row['key'], row['rule'], row['line']) for row in record['dispositions']}, {
+            ('fd42f47f-c79b-4a23-bfd9-fb578aead485', 'typescript:S6847', 1436),
+            ('63e41da8-40bd-48a9-8439-2341436b30ea', 'typescript:S6845', 1441),
+        })
+        self.assertEqual(len(record['dispositions']), 2)
+        for issue in record['dispositions']:
+            self.assertEqual(issue['component'], 'commonfield-review:src/web/main.tsx')
+            self.assertEqual(issue['source_sha256'], reviewed_hash)
+            self.assertEqual((issue['status'], issue['resolution']), ('RESOLVED', 'FALSE-POSITIVE'))
+            self.assertIn('https://www.w3.org/TR/wai-aria-1.2/#application', issue['rationale'])
+        # A manual reviewer decision must not silently become an automatic rule exception.
+        self.assertNotEqual(gate.CANVAS_SHA256, reviewed_hash)
+        self.assertNotIn('canvas-accessibility-review.json', pathlib.Path(gate.__file__).read_text())
+
     def test_legacy_polling_entrypoint_is_retired_before_credentials(self):
         from unittest.mock import patch
         with patch.object(gate.sys, 'argv', ['gate.py', '--config', '/does-not-exist', '--state-dir', '/does-not-exist']):

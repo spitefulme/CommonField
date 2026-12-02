@@ -1,0 +1,56 @@
+{
+  "authorization": "User explicitly approved a narrowly documented false-positive review for exactly these two findings rather than redesigning the editor.",
+  "mode": "one-shot exact-issue review; no scanner policy or future-source approval change",
+  "repository": "spitefulme/CommonField",
+  "reviewed_candidate": "d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d",
+  "project": "commonfield-review",
+  "analysis_id": "9afc0cfd-13f5-409d-91fa-5458bfb30b9f",
+  "source_path": "src/web/main.tsx",
+  "source_sha256": "f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2",
+  "server_raw_sha256": "c29cb4b81b319a5e446fad4fbd5ac975290d4933a5d47943b36ed4ce49bff687",
+  "server_raw_comparison": "exact Git bytes plus one API-appended LF; no other normalization",
+  "dispositions": [
+    {
+      "key": "fd42f47f-c79b-4a23-bfd9-fb578aead485",
+      "rule": "typescript:S6847",
+      "component": "commonfield-review:src/web/main.tsx",
+      "line": 1436,
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "before": {
+        "status": "OPEN",
+        "resolution": ""
+      },
+      "source_sha256": "f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2",
+      "sha": "d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d",
+      "analysis_id": "9afc0cfd-13f5-409d-91fa-5458bfb30b9f",
+      "rationale": "Explicit user-approved narrow false-positive review for exactly these two compound Spatial board canvas findings, not a rule exemption or future-source approval. Reviewed candidate spitefulme/CommonField PR4 d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d, analysis 9afc0cfd-13f5-409d-91fa-5458bfb30b9f, file src/web/main.tsx SHA-256 f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2. Approved issue identities: fd42f47f-c79b-4a23-bfd9-fb578aead485 typescript:S6847 line1436; 63e41da8-40bd-48a9-8439-2341436b30ea typescript:S6845 line1441, component commonfield-review:src/web/main.tsx. WAI-ARIA1.2 application (https://www.w3.org/TR/wai-aria-1.2/#application) explicitly supports focusable custom spatial keyboard/gesture editors without a corresponding widget role; its slide-editor example matches this interaction model. The named, described application container receives arrow-key panning only when event.target equals event.currentTarget; nested textareas/buttons keep native editing. tabIndex0 preserves sequential keyboard entry. The widget-superclass heuristic misclassifies application, whose superclass is structure. Changing to button/grid/toolbar would misrepresent semantics or require redesign. This is not vendor acknowledgment or full assistive-technology conformance. Only the two enumerated issue IDs on this exact reviewed full-file hash are authorized. No blanket suppression, rule disabling, threshold/baseline change, or automatic approval of source drift is authorized."
+    },
+    {
+      "key": "63e41da8-40bd-48a9-8439-2341436b30ea",
+      "rule": "typescript:S6845",
+      "component": "commonfield-review:src/web/main.tsx",
+      "line": 1441,
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "before": {
+        "status": "OPEN",
+        "resolution": ""
+      },
+      "source_sha256": "f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2",
+      "sha": "d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d",
+      "analysis_id": "9afc0cfd-13f5-409d-91fa-5458bfb30b9f",
+      "rationale": "Explicit user-approved narrow false-positive review for exactly these two compound Spatial board canvas findings, not a rule exemption or future-source approval. Reviewed candidate spitefulme/CommonField PR4 d8ec442a0ab035d27c4224d778f9e2d1e10b2b5d, analysis 9afc0cfd-13f5-409d-91fa-5458bfb30b9f, file src/web/main.tsx SHA-256 f9a073b62ef087924f93dc12a20a77588298fe217c79a09f512805e1809addd2. Approved issue identities: fd42f47f-c79b-4a23-bfd9-fb578aead485 typescript:S6847 line1436; 63e41da8-40bd-48a9-8439-2341436b30ea typescript:S6845 line1441, component commonfield-review:src/web/main.tsx. WAI-ARIA1.2 application (https://www.w3.org/TR/wai-aria-1.2/#application) explicitly supports focusable custom spatial keyboard/gesture editors without a corresponding widget role; its slide-editor example matches this interaction model. The named, described application container receives arrow-key panning only when event.target equals event.currentTarget; nested textareas/buttons keep native editing. tabIndex0 preserves sequential keyboard entry. The widget-superclass heuristic misclassifies application, whose superclass is structure. Changing to button/grid/toolbar would misrepresent semantics or require redesign. This is not vendor acknowledgment or full assistive-technology conformance. Only the two enumerated issue IDs on this exact reviewed full-file hash are authorized. No blanket suppression, rule disabling, threshold/baseline change, or automatic approval of source drift is authorized."
+    }
+  ],
+  "metrics_after": {
+    "coverage": "88.5",
+    "reliability_rating": "1.0",
+    "duplicated_lines_density": "0.5",
+    "security_rating": "1.0",
+    "violations": "0",
+    "security_hotspots": "0",
+    "sqale_rating": "1.0"
+  },
+  "automation_scope": "none; one-shot exact-issue dispositions only"
+}
