@@ -1,0 +1,80 @@
+name: SonarQube
+on:
+  workflow_run:
+    workflows: [PR quality]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+# Covers scan, CE wait, issue disposition, latest-metric reads and publication.
+# GitHub concurrency is repository-scoped, not a cross-repository host lock.
+concurrency:
+  group: commonfield-sonar
+  cancel-in-progress: false
+jobs:
+  sonar:
+    name: Trusted Sonar analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SCAN_EVIDENCE: ${{ runner.temp }}/sonar-evidence
+      SSH_SOCKET: ${{ runner.temp }}/sonar-ssh.sock
+    steps:
+      - name: Checkout trusted default-branch code only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Trusted scanner regression suite
+        run: python3 -m unittest discover -s tools/pr_gate -v
+      - name: Mark exact candidate pending before infrastructure setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 tools/pr_gate/actions_scan.py pending
+      - name: Build trusted scanner (never candidate Dockerfile)
+        id: scanner
+        run: |
+          docker build -t commonfield-scanner:trusted tools/pr_gate
+          echo "image=$(docker inspect commonfield-scanner:trusted --format '{{.Id}}')" >> "$GITHUB_OUTPUT"
+      - name: Open restricted private Sonar tunnel
+        env:
+          SONAR_SSH_KEY: ${{ secrets.SONAR_SSH_KEY }}
+          SONAR_SSH_KNOWN_HOSTS: ${{ secrets.SONAR_SSH_KNOWN_HOSTS }}
+          SONAR_SSH_HOST: ${{ vars.SONAR_SSH_HOST }}
+          SONAR_SSH_USER: ${{ vars.SONAR_SSH_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SONAR_SSH_KEY" && test -n "$SONAR_SSH_KNOWN_HOSTS"
+          test -n "$SONAR_SSH_HOST" && test -n "$SONAR_SSH_USER"
+          umask 077
+          printf '%s\n' "$SONAR_SSH_KEY" > "$RUNNER_TEMP/sonar-key"
+          printf '%s\n' "$SONAR_SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/sonar-known-hosts"
+          ssh -F /dev/null -M -S "$SSH_SOCKET" -fNT \
+            -i "$RUNNER_TEMP/sonar-key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sonar-known-hosts" \
+            -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            -L 127.0.0.1:19000:127.0.0.1:9000 "$SONAR_SSH_USER@$SONAR_SSH_HOST"
+          curl --fail --silent --show-error --max-time 15 http://127.0.0.1:19000/api/server/version
+      - name: Validate artifact, scan stable project and enforce exact analysis
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SCANNER_IMAGE: ${{ steps.scanner.outputs.image }}
+          SCAN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 tools/pr_gate/actions_scan.py
+      - name: Close tunnel and remove private credentials
+        if: always()
+        run: |
+          if test -S "$SSH_SOCKET"; then ssh -F /dev/null -S "$SSH_SOCKET" -O exit unused || true; fi
+          rm -f "$RUNNER_TEMP/sonar-key" "$RUNNER_TEMP/sonar-known-hosts"
+      - name: Retain exact analysis receipt and sanitized diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sonar-receipt-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/sonar-evidence
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Trusted whole-candidate gate. Install reviewed bytes, never execute from a PR."""
-import argparse
 import base64
 import datetime
 import decimal
-import fcntl
 import hashlib
 import io
 import json
@@ -566,14 +564,15 @@ class Worker:
         sha = pr['head']['sha']
         canvas = source/CANVAS_PATH
         source_hash = hashlib.sha256(canvas.read_bytes()).hexdigest() if canvas.is_file() else None
-        key = 'commonfield-pr-'+str(pr['number'])+'-'+sha+'-'+uuid.uuid4().hex[:10]
+        key = self.cfg.get('project_key', 'commonfield-review')
+        if key not in ('miro-clone-mvp', 'commonfield-review'):
+            raise Reject('unapproved_project_key')
         self.context = {'project': key, 'sha': sha, 'run_id': run['id']}
-        self.phase = 'project_create'
-        self.sonar('projects/create', {'project': key, 'name': 'Commonfield PR '+str(pr['number'])}, True)
+        self.phase = 'project_lookup'
         project = self.sonar('components/show', {'component': key})
         if project['component']['key'] != key:
             raise Reject('project_readback')
-        token_name = key+'-scan'
+        token_name = key+'-scan-'+uuid.uuid4().hex
         token = None
         try:
             self.phase = 'project_token'
@@ -591,8 +590,9 @@ class Worker:
             (source/'lcov.info').chmod(0o444)
             # The candidate contributes no properties, plugins, tsconfig, scripts or executables.
             props = {'sonar.host.url': self.cfg['sonar_url'], 'sonar.token': token,
-                     'sonar.projectKey': key, 'sonar.projectName': 'Commonfield',
-                     'sonar.projectVersion': sha, 'sonar.scm.revision': sha,
+                     'sonar.projectKey': key,
+                     'sonar.projectName': 'Commonfield' if key == 'miro-clone-mvp' else 'Commonfield (Review)',
+                     'sonar.scm.revision': sha,
                      'sonar.scm.disabled': 'true', 'sonar.projectBaseDir': '/candidate',
                      'sonar.sources': 'src', 'sonar.exclusions': '',
                      'sonar.javascript.lcov.reportPaths': '/candidate/lcov.info',
@@ -755,25 +755,8 @@ def main():
         except Exception as exc:
             diagnostic(pathlib.Path(sys.argv[2])/'diagnostics', 'ci_validation', exc, 'not_started')
             return 1
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--state-dir', required=True)
-    args = parser.parse_args()
-    root = pathlib.Path(args.state_dir).resolve()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
-    with (root/'worker.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0
-        try:
-            cfg = json.loads(pathlib.Path(args.config).read_text())
-            worker = Worker(cfg, root)
-            return 1 if worker.poll() else 0
-        except Exception as exc:
-            diagnostic(root/'diagnostics', 'worker', exc, 'uncertain')
-            return 1
+    print('Legacy polling is retired. Use the trusted SonarQube workflow_run pipeline.', file=sys.stderr)
+    return 2
 
 
 if __name__ == '__main__':
