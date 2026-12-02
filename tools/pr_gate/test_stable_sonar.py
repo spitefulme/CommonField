@@ -124,6 +124,8 @@ class HandoffTests(unittest.TestCase):
         path = pathlib.Path(gate.__file__).parents[2]/'.github/workflows/sonarqube-scan.yml'
         self.assertTrue(path.exists(), 'Sonar workflow missing')
         text = path.read_text()
+        self.assertNotIn('    env:\n      SCAN_EVIDENCE: ${{ runner.temp }}', text)
+        self.assertIn('SCAN_EVIDENCE=$RUNNER_TEMP/sonar-evidence', text)
         self.assertIn('workflow_run:', text)
         self.assertIn('group: commonfield-sonar', text)
         self.assertIn('cancel-in-progress: false', text)
