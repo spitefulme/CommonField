@@ -1,12 +1,14 @@
 name: PR quality
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 concurrency:
-  group: pr-quality-${{ github.event.pull_request.number }}
+  group: pr-quality-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   quality:
@@ -19,7 +21,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -53,14 +55,14 @@ jobs:
         run: pnpm lint
       - name: Bind coverage
         env:
-          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test -s coverage/lcov.info
           node --input-type=module -e 'import fs from "node:fs"; fs.writeFileSync("coverage/binding.json", JSON.stringify({sha:process.env.CANDIDATE_SHA,repository:process.env.GITHUB_REPOSITORY,run_id:process.env.GITHUB_RUN_ID}));'
       - name: Upload coverage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: coverage-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          name: coverage-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
           path: |
             coverage/lcov.info
             coverage/binding.json

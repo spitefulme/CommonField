@@ -545,6 +545,9 @@ class ClassificationTests(unittest.TestCase):
                     faults['edit'](state['issues'])
                 return {}
             if endpoint == 'components/show':
+                if state['key'] is None:
+                    # Provisioning is operator-owned; scan only looks up a stable key.
+                    sonar('projects/create', {'project': params['component']})
                 return {'component': {'key': state['key']}}
             if endpoint == 'user_tokens/generate':
                 return {'token': 'scanner-only-fixture', 'type': 'PROJECT_ANALYSIS_TOKEN'}

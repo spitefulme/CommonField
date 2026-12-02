@@ -1,81 +1,94 @@
-# Operator recipe — review before installation
+# Commonfield Sonar operations
 
-This is a recipe, not an installer. Keep all private configuration, SSH aliases, credential-store keys and actual installation paths outside Git. Do not execute the worker from a PR checkout. Do not install recurring execution until the reviewed real-PR canary is verified.
+## One-time activation
 
-1. Run `python3 -m unittest discover -s tools/pr_gate -v` from the reviewed checkout.
-2. Build the scanner from **only** the reviewed `tools/pr_gate` directory:
-   `docker build -t commonfield-pr-scanner:review tools/pr_gate`.
-   Inspect `docker inspect commonfield-pr-scanner:review --format '{{.Id}} {{.Architecture}} {{.Config.User}}'`.
-   Use the exact local `sha256:...` image ID in configuration, never the mutable tag. The runtime scanner uses the nonroot operator UID/GID so its output remains removable by the worker; running the worker as root or with primary GID zero is rejected. Base Node is digest-pinned; npm package is fixed at 5.1.0. Debian packages and transitive npm resolutions are build-time inputs, so review/freeze each resulting image ID rather than claiming reproducible transitive resolution. Supported ARM JRE/engine provisioning is performed by the trusted scanner against the existing server.
-3. Copy reviewed `gate.py` into a private operator-owned versioned directory outside all candidate/deployment trees. Copy the reviewed `.github/workflows/pr-quality.yml` alongside it as `pr-quality.yml`. Do not automatically update either from PR source. Record SHA-256 of both files with `sha256sum`. The JSON configuration must explicitly contain:
+Use the authoritative `spitefulme/CommonField` repository only. Do not restart the
+old installed polling worker or tunnel. Keep `commonfield-pr-gate.timer` disabled;
+old installed bytes are not updated by a Git merge and may target the retired
+repository or create a project for each attempt. Preserve its receipts and
+sanitized diagnostics. The source `gate.py` now rejects polling invocation; it is
+retained as the shared reviewed scanner/validation library and hosted CI helper.
 
-   ```json
-   {
-     "worker_sha256": "REPLACE_WITH_REVIEWED_GATE_PY_SHA256",
-     "workflow_sha256": "REPLACE_WITH_REVIEWED_WORKFLOW_SHA256",
-     "scanner_image": "sha256:REPLACE_WITH_BUILT_IMAGE_ID",
-     "sonar_url": "http://127.0.0.1:19000",
-     "sonar_token_key": "REPLACE_WITH_PRIVATE_CREDENTIAL_STORE_KEY"
-   }
-   ```
+1. Review `docs/pr-quality-gate.md`, the two workflows, `actions_scan.py`, `gate.py`
+   and scanner inputs. Run `python3 -m unittest discover -s tools/pr_gate -v`.
+2. Preserve the original product project **`miro-clone-mvp`** with all history.
+   Provision **`commonfield-review`** once, display **Commonfield (Review)**, using
+   the same quality gate/profile and unchanged thresholds as the product project.
+   Product display name becomes **Commonfield** on its next scan. Neither scan
+   code nor cleanup should create/delete projects or change profiles/baselines.
+3. Create a dedicated Sonar CI account with browse, execute-analysis and
+   administer-issues permissions on these two projects only. Store a user API
+   token for that account as repository secret **`SONAR_TOKEN`**; the trusted host
+   uses it to generate/revoke short-lived project-analysis tokens, read metrics
+   and apply only the existing hash-pinned approved dispositions. Do not give it
+   global project-creation or system-administration permissions. Use a finite
+   expiry and arrange rotation. Never expose the token in logs or repository vars.
+4. Provision a dedicated SSH key for forwarding **only** to remote loopback9000.
+   Recommended authorized_keys restrictions (public key appended afterward):
+   `restrict,port-forwarding,permitopen="127.0.0.1:9000",command="/bin/false"`.
+   Disable remote forwarding/listen permissions for this key at the SSH server if
+   the server supports an account-specific restriction. Do not reuse operator
+   SSH keys. Store its private key as secret **`SONAR_SSH_KEY`**, and a verified
+   existing host-key record (not blind runtime ssh-keyscan) as secret
+   **`SONAR_SSH_KNOWN_HOSTS`**. Set repository variables **`SONAR_SSH_HOST`** and
+   **`SONAR_SSH_USER`**. The workflow uses port22 and remote127.0.0.1:9000; no
+   inbound Sonar port or persistent tunnel is needed. Ensure the SSH endpoint is
+   reachable from GitHub-hosted runners without widening unrelated firewalls.
+5. Merge reviewed CI changes through the repository's permitted PR path. The
+   privileged `workflow_run` workflow must exist on default `main` before GitHub
+   can trigger it. A pre-merge PR can exercise hosted tests but cannot by itself
+   activate a new default-branch workflow. No candidate workflow dispatch or
+   persistent-runner credential exposure is used as an activation shortcut.
+6. Verify the resulting main `PR quality` run and its triggered `SonarQube` run.
+   Inspect every step and receipt, the exact project/task/analysis/revision,
+   authenticated quality-gate conditions, unchanged whole metrics and status
+   readback. Then exercise an ordinary PR and verify it reuses only
+   `commonfield-review`; another commit/attempt must not create another project.
+   Download receipts before expiry. Findings are real failures, not activation
+   success; repair ordinary application defects separately without weakening
+   thresholds or mixing dirty development into this CI change.
+7. The repository owner should retain/install protections requiring the existing
+   hosted tests and `SonarQube / whole-candidate` context. Do not bind this custom
+   REST status to an invented Sonar/GitHub App producer, grant bot bypasses,
+   remove required checks or weaken branch rules to merge this activation.
 
-   Keep config and state directory mode 0700/0600 under the operator's account, not an untrusted shared directory. Protect the approved hashes/config using operator access controls. A hash stored next to writable code is not protection against a hostile same-UID operator. The account needs authenticated `gh`, the existing `gopass show KEY` integration, Docker access and trusted SSH access. No other gopass subcommands/flags are needed.
-4. Establish an outbound SSH tunnel using a private, already trusted destination, e.g. `ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:19000:127.0.0.1:9000 PRIVATE_SSH_DESTINATION`. No inbound/public listener is required. Check the configured loopback `/api/server/version` before the worker. Keep SSH credentials on the host, never in the scanner.
-5. The host API credential needs project creation/administration, browse, scoped analysis-token generation/revocation, token-search permission, and permission to comment on and classify issues in the worker's dedicated projects. Only the two exact source-bound user-approved Spatial canvas findings documented in [the gate contract](../../docs/pr-quality-gate.md#user-approved-spatial-canvas-issue-dispositions) may be classified `falsepositive`: `typescript:S6847` line 1250 and `typescript:S6845` line 1255 in `src/web/main.tsx`, whole-file SHA-256 `dfe8fa43b17a4315375a984b38f0e512d960da11881c165d413b594e8fb0d086`. A source change revokes automatic carry-forward; changing trusted approval constants requires renewed explicit review. Do not grant approval via PR metadata or loosen rules, profiles, thresholds, scope or exclusions. The scanner receives only a one-day project-analysis token; there is **no fallback** to the broad API credential if scoping fails. Token creation and revocation are read back. Each unique project is recorded in the receipt; interrupted project creation can leave an empty project. Inspect diagnostics before cleanup. Do not mutate global gates/profiles or the original application project.
-6. Execute the reviewed entrypoint once:
-   `python3 TRUSTED_INSTALL/gate.py --config PRIVATE_CONFIG.json --state-dir PRIVATE_STATE`.
-   It posts statuses and may apply the exact approved issue classifications, so first execution is an explicit publication step. Test against the real open PR and read back the exact SHA status, artifact ID/digest, new Sonar project, compute task, analysis revision, whole-file source binding, each selected issue key/comment/resolution, whole metrics and policy decision. Require the server's own `FALSE-POSITIVE` / `RESOLVED` readbacks and post-disposition metrics; do not fabricate green from a locally subtracted issue count. All genuine baseline findings still fail policy. Repeating an unchanged receipt must read current bracketed metrics without reanalysis or further issue writes. A reopened issue/worsened measure must make the cached decision fail; a missing metric must fail rather than reuse its old value. A proven Vitest coverage-only failure stays red even if Sonar becomes green. These API reads and writes are not atomic; the next poll reconciles later server changes. The hosted baseline can now upload authentic LCOV and receive its own exact-head Sonar analysis **when** the authenticated job proves a coverage-only threshold failure and all other phases pass. The hosted check stays red, and the worker must publish policy failure for the unchanged failing baseline; the separate local static canary alone does not authorize any hosted status.
-7. Only after review/canary, install equivalent native **user** units (templates below). Fill real paths/SSH destination privately; neither templates nor this recipe register anything. No model cron/Hermes changes are needed. The tunnel must be ready before the worker; a startup race fails closed and the next timer retries. Add operator monitoring of service failures/diagnostic creation; a silent GitHub status is not a worker-health check.
+## Routine use and failure diagnosis
 
-`commonfield-sonar-tunnel.service`:
+Push/PR tests run without Sonar/SSH secrets. Completed tests trigger the trusted
+consumer automatically, including a narrowly proven coverage-only threshold
+failure for diagnostic scanning; that result remains red. Types/lint/test failures
+cannot be misreported as passing Sonar coverage.
 
-```ini
-[Unit]
-Description=Commonfield private Sonar tunnel
+The downstream workflow loads only default-branch reviewed code. It authenticates
+artifact provenance and copies selected source blobs, never installing candidate
+dependencies or executing candidate scripts/configuration. All scans share one
+serialized job group. GitHub concurrency is repository-local, not a host lock and
+not a guaranteed FIFO; an older queued scan can be replaced. A missing result is
+not green. Never run old pollers or manual writes concurrently with this pipeline.
+Revision bracketing rejects out-of-band interference. Do not reuse latest-project
+metrics from another analysis to recreate a missing historical decision.
 
-[Service]
-Type=simple
-EnvironmentFile=%h/.config/commonfield-gate/tunnel.env
-ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:19000:127.0.0.1:9000 ${SONAR_SSH_DESTINATION}
-Restart=on-failure
-RestartSec=30
-```
+For a rerun, rerun the **upstream `PR quality`** run and verify the exact attempt's
+coverage and downstream receipt. Rerunning only Sonar is permitted while the
+original matching artifact is unexpired; it performs a fresh scan, not cached
+receipt replay. Expired/deleted coverage requires fresh upstream CI. PR source
+must still be the exact current open head. A closed/superseded PR cannot receive
+an old passing result.
 
-`commonfield-pr-gate.service` (replace `TRUSTED_VERSION` with the immutable reviewed version directory):
+- Missing secrets/SSH/server: inspect the connection step; no Sonar receipt exists
+  if scanning never starts. Restore scoped credentials/connectivity, then rerun.
+- Validator/workflow mismatch: review and promote trusted CI changes through
+  main; do not execute candidate validator code with credentials.
+- Infrastructure/validation error: download sanitized diagnostics. Do not publish
+  raw scanner output, tokens, config/options.json or finding source snippets.
+- Gate failure: inspect `receipt.json` for exact analysis, metrics, failed names
+  and server conditions. Scanner exit0 is not gate success. Coverage errors stay
+  blocking. Do not advance projectVersion/baselines to erase new-code conditions.
+- Source-bound approved findings: inspect exact whole-file hash and server issue
+  disposition readbacks; source changes do not inherit approval by filename alone.
 
-```ini
-[Unit]
-Description=Commonfield exact-head whole-candidate quality gate
-Requires=commonfield-sonar-tunnel.service
-After=commonfield-sonar-tunnel.service
-
-[Service]
-Type=oneshot
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-UMask=0077
-ExecStart=/usr/bin/python3 %h/.local/lib/commonfield-gate/TRUSTED_VERSION/gate.py --config %h/.config/commonfield-gate/config.json --state-dir %h/.local/state/commonfield-gate
-TimeoutStartSec=30min
-TimeoutStopSec=45
-MemoryMax=6G
-TasksMax=512
-```
-
-`commonfield-pr-gate.timer`:
-
-```ini
-[Unit]
-Description=Poll Commonfield PR quality without model runs
-
-[Timer]
-OnBootSec=1min
-OnUnitInactiveSec=2min
-AccuracySec=5s
-Unit=commonfield-pr-gate.service
-
-[Install]
-WantedBy=timers.target
-```
-
-After authorized installation: daemon-reload, enable/start the timer, inspect `systemctl --user list-timers` and `journalctl --user -u commonfield-pr-gate.service`. Verify a repeated unchanged candidate posts no additional status and does not repeat a completed analysis. Keep the timer disabled while replacing trusted code/hash pairs. Changing worker bytes invalidates old receipt keys. Workflow changes must be approved and copied explicitly. Artifacts expire after one day; rerun hosted tests rather than reviving an expired receipt.
-
-For rollback, stop/disable only these task-specific units, preserve private receipts/diagnostics and rotate task-scoped tokens if necessary. Do not disable required branch rules to merge a failing candidate. Project retention is manual and limited to exact receipt handles; no automatic deletion of shared projects is implemented.
+Rollback: disable only the new task-specific Sonar workflow if necessary and
+preserve receipts; do not re-enable the old worker, disable required protections,
+deploy application changes, or delete projects. Legacy per-scan cards can be
+reviewed separately against retained receipt keys before explicitly authorized
+cleanup; this implementation deliberately performs no deletion.
