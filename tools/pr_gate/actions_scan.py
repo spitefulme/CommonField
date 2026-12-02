@@ -35,9 +35,9 @@ class ActionsScan(g.Worker):
         self.root = root
         self.phase = 'startup'
         self.context = {}
-        self.token = os.environ['SONAR_TOKEN']
+        self.token = os.environ.get('SONAR_TOKEN', '')
         self.cfg = {'sonar_url': 'http://127.0.0.1:19000',
-                    'scanner_image': os.environ['SCANNER_IMAGE']}
+                    'scanner_image': os.environ.get('SCANNER_IMAGE', '')}
 
     def publish_status(self, run, state, description):
         payload = {'state': state, 'context': g.CONTEXT, 'description': description,
@@ -76,7 +76,7 @@ class ActionsScan(g.Worker):
             raise g.Reject('current_pr_missing_or_ambiguous')
         self.pr_number = prs[0]['number']
 
-    def execute(self, event):
+    def prepare(self, event):
         trigger = event['workflow_run']
         run = self.github('actions/runs/'+str(trigger['id']))
         # Reject delayed events from superseded attempts; no old receipt reuse.
@@ -87,6 +87,10 @@ class ActionsScan(g.Worker):
         if run['event'] == 'pull_request':
             self.bind_pr(run)
         self.publish_status(run, 'pending', 'Validating exact-run coverage and Sonar analysis')
+        return run
+
+    def execute(self, event):
+        run = self.prepare(event)
         try:
             return self.analyze(run)
         except Exception:
@@ -94,6 +98,8 @@ class ActionsScan(g.Worker):
             raise
 
     def analyze(self, run):
+        if not self.token:
+            raise g.Reject('sonar_credential_missing')
         self.phase = 'ci_phases'
         if not self.phases(run):
             raise g.Reject('ci_phases_invalid')
@@ -138,7 +144,13 @@ def main():
     worker = None
     try:
         worker = ActionsScan(root)
-        return worker.execute(json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()))
+        event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+        if sys.argv[1:] == ['pending']:
+            worker.prepare(event)
+            return 0
+        if sys.argv[1:]:
+            raise g.Reject('unknown_command')
+        return worker.execute(event)
     except Exception as exc:
         g.diagnostic(root/'diagnostics', worker.phase if worker else 'startup', exc, 'uncertain',
                      worker.context if worker else {})

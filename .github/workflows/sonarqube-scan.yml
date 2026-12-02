@@ -28,6 +28,11 @@ jobs:
           persist-credentials: false
       - name: Trusted scanner regression suite
         run: python3 -m unittest discover -s tools/pr_gate -v
+      - name: Mark exact candidate pending before infrastructure setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 tools/pr_gate/actions_scan.py pending
       - name: Build trusted scanner (never candidate Dockerfile)
         id: scanner
         run: |

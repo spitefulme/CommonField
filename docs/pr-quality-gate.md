@@ -44,6 +44,9 @@ analysis. Provision both keys once; a missing project fails closed.
    only an expiring project-analysis token. The API credential stays outside the
    scanner; token generation and revocation are verified. Host networking reaches
    the loopback tunnel; this is not scanner-vulnerability network isolation.
+    The CI API account is not a system administrator, but inherits this server's
+    mandatory default group's existing global scan/project-provisioning rights;
+    see the operator instructions. No global group settings were changed.
 5. The scanner's report binds project and CE task. The consumer polls that exact
    task, verifies task/project/analysis/SCM revision, reads the quality gate using
    **`analysisId`**, and brackets whole-code measures with exact latest-analysis

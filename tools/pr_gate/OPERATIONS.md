@@ -16,16 +16,23 @@ retained as the shared reviewed scanner/validation library and hosted CI helper.
    the same quality gate/profile and unchanged thresholds as the product project.
    Product display name becomes **Commonfield** on its next scan. Neither scan
    code nor cleanup should create/delete projects or change profiles/baselines.
-3. Create a dedicated Sonar CI account with browse, execute-analysis and
-   administer-issues permissions on these two projects only. Store a user API
-   token for that account as repository secret **`SONAR_TOKEN`**; the trusted host
+3. Create a dedicated Sonar CI account with explicit browse, execute-analysis and
+   administer-issues grants on these two projects. Store its user API
+   token as repository secret **`SONAR_TOKEN`**; the trusted host
    uses it to generate/revoke short-lived project-analysis tokens, read metrics
-   and apply only the existing hash-pinned approved dispositions. Do not give it
-   global project-creation or system-administration permissions. Use a finite
-   expiry and arrange rotation. Never expose the token in logs or repository vars.
+   and apply only the existing hash-pinned approved dispositions. Do not explicitly
+   grant global project-creation or system-administration permissions. **Server
+   limitation:** the existing mandatory `sonar-users` default group already grants
+   every authenticated account global `scan` and `provisioning`; Sonar refuses
+   removing a user from this default group. The CI account inherits those existing
+   capabilities, but is not a system administrator. No shared group permission was
+   changed. Keep this broader API credential only in the trusted ephemeral host;
+   the scanner still receives a short-lived project-analysis token. Tightening the
+   shared default group requires a separate server-wide access review. Use a finite
+   token expiry and arrange rotation. Never expose tokens in logs or repository vars.
 4. Provision a dedicated SSH key for forwarding **only** to remote loopback9000.
    Recommended authorized_keys restrictions (public key appended afterward):
-   `restrict,port-forwarding,permitopen="127.0.0.1:9000",command="/bin/false"`.
+   `restrict,port-forwarding,permitopen="127.0.0.1:9000",permitlisten="127.0.0.1:9000",command="/bin/false"`.
    Disable remote forwarding/listen permissions for this key at the SSH server if
    the server supports an account-specific restriction. Do not reuse operator
    SSH keys. Store its private key as secret **`SONAR_SSH_KEY`**, and a verified

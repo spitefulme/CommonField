@@ -1,5 +1,7 @@
 """Stable identity and trusted event handoff regressions."""
 import importlib.util
+import contextlib
+import io
 import json
 import pathlib
 import tempfile
@@ -60,6 +62,63 @@ class HandoffTests(unittest.TestCase):
                 run[field] = value
                 with self.assertRaises(module.g.Reject):
                     module.project_for(run)
+
+    def test_pending_can_invalidate_an_old_status_before_scanner_or_tunnel_setup(self):
+        from unittest.mock import patch
+        module = self.module()
+        run = self.run_record('push')
+        with tempfile.TemporaryDirectory() as directory, patch.dict(module.os.environ, {}, clear=True):
+            worker = module.ActionsScan(pathlib.Path(directory))
+            worker.github = lambda endpoint: dict(run)
+            posts = []
+            worker.publish_status = lambda run, state, description: posts.append(state)
+            worker.prepare({'workflow_run': dict(run)})
+            self.assertEqual(posts, ['pending'])
+
+    def test_real_consumer_scans_validated_lcov_and_preserves_server_failure(self):
+        from unittest.mock import patch
+        module = self.module()
+        for server_status, expected in [('OK', 0), ('ERROR', 1)]:
+            with self.subTest(server_status=server_status), tempfile.TemporaryDirectory() as directory:
+                worker = object.__new__(module.ActionsScan)
+                worker.token = 'synthetic-test-only'
+                worker.root = pathlib.Path(directory)
+                worker.cfg = {'sonar_url': 'http://127.0.0.1:19000', 'scanner_image': 'sha256:'+'a'*64,
+                              'project_key': 'commonfield-review'}
+                run = self.run_record()
+                run['id'] = 12
+                posts = []
+                worker.publish_status = lambda run, state, description: posts.append(state)
+                worker.bind_pr = lambda run: None
+                worker.phases = lambda run: True
+                text = 'TN:\nSF:src/web/main.tsx\nDA:1,1\nLF:1\nLH:1\nBRF:0\nBRH:0\nend_of_record\n'
+                blob = legacy.GateTests().archive([('lcov.info', text), ('binding.json', json.dumps(
+                    {'sha': 'a'*40, 'repository': gate.REPO, 'run_id': '12'}))])
+                worker.artifact = lambda *args: {'id': 42, 'digest': 'sha256:'+gate.hashlib.sha256(blob).hexdigest()}
+                worker.github = lambda endpoint, **kwargs: blob if kwargs.get('binary') else dict(run)
+                scan_root = []
+                def candidate(run, root):
+                    scan_root.append(root)
+                    api_worker, _, _, source, _ = legacy.ClassificationTests().fixture(root)
+                    worker.sonar = lambda endpoint, params, post=False: (
+                        {'projectStatus': {'status': server_status, 'conditions': []}}
+                        if endpoint == 'qualitygates/project_status' else api_worker.sonar(endpoint, params, post))
+                    return source
+                worker.candidate = candidate
+                def sandbox(args):
+                    (scan_root[0]/'output/report-task.txt').write_text('ceTaskId=task\nprojectKey=commonfield-review\n')
+                with patch.object(module.g, 'CANVAS_SHA256', legacy.ClassificationTests.approved_hash), \
+                     patch.object(module.g, 'run_sandbox', sandbox), \
+                     patch.object(module.g.os, 'getuid', return_value=1001), \
+                     patch.object(module.g.os, 'getgid', return_value=1001), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(worker.analyze(run), expected)
+                receipt = json.loads((worker.root/'receipt.json').read_text())
+                self.assertEqual(receipt['analysis_id'], 'analysis')
+                self.assertEqual(receipt['task_id'], 'task')
+                self.assertEqual(receipt['artifact_id'], 42)
+                self.assertEqual(receipt['quality_gate']['status'], server_status)
+                self.assertEqual(posts, ['success' if expected == 0 else 'failure'])
 
     def test_workflow_serializes_entire_credentialed_scan_and_uses_only_default_code(self):
         path = pathlib.Path(gate.__file__).parents[2]/'.github/workflows/sonarqube-scan.yml'
