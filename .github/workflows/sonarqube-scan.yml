@@ -17,10 +17,11 @@ jobs:
     name: Trusted Sonar analysis
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      SCAN_EVIDENCE: ${{ runner.temp }}/sonar-evidence
-      SSH_SOCKET: ${{ runner.temp }}/sonar-ssh.sock
     steps:
+      - name: Initialize ephemeral paths
+        run: |
+          echo "SCAN_EVIDENCE=$RUNNER_TEMP/sonar-evidence" >> "$GITHUB_ENV"
+          echo "SSH_SOCKET=$RUNNER_TEMP/sonar-ssh.sock" >> "$GITHUB_ENV"
       - name: Checkout trusted default-branch code only
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
