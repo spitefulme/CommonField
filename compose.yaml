@@ -6,7 +6,7 @@ services:
     command: [node, setup.mjs]
     volumes:
       - ./docker:/setup:ro
-      - ./.commonfield:/state
+      - ${COMMONFIELD_STATE_DIR:-./.commonfield}:/state
     network_mode: none
   postgres:
     image: postgres:17.6-bookworm
@@ -27,7 +27,7 @@ services:
     restart: unless-stopped
   migrate:
     build: .
-    image: commonfield:local
+    image: ${COMMONFIELD_IMAGE:-commonfield:local}
     command: [node, docker/migrate.mjs]
     secrets: [migration_password]
     depends_on:
@@ -38,11 +38,18 @@ services:
     cap_drop: [ALL]
   app:
     build: .
-    image: commonfield:local
+    image: ${COMMONFIELD_IMAGE:-commonfield:local}
     environment:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
       EMAIL_MODE: ${EMAIL_MODE:-capture}
     secrets: [app_password, writer_password, invitation_key]
+    volumes:
+      - type: bind
+        source: ${COMMONFIELD_BOOTSTRAP_DIR:-/var/lib/commonfield/bootstrap}
+        target: /run/secrets/bootstrap
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:4173"
     depends_on:
@@ -73,8 +80,8 @@ volumes:
   postgres_data:
   mailpit_data:
 secrets:
-  admin_password: {file: ./.commonfield/admin_password}
-  app_password: {file: ./.commonfield/app_password}
-  writer_password: {file: ./.commonfield/writer_password}
-  migration_password: {file: ./.commonfield/migration_password}
-  invitation_key: {file: ./.commonfield/invitation_key}
+  admin_password: {file: "${COMMONFIELD_STATE_DIR:-./.commonfield}/admin_password"}
+  app_password: {file: "${COMMONFIELD_STATE_DIR:-./.commonfield}/app_password"}
+  writer_password: {file: "${COMMONFIELD_STATE_DIR:-./.commonfield}/writer_password"}
+  migration_password: {file: "${COMMONFIELD_STATE_DIR:-./.commonfield}/migration_password"}
+  invitation_key: {file: "${COMMONFIELD_STATE_DIR:-./.commonfield}/invitation_key"}

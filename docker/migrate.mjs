@@ -7,19 +7,35 @@ try {
   db = new pg.Client({host:'postgres',database:'commonfield',user:'commonfield_migration',password:(await readFile('/run/secrets/migration_password','utf8')).trim()});
   await db.connect();
   await db.query('SELECT pg_advisory_lock(741920)');
-  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())');
-  for (const name of (await readdir('migrations')).filter(n=>/^\d+.*\.sql$/.test(n)).sort()) {
+  // Snapshot the packaged bytes, then validate the entire installed prefix
+  // before issuing any DDL, grants or migration SQL.
+  const names = (await readdir('migrations')).filter(n=>/^\d+.*\.sql$/.test(n)).sort();
+  if (!names.length || names.some((name,index)=>!name.startsWith(String(index+1).padStart(3,'0')+'_')))
+    throw new Error('migration_inventory_not_contiguous');
+  const packaged = await Promise.all(names.map(async name=>{
     const source = await readFile(`migrations/${name}`,'utf8');
-    const checksum = createHash('sha256').update(source).digest('hex');
-    const existing = await db.query('SELECT sha256 FROM schema_migrations WHERE name=$1',[name]);
-    if(existing.rowCount) {
-      if(existing.rows[0].sha256!==checksum) throw new Error('migration_checksum_mismatch');
-      continue;
-    }
+    return {name,source,checksum:createHash('sha256').update(source).digest('hex')};
+  }));
+  const exists = (await db.query("SELECT to_regclass('public.schema_migrations') AS ledger")).rows[0].ledger;
+  const installed = exists
+    ? (await db.query('SELECT name,sha256 FROM public.schema_migrations ORDER BY name')).rows
+    : [];
+  if (installed.length > packaged.length || installed.some((row,index)=>row.name!==packaged[index].name))
+    throw new Error('migration_ledger_not_packaged_prefix');
+  if (installed.some((row,index)=>row.sha256!==packaged[index].checksum))
+    throw new Error('migration_checksum_mismatch');
+  if (!exists) {
+    const existingData = await db.query(`SELECT 1 FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname IN ('public','canvas_retention_private') AND c.relkind IN ('r','p','S','v','m') LIMIT 1`);
+    if (existingData.rows.length) throw new Error('migration_ledger_missing_on_existing_database');
+    await db.query('CREATE TABLE public.schema_migrations (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())');
+  }
+  for (const {name,source,checksum} of packaged.slice(installed.length)) {
     await db.query('BEGIN');
     try {
       await db.query(source.replace(/^BEGIN;\s*|^COMMIT;\s*/gm,''));
-      await db.query('INSERT INTO schema_migrations(name,sha256) VALUES($1,$2)',[name,checksum]);
+      await db.query('INSERT INTO public.schema_migrations(name,sha256) VALUES($1,$2)',[name,checksum]);
       await db.query('COMMIT');
     } catch(e) { await db.query('ROLLBACK'); throw e; }
     console.log(`Applied ${name}`);

@@ -1,16 +1,28 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { expireInvitations } from "../access-control/delivery-recovery.js";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import cookie from "@fastify/cookie";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import argon2 from "argon2";
 import type { Pool, PoolClient } from "pg";
+import { lockWriterGeneration, type TeamsOriginDenial } from "./teams-position-authority.js";
+import { notifyAuthorizedBoardCut, readAuthorizedTeamsReceipt, readAuthorizedTeamsSnapshot, readRecentDeletionMarkers } from "./teams-board-state.js";
+import { canPersistOrderedStickyPosition, executeTeamsBoardCommand, teamsCommand } from "./teams-board-command.js";
+import { createdStickyFields, lockLegacyCanvasWrite, publishLegacyCanvasWrite } from "../collaboration/legacy-canvas-cut.js";
+import { reservedForLegacySticky } from "../collaboration/canvas-group-copies.js";
+import { acceptTeamsContinuity, applyTeamsTextLease, deliverTeamsConnection, issueTeamsTabGrant, retireTeamsConnectionLeases, hasTeamsConnection, hasTeamsTextLease, type TeamsDeliveryFailure } from "./teams-tab-lease.js";
+import { dualProofProfile } from "../collaboration/teams-protocol.js";
 import { z } from "zod";
 import {
+  decideLookupQuota,
   normalizeEmail,
   validatePassword,
 } from "../access-control/policies.js";
 import { validateStickyText } from "../board-content/sticky-text.js";
+import { createVerifiedTextLayoutV1, interRegularSubsets } from "../board-content/text-layout-v1.js";
 import { operationBinding } from "../collaboration/protocol.js";
 import { generateUniqueSecret } from "../access-control/unique-secret.js";
 import {
@@ -25,6 +37,7 @@ import {
 import { buildInvitationUrl } from "../access-control/invitation-url.js";
 import type { StructuredLogger } from "../shared/structured-logger.js";
 import type { readinessResponse } from "./runtime-config.js";
+import { validateBootstrapOperatorRecord, normalizeBootstrapTeamName, type BootstrapOperatorRecord } from "./runtime-config.js";
 import {
   GenerationDeliveryRegistry,
   type GenerationSubscription,
@@ -36,17 +49,18 @@ import {
 
 const BOOTSTRAP = z
   .object({
-    displayName: z.string().trim().min(1).max(100),
-    email: z
-      .string()
-      .trim()
-      .pipe(z.email())
-      .transform((value) => normalizeEmail(value)),
-    teamName: z.string().trim().min(1).max(100),
-    password: z.string().refine((value) => validatePassword(value).ok),
+    teamName: z.string().refine(value => normalizeBootstrapTeamName(value) !== null)
+      .transform(value => normalizeBootstrapTeamName(value)!),
   })
   .strict();
 const LOGIN = z.object({ email: z.email(), password: z.string() });
+const legacyLeaseSchema = z.strictObject({
+  tabProof: z.string().min(1).max(128),
+  proof: z.strictObject({
+    leaseId: z.uuid(), token: z.string().min(1).max(128),
+    connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/),
+  }),
+});
 const MUTATION = z.object({
   operationId: z.uuid(),
   text: z.string(),
@@ -103,7 +117,15 @@ const hashPassword = (password: string) =>
     salt: randomBytes(16),
   });
 
-type Auth = { userId: string; csrf: Buffer; sessionDigest: Buffer };
+type Auth = { userId: string; csrf: Buffer; csrfToken: string; sessionDigest: Buffer };
+// Recover the same token for each tab without persisting the session secret.
+function sessionCsrf(session: string): string {
+  return createHmac("sha256", session).update("commonfield:session-csrf:v1").digest("base64url");
+}
+function validCsrf(auth: Auth, token: string): boolean {
+  const candidate = digest(token);
+  return candidate.equals(digest(auth.csrfToken)) || candidate.equals(auth.csrf);
+}
 async function authenticate(
   request: FastifyRequest,
   pool: Pool,
@@ -126,13 +148,14 @@ async function authenticate(
       : undefined);
   if (!raw) return null;
   const result = await pool.query<{ user_id: string; csrf_digest: Buffer }>(
-    "SELECT user_id,csrf_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now()",
+    "SELECT user_id,csrf_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp()",
     [digest(raw)],
   );
   if (!result.rows[0]) return null;
   return {
     userId: result.rows[0].user_id,
     csrf: result.rows[0].csrf_digest,
+    csrfToken: sessionCsrf(raw),
     sessionDigest: digest(raw),
   };
 }
@@ -146,7 +169,7 @@ function protectedMutation(
     typeof origin === "string" &&
     isRequestOriginAllowed(origin, canonicalOrigin) &&
     typeof request.headers["x-csrf-token"] === "string" &&
-    digest(request.headers["x-csrf-token"]).equals(auth.csrf)
+    validCsrf(auth, request.headers["x-csrf-token"])
   );
 }
 
@@ -164,7 +187,7 @@ function protectedWebSocket(
     .map((value) => value.trim())
     .find((value) => value.startsWith("commonfield-csrf."))
     ?.slice("commonfield-csrf.".length);
-  return Boolean(csrf && digest(csrf).equals(auth.csrf));
+  return Boolean(csrf && validCsrf(auth, csrf));
 }
 
 type ManagedSocket = {
@@ -174,6 +197,7 @@ type ManagedSocket = {
 export function createApp(
   pool: Pool,
   options: {
+    bootstrapOperatorRecord?: BootstrapOperatorRecord;
     terminateSubscription?: (socket: ManagedSocket) => Promise<void>;
     isWriterReady?: () => boolean;
     writerGeneration?: () => bigint | null;
@@ -181,6 +205,7 @@ export function createApp(
     onAuthorityLoss?: (listener: () => void) => void;
     secureCookies?: boolean;
     beforeMutationCommit?: () => Promise<void>;
+    snapshotDiagnostic?: (request: FastifyRequest, category: string) => void;
     generateSecret?: () => string;
     secretRetryAttempts?: number;
     readiness?: () =>
@@ -190,6 +215,7 @@ export function createApp(
     webRoot?: string;
     publicOrigin?: string;
     invitationEnvelopeKey?: string | Buffer;
+    receiptDigestKey?: Buffer;
     deliveryTransport?: "local_capture" | "smtp";
     deliverInvitation?: (input: {
       messageId: string;
@@ -201,20 +227,141 @@ export function createApp(
   } = {},
 ) {
   const app = Fastify({ logger: false });
+  const receiptDigestKey = options.receiptDigestKey?.length === 32 ? Buffer.from(options.receiptDigestKey) : undefined;
   const generateSecret =
     options.generateSecret ?? (() => randomBytes(32).toString("base64url"));
   const secretRetryAttempts = options.secretRetryAttempts ?? 4;
   const publicOrigin = options.publicOrigin ?? "http://127.0.0.1:4412";
-  const beginAuthorityTransaction = async (client: PoolClient, permit?: {generation:bigint|null|undefined;nonce:string|null|undefined}) => {
+  const webRoot = options.webRoot ?? fileURLToPath(new URL("../../../web", import.meta.url));
+  let textLayout: Promise<Awaited<ReturnType<typeof createVerifiedTextLayoutV1>> | undefined> | undefined;
+  const loadTextLayout = () => textLayout ??= Promise.all(interRegularSubsets.map(async (subset) =>
+    Uint8Array.from(await readFile(join(webRoot, "text-layout", subset + ".ttf"))).buffer,
+  )).then(createVerifiedTextLayoutV1).catch(() => undefined);
+  // Production startup supplies the mandatory validated loader result. Factory
+  // callers may omit it for unrelated routes; bootstrap then fails closed.
+  const bootstrapRecord = options.bootstrapOperatorRecord === undefined ? null :
+    validateBootstrapOperatorRecord(options.bootstrapOperatorRecord);
+  const capturePermit = () => ({ generation: options.writerGeneration?.(), nonce: options.writerNonce?.() });
+  type Permit = ReturnType<typeof capturePermit>;
+  const ownsPermit = (permit: Permit) =>
+    permit.generation !== null && permit.generation === options.writerGeneration?.() &&
+    permit.nonce === options.writerNonce?.() && (!options.isWriterReady || options.isWriterReady());
+  const permits = new WeakMap<PoolClient, Permit>();
+  const committed = new WeakSet<PoolClient>();
+  const httpPermits = new WeakMap<FastifyRequest, Permit>();
+  const protectedErrorResponses = new WeakSet<FastifyRequest>();
+  const legacyLeaseResponses = new WeakSet<FastifyRequest>();
+  const httpConnectionChecks = new WeakMap<FastifyRequest, () => boolean>();
+  type TeamsConnection = Extract<Awaited<ReturnType<typeof acceptTeamsContinuity>>, { ready: unknown }>;
+  const teamsConnections = new Map<string, TeamsConnection>();
+  const teamTabs = new Map<string, string>();
+  const cursors = new Map<string, { point: { x: number; y: number }; at: number }>();
+  const cursorFrame = z.strictObject({ type: z.literal("presence.update"), cursor: z.strictObject({
+    x: z.number().min(-1_000_000).max(1_000_000),
+    y: z.number().min(-1_000_000).max(1_000_000),
+  }).nullable() });
+  const closeTeamsConnections = new Map<string, (reason: TeamsDeliveryFailure) => void>();
+  let leaseCleanups = 0;
+  const closeTeams = (match: (connection: TeamsConnection) => boolean, reason: TeamsDeliveryFailure) => {
+    for (const [key, connection] of teamsConnections)
+      if (match(connection)) closeTeamsConnections.get(key)?.(reason);
+  };
+  const ownershipFailure = () => Object.assign(new Error("writer_ownership_lost"), { statusCode: 503, code: "writer_ownership_lost" });
+  async function commitOwned(client: PoolClient) {
+    const permit = permits.get(client);
+    if (!permit || !ownsPermit(permit)) throw ownershipFailure();
+    await client.query("COMMIT");
+    committed.add(client);
+    if (!ownsPermit(permit)) throw ownershipFailure();
+  }
+  app.addHook("onRequest", async (request) => {
+    if (request.url.startsWith("/api/") && request.url.split("?")[0] !== "/api/ready")
+      httpPermits.set(request, capturePermit());
+  });
+  app.addHook("onSend", async (request, reply, payload) => {
+    const permit = httpPermits.get(request);
+    const connectionCurrent = httpConnectionChecks.get(request);
+    const protectedPayload = reply.statusCode < 400 || protectedErrorResponses.has(request);
+    if (protectedPayload && connectionCurrent && !connectionCurrent()) {
+      if (legacyLeaseResponses.has(request)) {
+        reply.code(503).type("application/json");
+        return JSON.stringify({ code: "operation_outcome_unknown" });
+      }
+      reply.code(403).type("application/json");
+      return JSON.stringify({ code: "connection_unavailable" });
+    }
+    if (!permit || !protectedPayload || ownsPermit(permit)) return payload;
+    reply.removeHeader("set-cookie").code(503).type("application/json");
+    return JSON.stringify({ code: "writer_ownership_lost" });
+  });
+  app.setErrorHandler((error: Error & { code?: string }, _request, reply) => {
+    if (error.code === "writer_ownership_lost") return reply.code(503).send({ code: error.code });
+    return reply.send(error);
+  });
+  const beginAuthorityTransaction = async (
+    client: PoolClient,
+    permit = capturePermit(),
+  ) => {
+    if (!ownsPermit(permit)) return false;
     await client.query("BEGIN");
-    const fenced = await lockWriterGeneration(
-      client,
-      permit ? permit.generation : options.writerGeneration?.(),
-      permit ? permit.nonce : options.writerNonce?.(),
-    );
-    if (!fenced) await client.query("ROLLBACK");
+    committed.delete(client);
+    permits.set(client, permit);
+    const fenced = await lockWriterGeneration(client, permit.generation, permit.nonce);
+    if (!fenced) if (!committed.has(client)) await client.query("ROLLBACK");
     return fenced;
   };
+  const deliverySettlements = new Map<string, { invitationId: string; permit: Permit; recover: boolean }>();
+  if (options.isWriterReady) {
+    let timer: ReturnType<typeof setInterval>;
+    let sweep: Promise<void> | undefined;
+    app.addHook("onReady", async () => {
+      timer = setInterval(() => {
+        if (sweep || !options.isWriterReady?.()) return;
+        const permit = { generation: options.writerGeneration?.(), nonce: options.writerNonce?.() };
+        sweep = (async () => {
+          const client = await pool.connect();
+          let discard = false;
+          try {
+            if (!(await beginAuthorityTransaction(client, permit))) return;
+            await expireInvitations(client);
+            const reconciled: string[] = [];
+            for (const [attempt, pending] of deliverySettlements) {
+              if (!pending.recover) continue;
+              if (pending.permit.generation !== permit.generation || pending.permit.nonce !== permit.nonce) {
+                // The new writer's startup recovery owns older attempts.
+                deliverySettlements.delete(attempt);
+                continue;
+              }
+              await client.query(
+                `WITH changed AS (
+                   UPDATE invitations SET delivery_status='uncertain'
+                   WHERE id=$1 AND status='pending' AND delivery_status='queued' AND current_delivery_attempt_id=$2
+                     AND EXISTS (SELECT 1 FROM invitation_delivery_attempts WHERE id=$2 AND invitation_id=$1 AND status='sending')
+                   RETURNING id
+                 )
+                 UPDATE invitation_delivery_attempts a SET status='uncertain',outcome_code='completion_uncertain',completed_at=clock_timestamp()
+                 FROM changed WHERE a.id=$2 AND a.invitation_id=changed.id AND a.status='sending'`,
+                [pending.invitationId, attempt],
+              );
+              reconciled.push(attempt);
+              if (reconciled.length === 8) break;
+            }
+            await commitOwned(client);
+            for (const attempt of reconciled) deliverySettlements.delete(attempt);
+          } catch {
+            if (!committed.has(client)) await client.query("ROLLBACK").catch(() => { discard = true; });
+          } finally {
+            client.release(discard);
+          }
+        })().catch(() => {}).finally(() => { sweep = undefined; });
+      }, 30_000);
+      timer.unref();
+    });
+    app.addHook("onClose", async () => {
+      clearInterval(timer);
+      await sweep;
+    });
+  }
   type InvitationRecord = {
     id: string;
     team_id: string;
@@ -230,6 +377,8 @@ export function createApp(
       | "failed"
       | "uncertain";
     delivery_attempts?: number;
+    current_delivery_attempt_id?: string | null;
+    current_attempt_generation?: number | null;
     delivery_transport?: "local_capture" | "smtp" | null;
   };
   const invitationContext = (
@@ -248,12 +397,24 @@ export function createApp(
       throw new Error("invitation_envelope_invalid");
     return openInvitationSecret(row.secret_envelope, invitationContext(row), options.invitationEnvelopeKey);
   };
-  const invitationDto = (row: InvitationRecord) => {
+  async function settleTerminalInvitationDelivery(
+    client: PoolClient,
+    invitationIds: string[],
+  ): Promise<void> {
+    if (!invitationIds.length) return;
+    await client.query(
+      "UPDATE invitation_delivery_attempts a SET status='uncertain',outcome_code='uncertain',completed_at=clock_timestamp() FROM invitations i WHERE i.id=ANY($1::uuid[]) AND a.id=i.current_delivery_attempt_id AND a.status='sending'",
+      [invitationIds],
+    );
+  }
+
+  const invitationDto = (row: InvitationRecord, disclose: boolean) => {
     const expired =
       row.status === "pending" &&
       new Date(row.expires_at).getTime() <= Date.now();
     let invitationUrl: string | undefined;
     if (
+      disclose &&
       !expired &&
       row.status === "pending" &&
       row.secret_envelope &&
@@ -271,6 +432,7 @@ export function createApp(
     return {
       invitationId: row.id,
       deliveryTransport: row.delivery_transport ?? null,
+      ...(row.current_delivery_attempt_id && row.current_attempt_generation != null && { currentAttempt: { id: row.current_delivery_attempt_id, generation: row.current_attempt_generation } }),
       email: row.email,
       role: row.role,
       lifecycleStatus: expired ? "expired" : row.status,
@@ -280,6 +442,118 @@ export function createApp(
           : row.delivery_status,
       ...(invitationUrl ? { invitationUrl } : {}),
     };
+  };
+  const lookupHeaders = {
+    "cache-control": "no-store",
+    pragma: "no-cache",
+    "referrer-policy": "no-referrer",
+  };
+  const readInvitationInventory = (client: PoolClient, teamId: string) =>
+    client.query<InvitationRecord>(
+      "SELECT i.id,i.team_id,i.email,i.role,i.status,i.expires_at,CASE WHEN i.status='pending' AND i.expires_at>clock_timestamp() THEN i.secret_envelope END AS secret_envelope,i.delivery_status,i.delivery_attempts,i.current_delivery_attempt_id,a.generation AS current_attempt_generation,a.transport delivery_transport FROM invitations i LEFT JOIN invitation_delivery_attempts a ON a.id=i.current_delivery_attempt_id WHERE i.team_id=$1 ORDER BY i.created_at,i.id FOR SHARE OF i",
+      [teamId],
+    );
+  const lockLookupAdmin = async (client: PoolClient, auth: Auth, teamId: string) => {
+    const session = await client.query(
+      "SELECT id_digest FROM sessions WHERE id_digest=$1 AND user_id=$2 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
+      [auth.sessionDigest, auth.userId],
+    );
+    if (!session.rowCount) return false;
+    const member = await client.query(
+      "SELECT 1 FROM memberships WHERE team_id=$1 AND user_id=$2 AND role='administrator' AND status='active' FOR SHARE",
+      [teamId, auth.userId],
+    );
+    return Boolean(member.rowCount);
+  };
+  const auditLookup = (client: PoolClient, actor: string, team: string | null, outcome: "allowed" | "denied" | "throttled") =>
+    client.query("INSERT INTO invitation_lookup_audit (actor_id,team_id,outcome) VALUES ($1,$2,$3)", [actor, team, outcome]);
+  const lookupInvitations = async (auth: Auth, teamId: string, reply: FastifyReply, permit: Permit) => {
+    reply.headers(lookupHeaders);
+    const client = await pool.connect().catch(() => null);
+    if (!client) return reply.code(503).send({ code: "invitation_lookup_unavailable" });
+    let discard = false;
+    try {
+      if (!(await beginAuthorityTransaction(client, permit)))
+        return reply.code(503).send({ code: "writer_ownership_lost" });
+      if (!(await lockLookupAdmin(client, auth, teamId))) {
+        await auditLookup(client, auth.userId, null, "denied");
+        await commitOwned(client);
+        return reply.code(404).send({ code: "team_not_found" });
+      }
+      await expireInvitations(client, { teamId });
+      const inventory = await readInvitationInventory(client, teamId);
+      if (!options.invitationEnvelopeKey || !inventory.rows.some((row) =>
+        row.status === "pending" && row.secret_envelope && new Date(row.expires_at).getTime() > Date.now()
+      )) {
+        await auditLookup(client, auth.userId, teamId, "denied");
+        if (!(await commitActivity(client, auth, reply))) return reply;
+        return inventory.rows.map((row) => invitationDto(row, false));
+      }
+      const { rows: [clock] } = await client.query<{ watermark_ms: string }>(
+        "SELECT watermark_ms FROM invitation_lookup_clock WHERE singleton=true FOR UPDATE",
+      );
+      if (!clock) throw new Error("invitation_lookup_clock_missing");
+      const { rows: [prior] } = await client.query<{ last_trusted_ms: string; charged_ms: string[] }>(
+        "SELECT last_trusted_ms,charged_ms FROM invitation_lookup_quota WHERE actor_id=$1 AND team_id=$2 FOR UPDATE",
+        [auth.userId, teamId],
+      );
+      const { rows: [time] } = await client.query<{ now_ms: string }>(
+        "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms",
+      );
+      const decision = decideLookupQuota({
+        eligible: true,
+        trustedNowMs: Number(time?.now_ms),
+        globalWatermarkMs: Number(clock.watermark_ms),
+        lastTrustedTimeMs: Number(prior?.last_trusted_ms ?? 0),
+        chargedAtMs: prior ? prior.charged_ms.map(Number) : [],
+      });
+      if (decision.kind !== "allowed" && decision.kind !== "throttled") {
+        await auditLookup(client, auth.userId, teamId, "denied");
+        await commitOwned(client);
+        return reply.code(503).send({ code: "invitation_lookup_unavailable" });
+      }
+      const state = decision.proposal;
+      await client.query("UPDATE invitation_lookup_clock SET watermark_ms=$1 WHERE singleton=true", [state.globalWatermarkMs]);
+      await client.query(
+        "INSERT INTO invitation_lookup_quota (actor_id,team_id,last_trusted_ms,charged_ms) VALUES ($1,$2,$3,$4) ON CONFLICT (actor_id,team_id) DO UPDATE SET last_trusted_ms=EXCLUDED.last_trusted_ms,charged_ms=EXCLUDED.charged_ms",
+        [auth.userId, teamId, state.lastTrustedTimeMs, state.chargedAtMs],
+      );
+      await auditLookup(client, auth.userId, teamId, decision.kind);
+      await commitOwned(client);
+      if (decision.kind === "throttled")
+        return reply.header("retry-after", String(decision.retryAfterSeconds)).code(429).send({ code: "lookup_rate_limited" });
+
+      // A completed charge survives a failed redisclosure. Lock and read again
+      // so revocation or expiration between the two transactions can deny it.
+      if (!(await beginAuthorityTransaction(client, permit)))
+        return reply.code(503).send({ code: "writer_ownership_lost" });
+      if (!(await lockLookupAdmin(client, auth, teamId))) {
+        await auditLookup(client, auth.userId, null, "denied");
+        await commitOwned(client);
+        return reply.code(404).send({ code: "team_not_found" });
+      }
+      await expireInvitations(client, { teamId });
+      const fresh = await readInvitationInventory(client, teamId);
+      const response = fresh.rows.map((row) => invitationDto(row, true));
+      if (!(await commitActivity(client, auth, reply))) return reply;
+      if (permit.generation !== options.writerGeneration?.() || permit.nonce !== options.writerNonce?.())
+        return reply.code(503).send({ code: "writer_ownership_lost" });
+      return response;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        throw error;
+      }
+      try {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+      } catch {
+        discard = true;
+        return reply.code(503).send({ code: "invitation_lookup_unavailable" });
+      }
+      return reply.code(503).send({ code: "invitation_lookup_unavailable" });
+    } finally {
+      client.release(discard);
+    }
   };
   const deliveryAttemptConflict = (
     row: InvitationRecord | undefined,
@@ -327,14 +601,79 @@ export function createApp(
       return "uncertain";
     }
   };
+  async function commitActivity(
+    client: PoolClient, auth: Auth, reply: FastifyReply,
+  ): Promise<boolean> {
+    const renewed = await renewSession(client, auth.sessionDigest);
+    if (!renewed.allowed) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(401).send({ code: "authentication_required" });
+      return false;
+    }
+    await commitOwned(client);
+    publishDeadline(auth.sessionDigest, renewed);
+    return true;
+  }
+
+  function publishDeadline(sessionDigest: Buffer, renewal: SessionRenewal) {
+    if (!renewal.deadline) return;
+    const key = sessionDigest.toString("hex");
+    for (const set of subscriptions.values())
+      for (const subscription of set)
+        if (subscription.sessionDigest === key)
+          subscription.armDeadline?.(renewal.deadline);
+  }
+
   type Subscription = {
     userId: string;
     sessionDigest: string;
-    socket: ManagedSocket;
+    socket: ManagedSocket & { terminate?(): void; readyState?: number; once(event: "close", listener: () => void): unknown; off(event: "close", listener: () => void): unknown };
     generationSubscription?: GenerationSubscription;
+    orderedLegacy?: boolean;
+    armDeadline?: (deadline: SessionDeadline) => void;
+    deadline?: SessionDeadline;
+    invalidated?: boolean;
+    teamId: string;
+    termination?: Promise<void>;
   };
   const subscriptions = new Map<string, Set<Subscription>>();
+  const pendingTerminations = new Set<Subscription>();
   const deliveries = new GenerationDeliveryRegistry();
+  async function terminateMembershipSocket(subscription: Subscription) {
+    if (subscription.termination) return subscription.termination;
+    const socket = subscription.socket;
+    const attempt = async () => {
+      if (socket.readyState === 3) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let force: ReturnType<typeof setTimeout> | undefined;
+      let closed!: () => void;
+      const terminal = new Promise<void>((resolve, reject) => {
+        closed = resolve;
+        socket.once("close", closed);
+        timer = setTimeout(() => reject(new Error("termination pending")), 1_500);
+      });
+      try {
+        const requested = Promise.resolve().then(async () => {
+          if (options.terminateSubscription) await options.terminateSubscription(socket);
+          else socket.close(4403, "membership_revoked");
+          if (socket.readyState === 3) closed();
+          else force = setTimeout(() => socket.terminate?.(), 250);
+        });
+        await Promise.race([terminal, requested.then(() => terminal)]);
+      } finally {
+        clearTimeout(timer);
+        clearTimeout(force);
+        socket.off("close", closed);
+      }
+    };
+    subscription.termination = attempt();
+    try {
+      await subscription.termination;
+      pendingTerminations.delete(subscription);
+    } finally {
+      delete subscription.termination;
+    }
+  }
   options.onAuthorityLoss?.(() => {
     const generation = deliveries.currentGeneration();
     if (generation !== null) deliveries.lose(generation);
@@ -346,9 +685,7 @@ export function createApp(
   app.register(cookie);
   app.register(websocket);
   app.register(fastifyStatic, {
-    root:
-      options.webRoot ??
-      fileURLToPath(new URL("../../../web", import.meta.url)),
+    root: webRoot,
     wildcard: false,
   });
   app.setNotFoundHandler((request, reply) => {
@@ -375,24 +712,41 @@ export function createApp(
     const parsed = BOOTSTRAP.safeParse(request.body);
     if (!parsed.success)
       return reply.code(422).send({ code: "invalid_bootstrap" });
+    if (!bootstrapRecord)
+      return reply.code(503).send({ code: "configuration_invalid" });
+    const permit = httpPermits.get(request)!;
+    const permitCurrent = () => typeof permit.generation === "bigint" &&
+      typeof permit.nonce === "string" && permit.nonce.length > 0 &&
+      options.writerGeneration?.() === permit.generation && options.writerNonce?.() === permit.nonce &&
+      (!options.isWriterReady || options.isWriterReady());
+    if (!permitCurrent()) return reply.code(503).send({ code: "writer_ownership_lost" });
     const client = await pool.connect();
+    let discardClient = false;
     try {
-      if (!(await beginAuthorityTransaction(client)))
+      if (!(await beginAuthorityTransaction(client, permit)))
         return reply.code(503).send({ code: "writer_ownership_lost" });
+      // Hold the epoch row through COMMIT in addition to the rotation barrier.
+      const epoch = await client.query<{generation:string;owner_nonce:string|null}>(
+        "SELECT generation,owner_nonce FROM public.commonfield_bootstrap_epoch_fence()",
+      );
+      if (!epoch.rows[0] || BigInt(epoch.rows[0].generation) !== permit.generation ||
+          epoch.rows[0].owner_nonce !== permit.nonce || !permitCurrent()) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(503).send({ code: "writer_ownership_lost" });
+      }
       const state = await client.query(
         "INSERT INTO bootstrap_state(singleton) VALUES(true) ON CONFLICT DO NOTHING RETURNING singleton",
       );
       if (!state.rowCount) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply.code(409).send({ code: "bootstrap_unavailable" });
       }
       const userId = randomUUID(),
         teamId = randomUUID(),
         boardId = randomUUID();
-      const passwordHash = await hashPassword(parsed.data.password);
       await client.query(
         "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
-        [userId, parsed.data.email, parsed.data.displayName, passwordHash],
+        [userId, bootstrapRecord.normalizedEmail, bootstrapRecord.displayName, bootstrapRecord.passwordHash],
       );
       await client.query("INSERT INTO teams(id,name) VALUES($1,$2)", [
         teamId,
@@ -406,14 +760,27 @@ export function createApp(
         "INSERT INTO boards(id,team_id,name) VALUES($1,$2,$3)",
         [boardId, teamId, "Team board"],
       );
-      await client.query("COMMIT");
+      await options.beforeMutationCommit?.();
+      if (!permitCurrent()) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(503).send({ code: "writer_ownership_lost" });
+      }
+      await commitOwned(client);
       options.logger?.event("bootstrap.completed", { result: "created" });
       return reply.code(201).send({ boardId, teamId });
     } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
+      if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        throw error;
+      }
+      // A failed or uncertain transaction must not leak SQL/credential detail
+      // or return a potentially poisoned client to the reusable pool.
+      discardClient = true;
+      try { if (!committed.has(client)) await client.query("ROLLBACK"); } catch { /* retain failure */ }
+      throw new Error("bootstrap_persistence_failed");
     } finally {
-      client.release();
+      if (discardClient) client.release(true);
+      else client.release();
     }
   });
   app.post("/api/login", async (request, reply) => {
@@ -436,11 +803,11 @@ export function createApp(
     let csrf: string;
     let board: { rows: { id: string; team_id: string; role: string }[] };
     try {
-      if (!(await beginAuthorityTransaction(client)))
+      if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
       const generated = await uniqueSecret("sessions", client);
       session = generated.raw;
-      csrf = randomBytes(32).toString("base64url");
+      csrf = sessionCsrf(session);
       await client.query(
         "INSERT INTO sessions(id_digest,user_id,csrf_digest,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,now()+interval '12 hours',now()+interval '30 minutes')",
         [generated.digest, result.rows[0].id, digest(csrf)],
@@ -453,9 +820,9 @@ export function createApp(
         "SELECT b.id,b.team_id,m.role FROM boards b JOIN memberships m ON m.team_id=b.team_id WHERE m.user_id=$1 AND m.status='active' ORDER BY b.created_at LIMIT 1",
         [result.rows[0].id],
       );
-      await client.query("COMMIT");
+      await commitOwned(client);
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
@@ -485,19 +852,22 @@ export function createApp(
       return reply.code(403).send({ code: "request_protection_failed" });
     const client = await pool.connect();
     try {
-      if (!(await beginAuthorityTransaction(client)))
+      if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
       await client.query(
         "SELECT id_digest FROM sessions WHERE id_digest=$1 FOR UPDATE",
         [auth.sessionDigest],
       );
       await client.query(
-        "UPDATE sessions SET revoked_at=now() WHERE id_digest=$1",
+        "UPDATE sessions SET revoked_at=now(),deadline_version=deadline_version+1 WHERE id_digest=$1",
         [auth.sessionDigest],
       );
-      await client.query("COMMIT");
+      for (const set of subscriptions.values())
+        for (const sub of set)
+          if (sub.sessionDigest === auth.sessionDigest.toString("hex")) sub.invalidated = true;
+      await commitOwned(client);
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
@@ -505,11 +875,13 @@ export function createApp(
     for (const set of subscriptions.values())
       for (const subscription of set)
         if (subscription.sessionDigest === auth.sessionDigest.toString("hex")) {
+          subscription.invalidated = true;
           set.delete(subscription);
           if (subscription.generationSubscription)
             deliveries.unsubscribe(subscription.generationSubscription);
           subscription.socket.close(4401, "session_invalid");
         }
+    closeTeams(({ origin }) => origin.sessionDigest.equals(auth.sessionDigest), "session_invalid");
     reply.clearCookie("commonfield_session", { path: "/" });
     return reply.code(204).send();
   });
@@ -545,7 +917,7 @@ export function createApp(
       const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
       const client = await pool.connect();
       try {
-        if (!(await beginAuthorityTransaction(client)))
+        if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
           return reply.code(503).send({ code: "writer_ownership_lost" });
         await client.query(
           "SELECT id_digest FROM sessions WHERE id_digest=$1 FOR UPDATE",
@@ -556,7 +928,7 @@ export function createApp(
           [request.params.teamId, auth.userId],
         );
         if (!currentAdmin.rowCount) {
-          await client.query("ROLLBACK");
+          if (!committed.has(client)) await client.query("ROLLBACK");
           return reply.code(404).send({ code: "team_not_found" });
         }
         const { raw: token, digest: tokenDigest } = await uniqueSecret(
@@ -567,9 +939,13 @@ export function createApp(
           "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
           [`${request.params.teamId}:${email}`],
         );
-        await client.query(
-          "UPDATE invitations SET status='revoked',revoked_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE team_id=$1 AND email=$2 AND status='pending'",
+        await expireInvitations(client, { teamId: request.params.teamId });
+        const replaced = await client.query<{ id: string }>(
+          "UPDATE invitations SET status='revoked',revoked_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE team_id=$1 AND email=$2 AND status='pending' RETURNING id",
           [request.params.teamId, email],
+        );
+        await settleTerminalInvitationDelivery(
+          client, replaced.rows.map(({ id }) => id),
         );
         const envelope = sealInvitationSecret(
           token,
@@ -595,7 +971,7 @@ export function createApp(
             envelope,
           ],
         );
-        await client.query("COMMIT");
+        if (!(await commitActivity(client, auth, reply))) return reply;
         options.logger?.event("invitation.lifecycle", {
           result: "created",
           actorId: auth.userId,
@@ -617,11 +993,11 @@ export function createApp(
             secret_envelope: envelope,
             status: "pending",
             delivery_status: "not_requested",
-          }),
+          }, true),
           token,
         });
       } catch (error) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         throw error;
       } finally {
         client.release();
@@ -645,23 +1021,29 @@ export function createApp(
       const client = await pool.connect();
       let revoked;
       try {
-        if (!(await beginAuthorityTransaction(client)))
+        if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
           return reply.code(503).send({ code: "writer_ownership_lost" });
         await client.query(
           "SELECT id_digest FROM sessions WHERE id_digest=$1 FOR UPDATE",
           [auth.sessionDigest],
         );
-        await client.query(
-          "SELECT id FROM memberships WHERE team_id=$1 AND user_id=$2 AND role='administrator' AND status='active' FOR UPDATE",
-          [request.params.teamId, auth.userId],
-        );
+        if (!(await lockLookupAdmin(client, auth, request.params.teamId))) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(404).send({ code: "invitation_not_found" });
+        }
+        await expireInvitations(client, { invitationId: request.params.invitationId });
         revoked = await client.query(
           "UPDATE invitations SET status='revoked',revoked_at=COALESCE(revoked_at,now()),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND team_id=$2 AND status IN ('pending','revoked') RETURNING status",
           [request.params.invitationId, request.params.teamId],
         );
-        await client.query("COMMIT");
+        if (revoked.rowCount) {
+          await settleTerminalInvitationDelivery(client, [request.params.invitationId]);
+          if (!(await commitActivity(client, auth, reply))) return reply;
+        } else {
+          await commitOwned(client);
+        }
       } catch (error) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         throw error;
       } finally {
         client.release();
@@ -677,22 +1059,9 @@ export function createApp(
       const auth = await authenticate(request, pool);
       if (!auth)
         return reply.code(401).send({ code: "authentication_required" });
-      const admin = await pool.query(
-        "SELECT 1 FROM memberships WHERE team_id=$1 AND user_id=$2 AND role='administrator' AND status='active'",
-        [request.params.teamId, auth.userId],
-      );
-      if (!admin.rowCount)
-        return reply.code(404).send({ code: "team_not_found" });
-      const rows = await pool.query<InvitationRecord>(
-        "SELECT i.id,i.team_id,i.email,i.role,i.status,i.expires_at,i.secret_envelope,i.delivery_status,a.transport delivery_transport FROM invitations i LEFT JOIN invitation_delivery_attempts a ON a.id=i.current_delivery_attempt_id WHERE i.team_id=$1 ORDER BY i.created_at,i.id",
-        [request.params.teamId],
-      );
-      reply.headers({
-        "cache-control": "no-store",
-        pragma: "no-cache",
-        "referrer-policy": "no-referrer",
-      });
-      return { invitations: rows.rows.map(invitationDto) };
+      const invitations = await lookupInvitations(auth, request.params.teamId, reply, httpPermits.get(request)!);
+      if (reply.sent) return reply;
+      return { invitations };
     },
   );
 
@@ -707,19 +1076,33 @@ export function createApp(
       const client = await pool.connect();
       let revoked;
       try {
-        if (!(await beginAuthorityTransaction(client)))
+        if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
           return reply.code(503).send({ code: "writer_ownership_lost" });
         await client.query(
           "SELECT id_digest FROM sessions WHERE id_digest=$1 FOR UPDATE",
           [auth.sessionDigest],
         );
+        const scope = await client.query<{ team_id: string }>(
+          "SELECT i.team_id FROM invitations i JOIN memberships m ON m.team_id=i.team_id WHERE i.id=$1 AND m.user_id=$2 AND m.role='administrator' AND m.status='active' FOR SHARE OF m",
+          [request.params.invitationId, auth.userId],
+        );
+        if (!scope.rowCount) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(409).send({ code: "invitation_terminal" });
+        }
+        await expireInvitations(client, { invitationId: request.params.invitationId });
         revoked = await client.query(
           "UPDATE invitations i SET status='revoked',revoked_at=COALESCE(i.revoked_at,now()),secret_envelope=NULL,delivery_status=CASE WHEN i.delivery_status='queued' THEN 'uncertain' ELSE i.delivery_status END FROM memberships m WHERE i.id=$1 AND m.team_id=i.team_id AND m.user_id=$2 AND m.role='administrator' AND m.status='active' AND i.status='pending' RETURNING i.id",
           [request.params.invitationId, auth.userId],
         );
-        await client.query("COMMIT");
+        if (revoked.rowCount) {
+          await settleTerminalInvitationDelivery(client, [request.params.invitationId]);
+          if (!(await commitActivity(client, auth, reply))) return reply;
+        } else {
+          await commitOwned(client);
+        }
       } catch (error) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         throw error;
       } finally {
         client.release();
@@ -743,7 +1126,7 @@ export function createApp(
           .code(503)
           .send({ code: "delivery_configuration_unavailable" });
       const confirmed = z
-        .object({ uncertainResendConfirmed: z.boolean().default(false) })
+        .object({ confirmAttempt: z.object({ id: z.uuid(), generation: z.number().int().positive() }).strict().optional() })
         .strict()
         .safeParse(request.body);
       if (!confirmed.success)
@@ -751,106 +1134,153 @@ export function createApp(
       const found = await pool.query<
         InvitationRecord & { team_name: string; inviter_name: string }
       >(
-        "SELECT i.id,i.team_id,i.email,i.role,i.status,i.expires_at,i.secret_envelope,i.delivery_status,i.delivery_attempts,t.name team_name,u.display_name inviter_name FROM invitations i JOIN teams t ON t.id=i.team_id JOIN memberships m ON m.team_id=i.team_id AND m.user_id=$2 AND m.role='administrator' AND m.status='active' JOIN users u ON u.id=$2 WHERE i.id=$1",
+        "SELECT i.id,i.team_id,i.email,i.role,i.status,i.expires_at,i.secret_envelope,i.delivery_status,i.delivery_attempts,i.current_delivery_attempt_id,t.name team_name,u.display_name inviter_name FROM invitations i JOIN teams t ON t.id=i.team_id JOIN memberships m ON m.team_id=i.team_id AND m.user_id=$2 AND m.role='administrator' AND m.status='active' JOIN users u ON u.id=$2 WHERE i.id=$1",
         [request.params.invitationId, auth.userId],
       );
       const row = found.rows[0];
       const conflict = deliveryAttemptConflict(
         row,
-        confirmed.data.uncertainResendConfirmed,
+        Boolean(confirmed.data.confirmAttempt),
       );
       if (conflict) return reply.code(409).send({ code: conflict });
       const deliveryRow = row!;
-      let invitationUrl: string;
-      try {
-        invitationUrl = buildInvitationUrl(
-          publicOrigin,
-          openRetainedInvitationSecret(deliveryRow),
-        );
-      } catch {
-        return reply.code(409).send({ code: "invitation_secret_unavailable" });
-      }
-      const message = buildInvitationMessage({
-        teamName: deliveryRow.team_name,
-        inviterName: deliveryRow.inviter_name,
-        role: deliveryRow.role,
-        expiresAt: new Date(deliveryRow.expires_at).toISOString(),
-        invitationUrl,
-      });
+      let message: ReturnType<typeof buildInvitationMessage>;
+      let sendDeadline = Number.POSITIVE_INFINITY;
       const attemptId = randomUUID();
-      const attemptGeneration = (deliveryRow.delivery_attempts ?? 0) + 1;
-      const deliveryPermit = {generation:options.writerGeneration?.(),nonce:options.writerNonce?.()};
-      const claimClient = await pool.connect();
+      let attemptGeneration: number;
+      const deliveryPermit = httpPermits.get(request)!;
+      if (deliverySettlements.size >= 64)
+        return reply.code(503).send({ code: "delivery_reconciliation_busy" });
+      const settlement = { invitationId: deliveryRow.id, permit: deliveryPermit, recover: false };
+      deliverySettlements.set(attemptId, settlement);
       try {
-        if (!(await beginAuthorityTransaction(claimClient, deliveryPermit)))
-          return reply.code(503).send({ code: "writer_ownership_lost" });
-        const administrator = await claimClient.query(
-          "SELECT 1 FROM memberships WHERE team_id=$1 AND user_id=$2 AND role='administrator' AND status='active' FOR SHARE",
-          [deliveryRow.team_id, auth.userId],
-        );
-        if (!administrator.rowCount) {
-          await claimClient.query("ROLLBACK");
-          return reply.code(404).send({ code: "team_not_found" });
+        const claimClient = await pool.connect();
+        let claimCommitStarted = false;
+        try {
+          if (!(await beginAuthorityTransaction(claimClient, deliveryPermit)))
+            return reply.code(503).send({ code: "writer_ownership_lost" });
+          if (!(await lockLookupAdmin(claimClient, auth, deliveryRow.team_id))) {
+            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
+            return reply.code(404).send({ code: "team_not_found" });
+          }
+          await expireInvitations(claimClient, { invitationId: deliveryRow.id });
+          const checkedAt = performance.now();
+          const eligible = await claimClient.query<{ delay_ms: string; delivery_status: InvitationRecord["delivery_status"]; delivery_attempts: number; current_delivery_attempt_id: string | null; current_attempt_generation: number | null }> (
+            "SELECT id, delivery_status, delivery_attempts, current_delivery_attempt_id, (SELECT generation FROM invitation_delivery_attempts WHERE id=invitations.current_delivery_attempt_id) AS current_attempt_generation, GREATEST(0,floor(EXTRACT(EPOCH FROM (expires_at-clock_timestamp()))*1000))::bigint AS delay_ms FROM invitations WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() FOR UPDATE",
+            [deliveryRow.id],
+          );
+          if (!eligible.rowCount) {
+            await commitOwned(claimClient);
+            return reply.code(409).send({ code: "delivery_not_eligible" });
+          }
+          const current = eligible.rows[0]!;
+          const reference = confirmed.data.confirmAttempt;
+          if (current.delivery_status !== deliveryRow.delivery_status ||
+              (current.delivery_status === "uncertain" && (!reference ||
+                reference.id !== current.current_delivery_attempt_id || reference.generation !== current.current_attempt_generation)) ||
+              (current.delivery_status !== "uncertain" && reference)) {
+            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
+            return reply.code(409).send({ code: "delivery_attempt_changed" });
+          }
+          attemptGeneration = current.delivery_attempts + 1;
+          sendDeadline = checkedAt + Number(eligible.rows[0]?.delay_ms ?? Number.POSITIVE_INFINITY);
+          let invitationUrl: string;
+          try {
+            invitationUrl = buildInvitationUrl(
+              publicOrigin,
+              openRetainedInvitationSecret(deliveryRow),
+            );
+          } catch {
+            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
+            return reply.code(409).send({ code: "invitation_secret_unavailable" });
+          }
+          message = buildInvitationMessage({
+            teamName: deliveryRow.team_name,
+            inviterName: deliveryRow.inviter_name,
+            role: deliveryRow.role,
+            expiresAt: new Date(deliveryRow.expires_at).toISOString(),
+            invitationUrl,
+          });
+          await claimClient.query(
+            "INSERT INTO invitation_delivery_attempts(id,invitation_id,generation,status,recipient_email,selected_role,transport) VALUES($1,$2,$3,'sending',$4,$5,$6)",
+            [
+              attemptId,
+              deliveryRow.id,
+              attemptGeneration,
+              deliveryRow.email,
+              deliveryRow.role,
+              options.deliveryTransport ?? "local_capture",
+            ],
+          );
+          const claimed = await claimClient.query(
+            "UPDATE invitations SET delivery_status='queued',delivery_attempts=$3,current_delivery_attempt_id=$4 WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND delivery_status=$2 RETURNING id",
+            [
+              deliveryRow.id,
+              deliveryRow.delivery_status,
+              attemptGeneration,
+              attemptId,
+            ],
+          );
+          if (!claimed.rowCount) {
+            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
+            return reply.code(409).send({ code: "delivery_not_eligible" });
+          }
+          claimCommitStarted = true;
+          await commitOwned(claimClient);
+        } catch (error) {
+          // A lost claim acknowledgement may have committed without any send.
+          settlement.recover = claimCommitStarted;
+          if (!committed.has(claimClient)) {
+            await claimClient.query("ROLLBACK").catch(() => { settlement.recover ||= claimCommitStarted; });
+          }
+          if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") throw error;
+          return deliveryClaimFailure(error, reply);
+        } finally {
+          claimClient.release(settlement.recover);
         }
-        await claimClient.query(
-          "INSERT INTO invitation_delivery_attempts(id,invitation_id,generation,status,recipient_email,selected_role,transport) VALUES($1,$2,$3,'sending',$4,$5,$6)",
-          [
-            attemptId,
-            deliveryRow.id,
-            attemptGeneration,
-            deliveryRow.email,
-            deliveryRow.role,
-            options.deliveryTransport ?? "local_capture",
-          ],
-        );
-        const claimed = await claimClient.query(
-          "UPDATE invitations SET delivery_status='queued',delivery_attempts=$3,current_delivery_attempt_id=$4 WHERE id=$1 AND status='pending' AND expires_at>now() AND delivery_status=$2 RETURNING id",
-          [
-            deliveryRow.id,
-            deliveryRow.delivery_status,
-            attemptGeneration,
-            attemptId,
-          ],
-        );
-        if (!claimed.rowCount) {
-          await claimClient.query("ROLLBACK");
-          return reply.code(409).send({ code: "delivery_not_eligible" });
-        }
-        await claimClient.query("COMMIT");
-      } catch (error) {
-        await claimClient.query("ROLLBACK");
-        return deliveryClaimFailure(error, reply);
-      } finally {
-        claimClient.release();
-      }
-      const outcome = await sendInvitation({
-        messageId: attemptId,
-        to: deliveryRow.email,
-        ...message,
-      });
-      const completionClient = await pool.connect();
-      let completed;
-      try {
-        if (!(await beginAuthorityTransaction(completionClient, deliveryPermit)))
+        if (deliveryPermit.generation !== options.writerGeneration?.() || deliveryPermit.nonce !== options.writerNonce?.())
           return reply.code(503).send({ code: "writer_ownership_lost" });
-        completed = await completionClient.query(
-          "UPDATE invitations SET delivery_status=$3,last_delivery_at=now() WHERE id=$1 AND status='pending' AND current_delivery_attempt_id=$2 RETURNING id",
-          [deliveryRow.id, attemptId, outcome],
-        );
-        await completionClient.query(
-          "UPDATE invitation_delivery_attempts SET status=$2,outcome_code=$2,completed_at=now() WHERE id=$1 AND status='sending'",
-          [attemptId, completed.rowCount ? outcome : "uncertain"],
-        );
-        await completionClient.query("COMMIT");
-      } catch (error) {
-        await completionClient.query("ROLLBACK");
-        throw error;
+        const outcome = performance.now() >= sendDeadline
+          ? "uncertain"
+          : await sendInvitation({ messageId: attemptId, to: deliveryRow.email, ...message });
+        let completionClient: PoolClient | undefined;
+        let completed;
+        let completionRenewal: SessionRenewal | undefined;
+        try {
+          completionClient = await pool.connect();
+          if (!(await beginAuthorityTransaction(completionClient, deliveryPermit)))
+            return reply.code(503).send({ code: "writer_ownership_lost" });
+          const currentAdmin = await lockLookupAdmin(completionClient, auth, deliveryRow.team_id);
+          await expireInvitations(completionClient, { invitationId: deliveryRow.id });
+          completed = await completionClient.query(
+            "UPDATE invitations SET delivery_status=$3,last_delivery_at=now() WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND current_delivery_attempt_id=$2 RETURNING id",
+            [deliveryRow.id, attemptId, outcome],
+          );
+          if (!completed.rowCount)
+            await expireInvitations(completionClient, { invitationId: deliveryRow.id });
+          await completionClient.query(
+            "UPDATE invitation_delivery_attempts SET status=$2,outcome_code=$2,completed_at=now() WHERE id=$1 AND status='sending'",
+            [attemptId, completed.rowCount ? outcome : "uncertain"],
+          );
+          if (completed.rowCount && currentAdmin)
+            completionRenewal = await renewSession(completionClient, auth.sessionDigest);
+          await commitOwned(completionClient);
+        } catch (error) {
+          settlement.recover = true;
+          if (completionClient && !committed.has(completionClient)) await completionClient.query("ROLLBACK").catch(() => {});
+          throw error;
+        } finally {
+          completionClient?.release(settlement.recover);
+        }
+        if (!completed.rowCount)
+          return reply.code(409).send({ code: "invitation_terminal" });
+        if (!completionRenewal?.allowed)
+          return reply.code(401).send({ code: "authentication_required" });
+        publishDeadline(auth.sessionDigest, completionRenewal);
+        return { deliveryStatus: outcome, currentAttempt: { id: attemptId, generation: attemptGeneration }, deliveryTransport: options.deliveryTransport ?? "local_capture" };
       } finally {
-        completionClient.release();
+        if (!settlement.recover || !options.isWriterReady) deliverySettlements.delete(attemptId);
       }
-      if (!completed.rowCount)
-        return reply.code(409).send({ code: "invitation_terminal" });
-      return { deliveryStatus: outcome, deliveryTransport: options.deliveryTransport ?? "local_capture" };
     },
   );
   app.post("/api/invitations/accept", async (request, reply) => {
@@ -860,20 +1290,35 @@ export function createApp(
     const authenticated = await authenticate(request, pool);
     const client = await pool.connect();
     try {
-      if (!(await beginAuthorityTransaction(client)))
+      if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
+      if (authenticated) {
+        const active = await client.query(
+          "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
+          [authenticated.sessionDigest],
+        );
+        if (!active.rowCount) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(401).send({ code: "authentication_required" });
+        }
+      }
+      await expireInvitations(client, { tokenDigest: digest(parsed.data.token) });
       const invitation = await client.query<{
         id: string;
         team_id: string;
         email: string;
         role: string;
       }>(
-        "SELECT id,team_id,email,role FROM invitations WHERE token_digest=$1 AND status='pending' AND expires_at>now() FOR UPDATE",
+        "SELECT id,team_id,email,role FROM invitations WHERE token_digest=$1 AND status='pending' AND expires_at>clock_timestamp() FOR UPDATE",
         [digest(parsed.data.token)],
       );
       const row = invitation.rows[0];
-      if (row?.email !== normalizeEmail(parsed.data.email)) {
-        await client.query("ROLLBACK");
+      if (!row) {
+        await commitOwned(client);
+        return reply.code(409).send({ code: "invitation_invalid" });
+      }
+      if (row.email !== normalizeEmail(parsed.data.email)) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply.code(409).send({ code: "invitation_invalid" });
       }
       const existing = await client.query<{ id: string }>(
@@ -882,7 +1327,7 @@ export function createApp(
       );
       if (existing.rowCount) {
         if (authenticated?.userId !== existing.rows[0]!.id) {
-          await client.query("ROLLBACK");
+          if (!committed.has(client)) await client.query("ROLLBACK");
           return reply
             .code(401)
             .send({ code: "existing_identity_login_required" });
@@ -891,11 +1336,16 @@ export function createApp(
           "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4) ON CONFLICT(team_id,user_id) WHERE status='active' DO NOTHING",
           [randomUUID(), row.team_id, authenticated.userId, row.role],
         );
-        await client.query(
-          "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1",
+        const accepted = await client.query(
+          "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
           [row.id],
         );
-        await client.query("COMMIT");
+        if (!accepted.rowCount) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(409).send({ code: "invitation_invalid" });
+        }
+        await settleTerminalInvitationDelivery(client, [row.id]);
+        if (!(await commitActivity(client, authenticated, reply))) return reply;
         return reply.code(200).send({ userId: authenticated.userId });
       }
       if (
@@ -903,7 +1353,7 @@ export function createApp(
         !parsed.data.password ||
         !validatePassword(parsed.data.password).ok
       ) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply.code(422).send({ code: "invitation_invalid" });
       }
       const userId = randomUUID();
@@ -911,7 +1361,7 @@ export function createApp(
         "sessions",
         client,
       );
-      const csrf = randomBytes(32).toString("base64url");
+      const csrf = sessionCsrf(session);
       await client.query(
         "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
         [
@@ -925,15 +1375,20 @@ export function createApp(
         "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4)",
         [randomUUID(), row.team_id, userId, row.role],
       );
-      await client.query(
-        "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1",
+      const accepted = await client.query(
+        "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
         [row.id],
       );
+      if (!accepted.rowCount) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(409).send({ code: "invitation_invalid" });
+      }
+      await settleTerminalInvitationDelivery(client, [row.id]);
       await client.query(
         "INSERT INTO sessions(id_digest,user_id,csrf_digest,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,now()+interval '12 hours',now()+interval '30 minutes')",
         [sessionDigest, userId, digest(csrf)],
       );
-      await client.query("COMMIT");
+      await commitOwned(client);
       reply.setCookie("commonfield_session", session, {
         httpOnly: true,
         sameSite: "lax",
@@ -943,7 +1398,7 @@ export function createApp(
       });
       return reply.code(201).send({ userId, csrf });
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
@@ -957,9 +1412,12 @@ export function createApp(
         return reply.code(401).send({ code: "authentication_required" });
       if (!protectedMutation(request, auth, publicOrigin))
         return reply.code(403).send({ code: "request_protection_failed" });
+      const affectedSubscriptions = () => [...subscriptions.values()]
+        .flatMap((set) => [...set])
+        .filter((sub) => sub.userId === request.params.userId && sub.teamId === request.params.teamId);
       const client = await pool.connect();
       try {
-        if (!(await beginAuthorityTransaction(client)))
+        if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
           return reply.code(503).send({ code: "writer_ownership_lost" });
         await client.query(
           "SELECT id_digest FROM sessions WHERE user_id IN ($1,$2) ORDER BY id_digest FOR UPDATE",
@@ -970,7 +1428,7 @@ export function createApp(
           role: string;
           status: string;
         }>(
-          "SELECT user_id,role,status FROM memberships WHERE team_id=$1 AND user_id IN ($2,$3) ORDER BY user_id FOR UPDATE",
+          "SELECT user_id,role,status FROM memberships WHERE team_id=$1 AND (user_id IN ($2,$3) OR (role='administrator' AND status='active')) ORDER BY user_id FOR UPDATE",
           [request.params.teamId, auth.userId, request.params.userId],
         );
         const admin = memberships.rows.some(
@@ -980,16 +1438,31 @@ export function createApp(
             row.status === "active",
         );
         if (!admin) {
-          await client.query("ROLLBACK");
+          if (!committed.has(client)) await client.query("ROLLBACK");
           return reply.code(404).send({ code: "team_not_found" });
+        }
+        // Lock active administrators in the same order as the target so two
+        // concurrent removals cannot each rely on the other administrator.
+        const activeAdmins = memberships.rows.filter(({ role, status }) =>
+          role === "administrator" && status === "active");
+        if (activeAdmins.length === 1 && activeAdmins[0]?.user_id === request.params.userId) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(409).send({ code: "last_administrator" });
         }
         await client.query(
           "UPDATE memberships SET status='revoked',revoked_at=COALESCE(revoked_at,now()) WHERE team_id=$1 AND user_id=$2",
           [request.params.teamId, request.params.userId],
         );
-        await client.query("COMMIT");
+        const renewed = await renewSession(client, auth.sessionDigest);
+        if (!renewed.allowed) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(401).send({ code: "authentication_required" });
+        }
+        for (const sub of affectedSubscriptions()) sub.invalidated = true;
+        await commitOwned(client);
+        publishDeadline(auth.sessionDigest, renewed);
       } catch (error) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         throw error;
       } finally {
         client.release();
@@ -1000,31 +1473,21 @@ export function createApp(
         teamId: request.params.teamId,
         targetId: request.params.userId,
       });
-      const affected = [...subscriptions.values()]
-        .flatMap((set) => [...set])
-        .filter(
-          (subscription) => subscription.userId === request.params.userId,
-        );
+      closeTeams(({ origin }) => origin.actorId === request.params.userId &&
+        origin.teamId === request.params.teamId, "membership_revoked");
+      for (const subscription of affectedSubscriptions()) pendingTerminations.add(subscription);
+      const affected = [...pendingTerminations].filter(
+        (sub) => sub.userId === request.params.userId && sub.teamId === request.params.teamId,
+      );
       for (const set of subscriptions.values())
         for (const subscription of affected) {
           set.delete(subscription);
-          if (subscription.generationSubscription)
-            deliveries.unsubscribe(subscription.generationSubscription);
+          if (subscription.generationSubscription) deliveries.unsubscribe(subscription.generationSubscription);
         }
       try {
-        await Promise.all(
-          affected.map((subscription) =>
-            options.terminateSubscription
-              ? options.terminateSubscription(subscription.socket)
-              : Promise.resolve(
-                  subscription.socket.close(4403, "membership_revoked"),
-                ),
-          ),
-        );
+        await Promise.all(affected.map(terminateMembershipSocket));
       } catch {
-        return reply
-          .code(503)
-          .send({ code: "revocation_termination_pending", retryable: true });
+        return reply.code(503).send({ code: "revocation_termination_pending", retryable: true });
       }
       return reply.code(204).send();
     },
@@ -1032,16 +1495,20 @@ export function createApp(
   app.get("/api/session", async (request, reply) => {
     const auth = await authenticate(request, pool);
     if (!auth) return reply.code(401).send({ code: "authentication_required" });
-    const csrf = randomBytes(32).toString("base64url");
     const client = await pool.connect();
     let board: { rows: { id: string; team_id: string; role: string }[] };
+    let members: { id: string; email: string; role: string }[] = [];
     try {
-      if (!(await beginAuthorityTransaction(client)))
+      if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
-      await client.query(
-        "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() FOR UPDATE",
+      const session = await client.query(
+        "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
         [auth.sessionDigest],
       );
+      if (!session.rowCount) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(401).send({ code: "authentication_required" });
+      }
       board = await client.query<{
         id: string;
         team_id: string;
@@ -1050,42 +1517,40 @@ export function createApp(
         "SELECT b.id,b.team_id,m.role FROM boards b JOIN memberships m ON m.team_id=b.team_id WHERE m.user_id=$1 AND m.status='active' ORDER BY b.created_at LIMIT 1 FOR UPDATE OF m",
         [auth.userId],
       );
-      const renewed = await client.query(
-        "UPDATE sessions SET csrf_digest=$2,last_seen_at=now(),idle_expires_at=LEAST(absolute_expires_at,now()+interval '30 minutes'),deadline_version=deadline_version+1 WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() RETURNING deadline_version",
-        [auth.sessionDigest, digest(csrf)],
-      );
-      if (!renewed.rowCount) {
-        await client.query("ROLLBACK");
-        return reply.code(401).send({ code: "authentication_required" });
+      const teamId = board.rows[0]?.team_id;
+      if (teamId) {
+        // Capture private roster data while the session and requester
+        // membership locks still order this read against revocation.
+        members = (await client.query<{ id: string; email: string; role: string }>(
+          "SELECT u.id,u.email,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=$1 AND m.status='active' ORDER BY u.email,u.id",
+          [teamId],
+        )).rows;
       }
-      await client.query("COMMIT");
+      if (board.rows[0]?.role === "administrator") {
+        await commitOwned(client);
+      } else if (!(await commitActivity(client, auth, reply))) {
+        return reply;
+      }
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
     }
     const teamId = board.rows[0]?.team_id;
-    const members = teamId
-      ? await pool.query<{ id: string; email: string; role: string }>(
-          "SELECT u.id,u.email,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=$1 AND m.status='active' ORDER BY u.email,u.id",
-          [teamId],
-        )
-      : { rows: [] };
-    const invitationRows =
+    const invitations =
       teamId && board.rows[0]?.role === "administrator"
-        ? await pool.query<InvitationRecord>(
-            "SELECT i.id,i.team_id,i.email,i.role,i.status,i.expires_at,i.secret_envelope,i.delivery_status,a.transport delivery_transport FROM invitations i LEFT JOIN invitation_delivery_attempts a ON a.id=i.current_delivery_attempt_id WHERE i.team_id=$1 ORDER BY i.created_at,i.id",
-            [teamId],
-          )
-        : { rows: [] };
+        ? await lookupInvitations(auth, teamId, reply, httpPermits.get(request)!)
+        : [];
+    if (reply.sent) return reply;
     return {
-      csrf,
+      csrf: auth.csrfToken,
+      actorId: auth.userId,
       boardId: board.rows[0]?.id,
       teamId,
       role: board.rows[0]?.role,
-      members: members.rows,
-      invitations: invitationRows.rows.map(invitationDto),
+      members,
+      invitations,
       deliveryAvailable: Boolean(options.deliverInvitation),
       deliveryTransport: options.deliveryTransport ?? "local_capture",
     };
@@ -1096,30 +1561,60 @@ export function createApp(
       const auth = await authenticate(request, pool);
       if (!auth)
         return reply.code(401).send({ code: "authentication_required" });
-      const result = await pool.query(
-        "SELECT b.id,b.name FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1",
-        [request.params.boardId, auth.userId],
-      );
-      if (!result.rows[0])
-        return reply.code(404).send({ code: "board_not_found" });
-      const row = result.rows[0];
-      const notes = await pool.query(
-        "SELECT id,text,x,y,color,version FROM stickies WHERE board_id=$1 ORDER BY updated_at,id",
-        [request.params.boardId],
-      );
-      const stickies = notes.rows.map((note) => ({
-        ...note,
-        x: Number(note.x),
-        y: Number(note.y),
-        color: note.color,
-        version: Number(note.version),
-      }));
-      return {
-        id: row.id,
-        name: row.name,
-        stickies,
-        sticky: stickies[0] ?? null,
-      };
+      const client = await pool.connect();
+      try {
+        if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
+          return reply.code(503).send({ code: "writer_ownership_lost" });
+        const session = await client.query(
+          "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
+          [auth.sessionDigest],
+        );
+        if (!session.rowCount) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(401).send({ code: "authentication_required" });
+        }
+        const result = await client.query(
+          "SELECT b.id,b.name FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
+          [request.params.boardId, auth.userId],
+        );
+        if (!result.rows[0]) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(404).send({ code: "board_not_found" });
+        }
+        const row = result.rows[0];
+        const cut = receiptDigestKey ? (await client.query<{ canvas_event_cursor: string }>(
+          "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 FOR SHARE", [request.params.boardId],
+        )).rows[0] : undefined;
+        if (receiptDigestKey && !cut) {
+          await client.query("ROLLBACK");
+          return reply.code(404).send({ code: "board_not_found" });
+        }
+        const notes = await client.query(
+          "SELECT id,text,x,y,color,version FROM stickies WHERE board_id=$1 ORDER BY updated_at,id",
+          [request.params.boardId],
+        );
+        const stickies = notes.rows.map((note) => ({
+          ...note,
+          x: Number(note.x),
+          y: Number(note.y),
+          color: note.color,
+          version: Number(note.version),
+        }));
+        if (!(await commitActivity(client, auth, reply))) return reply;
+        if (cut) reply.header("Cache-Control", "no-store");
+        return {
+          id: row.id,
+          name: row.name,
+          ...(cut ? { legacyTextLease: true, eventCursor: cut.canvas_event_cursor, teamsCanvas: "teams-v1" } : {}),
+          stickies,
+          sticky: stickies[0] ?? null,
+        };
+      } catch (error) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
     },
   );
   app.post<{ Params: { boardId: string } }>(
@@ -1138,9 +1633,10 @@ export function createApp(
       reply.code(503).send({ code: "writer_ownership_lost" });
       return null;
     }
-    const permitGeneration = options.writerGeneration?.();
+    const { generation: permitGeneration, nonce: permitNonce } = httpPermits.get(request)!;
     if (permitGeneration !== undefined && permitGeneration !== null)
       deliveries.activate(permitGeneration);
+    const checkLease = captureLegacyLease(request, httpPermits.get(request)!);
     const auth = await authenticate(request, pool);
     if (!auth) {
       reply.code(401).send({ code: "authentication_required" });
@@ -1164,8 +1660,65 @@ export function createApp(
       reply.code(422).send({ code: valid.code });
       return null;
     }
-    return { auth, data: parsed.data, text: valid.value, permitGeneration };
+    return { auth, data: parsed.data, text: valid.value, permitGeneration, permitNonce, checkLease: checkLease(auth) };
   }
+
+  app.post<{ Params: { boardId: string } }>("/api/boards/:boardId/operation-status", async (request, reply) => {
+    if (!receiptDigestKey) return reply.code(404).send({ code: "board_not_found" });
+    const prepared = await prepareSpatialMutation(request, reply);
+    if (!prepared) return;
+    const { auth, data, text } = prepared;
+    const boardId = request.params.boardId;
+    if (!z.uuid().safeParse(boardId).success || !data.operationKind ||
+        (data.operationKind !== "create" && !data.stickyId)) return reply.code(422).send({ code: "invalid_mutation" });
+    const permit = httpPermits.get(request);
+    const client = await pool.connect();
+    try {
+      if (!(await beginAuthorityTransaction(client, permit))) throw ownershipFailure();
+      await client.query("SET LOCAL transaction_timeout = '2s'");
+      await client.query("SET LOCAL lock_timeout = '1s'");
+      const access = await spatialAccess(client, auth, boardId);
+      if (access.code) return reply.code(accessFailureStatus(access.code)).send({ code: access.code });
+      await lockLegacyCanvasWrite(client, boardId, data.operationId);
+      if (!permit || !ownsPermit(permit)) throw ownershipFailure();
+      const prior = await readSpatialReceipt(client, data.operationId);
+      let state: "committed" | "retired" | "conflict" | "not-recorded";
+      if (prior) {
+        const target = data.stickyId ?? prior.sticky_id;
+        const binding = Buffer.from(spatialBinding(auth.userId, access.teamId!, boardId, target,
+          data, text, data.operationKind), "hex");
+        if (prior.operation_kind !== data.operationKind || prior.request_digest.length !== binding.length ||
+            !timingSafeEqual(prior.request_digest, binding))
+          return reply.code(404).send({ code: "board_not_found" });
+        state = "committed";
+      } else if (data.operationKind === "create") {
+        state = "not-recorded";
+      } else {
+        const stored = await client.query<{ version: string | null; retired: boolean }>(`
+          SELECT (SELECT version FROM public.stickies WHERE board_id=$1 AND id=$2) AS version,
+                 EXISTS(SELECT 1 FROM public.canvas_retained_group_ids WHERE board_id=$1 AND object_id=$2 AND kind='sticky') AS retired`,
+          [boardId, data.stickyId]);
+        const row = stored.rows[0];
+        if (row?.version != null) state = BigInt(row.version) > BigInt(data.expectedVersion) ? "conflict" : "not-recorded";
+        else if (row?.retired || (await readRecentDeletionMarkers(client, boardId)).some((item) =>
+          item.id === data.stickyId && item.kind === "sticky")) state = "retired";
+        else return reply.code(404).send({ code: "board_not_found" });
+      }
+      const alive = await spatialAccess(client, auth, boardId);
+      if (alive.code) return reply.code(accessFailureStatus(alive.code)).send({ code: alive.code });
+      if (!ownsPermit(permit)) throw ownershipFailure();
+      const { rows: [cut] } = await client.query<{ canvas_event_cursor: string }>(
+        "SELECT canvas_event_cursor FROM public.boards WHERE id=$1", [boardId],
+      );
+      return reply.header("Cache-Control", "no-store").send({ state, operationId: data.operationId,
+        eventCursor: cut!.canvas_event_cursor,
+        ...(state === "committed" && prior ? { targetId: prior.sticky_id, version: Number(prior.committed_version) } : {}) });
+    } finally {
+      let discard = false;
+      await client.query("ROLLBACK").catch(() => { discard = true; });
+      client.release(discard);
+    }
+  });
 
   async function spatialMutation(
     request: FastifyRequest<{ Params: { boardId: string; stickyId?: string } }>,
@@ -1174,22 +1727,54 @@ export function createApp(
   ) {
     const prepared = await prepareSpatialMutation(request, reply);
     if (!prepared) return;
-    const { auth, data, text, permitGeneration } = prepared;
+    const { auth, data, text, permitGeneration, permitNonce, checkLease } = prepared;
     const client = await pool.connect();
     try {
-      if (!(await beginAuthorityTransaction(client))) {
+      if (!(await beginAuthorityTransaction(client, { generation: permitGeneration, nonce: permitNonce }))) {
         return reply.code(503).send({ code: "writer_ownership_lost" });
       }
       const access = await spatialAccess(client, auth, request.params.boardId);
       if (access.code) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply
           .code(accessFailureStatus(access.code))
           .send({ code: access.code });
       }
+      const operationKind =
+        data.operationKind ?? (creating ? "create" : "text");
+      if (!validOperationKind(creating, operationKind)) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(409).send({ code: "operation_conflict" });
+      }
+      if (receiptDigestKey) await lockLegacyCanvasWrite(client, request.params.boardId, data.operationId);
+      const receiptRow = await readSpatialReceipt(client, data.operationId);
       const id = creating
-        ? (data.stickyId ?? randomUUID())
+        ? (data.stickyId ?? receiptRow?.sticky_id ?? randomUUID())
         : request.params.stickyId!;
+      const binding = spatialBinding(auth.userId, access.teamId!, request.params.boardId, id, data, text, operationKind);
+      const receipt = spatialReceipt(receiptRow, binding, operationKind);
+      if (receipt.state === "conflict") {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return reply.code(409).send({ code: "operation_conflict" });
+      }
+      if (receipt.state === "replay") {
+        await options.beforeMutationCommit?.();
+        const renewed = await renewSession(client, auth.sessionDigest);
+        if (!renewed.allowed) {
+          if (!committed.has(client)) await client.query("ROLLBACK");
+          return reply.code(401).send({ code: "authentication_required" });
+        }
+        await commitOwned(client);
+        publishDeadline(auth.sessionDigest, renewed);
+        if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
+            permitNonce !== options.writerNonce?.())
+          return reply.code(503).send({ code: "writer_ownership_lost" });
+        return receipt.outcome;
+      }
+      if (receiptDigestKey && creating && await reservedForLegacySticky(client, request.params.boardId, id)) {
+        await client.query("ROLLBACK");
+        return reply.code(409).send({ code: "operation_conflict" });
+      }
       const current = await client.query<{
         text: string;
         x: number;
@@ -1200,35 +1785,11 @@ export function createApp(
         "SELECT text,x,y,color,version FROM stickies WHERE id=$1 AND board_id=$2 FOR UPDATE",
         [id, request.params.boardId],
       );
-      const operationKind =
-        data.operationKind ?? (creating ? "create" : "text");
-      if (!validOperationKind(creating, operationKind)) {
-        await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      const binding = operationBinding({
-        actorId: auth.userId,
-        teamId: access.teamId!,
-        boardId: request.params.boardId,
-        stickyId: id,
-        text: `${operationKind}\u0000${text}\u0000${data.x}\u0000${data.y}\u0000${data.color}`,
-        expectedVersion: String(data.expectedVersion),
-      });
-      const receipt = await spatialReceipt(
-        client,
-        data.operationId,
-        binding,
-        operationKind,
-      );
-      if (receipt.state === "conflict") {
-        await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      if (receipt.state === "replay") {
-        await client.query("COMMIT");
-        return receipt.outcome;
-      }
       const version = current.rows[0] ? Number(current.rows[0].version) : 0;
+      if (receiptDigestKey && !creating && operationKind === "text" && current.rows[0] && !await checkLease(client, id)) {
+        await client.query("ROLLBACK");
+        return reply.code(403).send({ code: "connection_unavailable" });
+      }
       const conflict = spatialVersionConflict(
         current.rows[0],
         creating,
@@ -1236,11 +1797,29 @@ export function createApp(
         id,
       );
       if (conflict !== undefined) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply.code(409).send({
           code: "version_conflict",
           canonical: conflict,
         });
+      }
+      const prior = current.rows[0];
+      if (receiptDigestKey && prior) {
+        if ((operationKind !== "text" && text !== prior.text) ||
+            (operationKind !== "position" && (data.x !== prior.x || data.y !== prior.y)) ||
+            (operationKind !== "color" && data.color !== prior.color)) {
+          await client.query("ROLLBACK");
+          return reply.code(409).send({ code: "version_conflict",
+            canonical: { ...prior, id, version } });
+        }
+
+      }
+      if (receiptDigestKey && prior && operationKind === "position" &&
+          !await canPersistOrderedStickyPosition(client, {
+            boardId: request.params.boardId, textLayout: await loadTextLayout(),
+          }, id, data.x, data.y)) {
+        await client.query("ROLLBACK");
+        return reply.code(409).send({ code: "operation_conflict" });
       }
       const next = version + 1;
       await persistSpatialSticky(client, creating, {
@@ -1252,6 +1831,10 @@ export function createApp(
         color: data.color,
         version: next,
       });
+      if (receiptDigestKey) {
+        const fields = creating ? createdStickyFields : [operationKind === "color" ? "colour" : operationKind];
+        await publishLegacyCanvasWrite(client, request.params.boardId, data.operationId, id, fields);
+      }
       await client.query(
         "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text,committed_x,committed_y,committed_color,operation_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         [
@@ -1270,15 +1853,17 @@ export function createApp(
         ],
       );
       await options.beforeMutationCommit?.();
-      const renewed = await client.query(
-        "UPDATE sessions SET last_seen_at=now(),idle_expires_at=LEAST(absolute_expires_at,now()+interval '30 minutes'),deadline_version=deadline_version+1 WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() RETURNING deadline_version",
-        [auth.sessionDigest],
-      );
-      if (!renewed.rowCount) {
-        await client.query("ROLLBACK");
+      const renewed = await renewSession(client, auth.sessionDigest);
+      if (!renewed.allowed) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
         return reply.code(401).send({ code: "authentication_required" });
       }
-      await client.query("COMMIT");
+      if (receiptDigestKey && prior && operationKind === "text" && !await checkLease(client, id)) {
+        await client.query("ROLLBACK");
+        return reply.code(403).send({ code: "connection_unavailable" });
+      }
+      await commitOwned(client);
+      publishDeadline(auth.sessionDigest, renewed);
       const outcome = {
         id,
         text,
@@ -1287,28 +1872,30 @@ export function createApp(
         color: data.color,
         version: next,
       };
-      if (writerPermitExpired(permitGeneration, options.writerGeneration?.()))
+      if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
+          permitNonce !== options.writerNonce?.())
         return reply.code(503).send({ code: "writer_ownership_lost" });
-      deliverCommittedSticky(request.params.boardId, permitGeneration, outcome);
+      deliverCommittedSticky(request.params.boardId, permitGeneration, outcome, data.operationId);
       return reply.code(creating ? 201 : 200).send(outcome);
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
     }
   }
   async function prepareLegacyMutation(
-    request: FastifyRequest<{ Params: { boardId: string } }>,
+    request: FastifyRequest<{ Params: { boardId: string; operationId?: string } }>,
     reply: FastifyReply,
   ) {
     if (options.isWriterReady && !options.isWriterReady()) {
       reply.code(503).send({ code: "writer_ownership_lost" });
       return null;
     }
-    const permitGeneration = options.writerGeneration?.();
+    const { generation: permitGeneration, nonce: permitNonce } = httpPermits.get(request)!;
     if (permitGeneration !== undefined && permitGeneration !== null)
       deliveries.activate(permitGeneration);
+    const checkLease = captureLegacyLease(request, httpPermits.get(request)!);
     const auth = await authenticate(request, pool);
     if (!auth) {
       reply.code(401).send({ code: "authentication_required" });
@@ -1332,26 +1919,40 @@ export function createApp(
       auth,
       parsed: parsed.data,
       text: validation.value,
+      checkLease: checkLease(auth),
       permitGeneration,
+      permitNonce,
     };
+  }
+
+  function sendProtected(subscription: Subscription, message: string) {
+    if (!subscription.invalidated && subscription.deadline &&
+        performance.now() < subscription.deadline.at)
+      subscription.socket.send(message);
   }
 
   function deliverCommittedSticky(
     boardId: string,
     permitGeneration: bigint | null | undefined,
-    outcome: { id: string; text: string; version: number },
+    outcome: { id: string; text: string; version: number; x?: number; y?: number; color?: string },
+    operationId?: string,
   ) {
     const message = JSON.stringify({
       type: "sticky.committed",
       sticky: outcome,
+      ...(receiptDigestKey && operationId ? { operationId } : {}),
     });
+    deliverLegacyFrame(boardId, permitGeneration, message);
+  }
+
+  function deliverLegacyFrame(boardId: string, permitGeneration: bigint | null | undefined, message: string) {
     if (permitGeneration === undefined) {
       for (const subscription of subscriptions.get(boardId) ?? [])
-        subscription.socket.send(message);
+        sendProtected(subscription, message);
       return;
     }
     if (permitGeneration !== null)
-      deliveries.deliver(permitGeneration, message, () => {});
+      deliveries.deliver(permitGeneration, message, () => {}, boardId);
   }
 
   app.put<{ Params: { boardId: string } }>(
@@ -1359,9 +1960,11 @@ export function createApp(
     async (request, reply) => {
       const prepared = await prepareLegacyMutation(request, reply);
       if (!prepared) return;
-      const { auth, parsed, text, permitGeneration } = prepared;
+      const { auth, parsed, text, permitGeneration, permitNonce, checkLease } = prepared;
       const client = await pool.connect();
       try {
+        permits.set(client, { generation: permitGeneration, nonce: permitNonce });
+        committed.delete(client);
         const outcome = await mutate(client, reply, {
           userId: auth.userId,
           boardId: request.params.boardId,
@@ -1369,21 +1972,23 @@ export function createApp(
           text,
           expectedVersion: parsed.expectedVersion,
           writerGeneration: permitGeneration,
-          writerNonce: options.writerNonce?.(),
+          writerNonce: permitNonce,
           sessionDigest: auth.sessionDigest,
           beforeCommit: options.beforeMutationCommit,
+          canvasCut: receiptDigestKey !== undefined,
+          checkLease,
+          commit: commitOwned,
+          committed: () => committed.has(client),
         });
         if (outcome && "version" in outcome) {
           if (
-            permitGeneration !== undefined &&
-            options.writerGeneration?.() !== permitGeneration
+            writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
+            permitNonce !== options.writerNonce?.()
           )
             return reply.code(503).send({ code: "writer_ownership_lost" });
-          deliverCommittedSticky(
-            request.params.boardId,
-            permitGeneration,
-            outcome,
-          );
+          const { renewal, replay, ...sticky } = outcome;
+          publishDeadline(auth.sessionDigest, renewal);
+          if (!replay) deliverCommittedSticky(request.params.boardId, permitGeneration, sticky, parsed.operationId);
           options.logger?.event("mutation.committed", {
             result: "delivered",
             operationId: parsed.operationId,
@@ -1395,7 +2000,7 @@ export function createApp(
               : {}),
           });
         }
-        return outcome;
+        return outcome && "version" in outcome ? { id: outcome.id, text: outcome.text, version: outcome.version } : outcome;
       } finally {
         client.release();
       }
@@ -1409,10 +2014,11 @@ export function createApp(
     boardId: string,
   ): Promise<void> {
     const activeSession = await pool.query(
-      "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now()",
+      "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp()",
       [auth.sessionDigest],
     );
     if (!activeSession.rowCount) {
+      subscription.invalidated = true;
       set.delete(subscription);
       socket.close(4401, "session_invalid");
       return;
@@ -1422,6 +2028,7 @@ export function createApp(
       [auth.userId, boardId],
     );
     if (!activeMembership.rowCount) {
+      subscription.invalidated = true;
       set.delete(subscription);
       socket.close(4403, "membership_revoked");
     }
@@ -1433,7 +2040,14 @@ export function createApp(
       send(value: string): void;
     },
     request: FastifyRequest<{ Params: { boardId: string } }>,
+    permit: { generation: bigint | null | undefined; nonce: string | null | undefined },
+    subscription: Subscription,
   ): Promise<void> {
+    if (permit.generation !== options.writerGeneration?.() || permit.nonce !== options.writerNonce?.()) {
+      subscription.invalidated = true;
+      socket.close(1013, "writer_ownership_lost");
+      return;
+    }
     const current = await authenticate(request, pool);
     if (!current) {
       socket.close(4401, "session_invalid");
@@ -1441,16 +2055,16 @@ export function createApp(
     }
     const client = await pool.connect();
     try {
-      if (!(await beginAuthorityTransaction(client))) {
+      if (!(await beginAuthorityTransaction(client, permit))) {
         socket.close(1013, "writer_ownership_lost");
         return;
       }
       const session = await client.query(
-        "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() FOR UPDATE",
+        "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
         [current.sessionDigest],
       );
       if (!session.rowCount) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         socket.close(4401, "session_invalid");
         return;
       }
@@ -1459,87 +2073,479 @@ export function createApp(
         [request.params.boardId, current.userId],
       );
       if (!membership.rowCount) {
-        await client.query("ROLLBACK");
+        if (!committed.has(client)) await client.query("ROLLBACK");
         socket.close(4403, "membership_revoked");
         return;
       }
-      await client.query(
-        "UPDATE sessions SET last_seen_at=now(),idle_expires_at=LEAST(absolute_expires_at,now()+interval '30 minutes'),deadline_version=deadline_version+1 WHERE id_digest=$1 RETURNING deadline_version",
-        [current.sessionDigest],
-      );
-      await client.query("COMMIT");
+      const renewed = await renewSession(client, current.sessionDigest);
+      if (!renewed.allowed) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        socket.close(4401, "session_invalid");
+        return;
+      }
+      await commitOwned(client);
+      publishDeadline(current.sessionDigest, renewed);
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
     }
-    socket.send(JSON.stringify({ type: "session.pong" }));
+    if (permit.generation === options.writerGeneration?.() && permit.nonce === options.writerNonce?.())
+      sendProtected(subscription, JSON.stringify({ type: "session.pong" }));
   }
 
   async function transitionExpiredSession(
     auth: Auth,
-    subscription: Subscription,
-    set: Set<Subscription>,
-  ): Promise<void> {
+    deadline: SessionDeadline,
+    permit: { generation: bigint | null | undefined; nonce: string | null | undefined },
+  ): Promise<boolean> {
     const client = await pool.connect();
     try {
-      if (!(await beginAuthorityTransaction(client))) {
-        subscription.socket.close(1013, "writer_ownership_lost");
-        return;
-      }
-      const session = await client.query<{
-        expired: boolean;
-      }>(
-        "SELECT LEAST(absolute_expires_at,idle_expires_at)<=now() AS expired FROM sessions WHERE id_digest=$1 FOR UPDATE",
+      if (!(await beginAuthorityTransaction(client, permit)))
+        throw new Error("writer_ownership_lost");
+      const session = await client.query<{ expired: boolean; deadline_version?: string }>(
+        "SELECT LEAST(absolute_expires_at,idle_expires_at)<=clock_timestamp() AS expired,deadline_version FROM sessions WHERE id_digest=$1 FOR UPDATE",
         [auth.sessionDigest],
       );
-      if (!session.rows[0]?.expired) {
-        await client.query("ROLLBACK");
-        return;
+      const row = session.rows[0];
+      if (!row?.expired || (row.deadline_version !== undefined && BigInt(row.deadline_version) !== deadline.version)) {
+        if (!committed.has(client)) await client.query("ROLLBACK");
+        return false;
       }
       await client.query(
-        "UPDATE sessions SET revoked_at=COALESCE(revoked_at,now()) WHERE id_digest=$1",
+        "UPDATE sessions SET revoked_at=COALESCE(revoked_at,clock_timestamp()),deadline_version=deadline_version+1 WHERE id_digest=$1 AND revoked_at IS NULL",
         [auth.sessionDigest],
       );
-      await client.query("COMMIT");
-      set.delete(subscription);
-      if (subscription.generationSubscription)
-        deliveries.unsubscribe(subscription.generationSubscription);
-      subscription.socket.close(4401, "session_invalid");
+      await commitOwned(client);
+      return true;
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (!committed.has(client)) await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
     }
   }
 
-  async function scheduleSessionExpiry(
-    auth: Auth,
-    subscription: Subscription,
-    set: Set<Subscription>,
-  ): Promise<ReturnType<typeof setTimeout>> {
-    const deadline = await pool.query<{ delay_ms: string }>(
-      "SELECT GREATEST(0,EXTRACT(EPOCH FROM (LEAST(absolute_expires_at,idle_expires_at)-now()))*1000)::bigint AS delay_ms FROM sessions WHERE id_digest=$1",
+  async function readSessionDeadline(auth: Auth, source: Pool | PoolClient = pool): Promise<SessionDeadline> {
+    const started = performance.now();
+    const { rows } = await source.query<{ delay_ms: string; deadline_version?: string }>(
+      "SELECT GREATEST(0,ceil(EXTRACT(EPOCH FROM (LEAST(absolute_expires_at,idle_expires_at)-clock_timestamp()))*1000))::bigint AS delay_ms,deadline_version FROM sessions WHERE id_digest=$1",
       [auth.sessionDigest],
     );
-    const delay = Math.min(
-      Number(deadline.rows[0]?.delay_ms ?? 0),
-      2_147_483_647,
-    );
-    return setTimeout(() => {
-      void transitionExpiredSession(auth, subscription, set).catch(() =>
-        subscription.socket.close(1013, "database_unavailable"),
-      );
-    }, delay);
+    return { version: BigInt(rows[0]?.deadline_version ?? 0), at: started + Number(rows[0]?.delay_ms ?? 0) };
   }
 
+  async function teamsBoardRead(
+    request: FastifyRequest<{ Params: { boardId: string; operationId?: string } }>,
+    reply: FastifyReply,
+    action: "snapshot" | "tab" | "receipt",
+  ) {
+    const diagnostic = (category: string) => {
+      if (action === "snapshot") options.snapshotDiagnostic?.(request, category);
+    };
+    diagnostic("handler-enter");
+    try {
+    const permit = httpPermits.get(request);
+    if (!permit?.generation || !permit.nonce || !ownsPermit(permit)) throw ownershipFailure();
+    diagnostic("auth-start");
+    const auth = await authenticate(request, pool);
+    diagnostic(auth ? "auth-ok" : "auth-denied");
+    if (!auth) return reply.code(401).send({ code: "authentication_required" });
+    if (action === "tab" && !protectedMutation(request, auth, publicOrigin))
+      return reply.code(403).send({ code: "request_protection_failed" });
+    const boardId = z.uuid().safeParse(request.params.boardId);
+    if (!boardId.success) return reply.code(404).send({ code: "board_not_found" });
+    diagnostic("pool-wait");
+    const client = await pool.connect();
+    diagnostic("pool-acquired");
+    try {
+      const { rows: [board] } = await client.query<{ team_id: string }>(
+        `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
+         WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
+      );
+      if (!board) return reply.code(404).send({ code: "board_not_found" });
+      const origin = {
+        actorId: auth.userId, teamId: board.team_id, boardId: boardId.data,
+        sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation), writerNonce: permit.nonce,
+        isOriginCurrent: () => ownsPermit(permit),
+      };
+      const operationId = z.uuid().safeParse(request.params.operationId);
+      let denial: TeamsOriginDenial | undefined;
+      const recordDenial = (reason: TeamsOriginDenial) => { denial = reason; };
+      if (action === "snapshot") diagnostic("layout-start");
+      const layout = action === "snapshot" ? await loadTextLayout() : undefined;
+      if (action === "snapshot") diagnostic(layout ? "cut-start" : "cut-start-no-layout");
+      const result = action === "snapshot" ? await readAuthorizedTeamsSnapshot(client, origin, layout, recordDenial) :
+        action === "tab" ? await issueTeamsTabGrant(client, origin) :
+          operationId.success && await readAuthorizedTeamsReceipt(client, origin, operationId.data, recordDenial);
+      diagnostic(result ? "cut-result" : "cut-empty");
+      if (!ownsPermit(permit) || denial === "writer_ownership_lost") throw ownershipFailure();
+      if (denial === "session_invalid") return reply.code(401).send({ code: "authentication_required" });
+      if (action === "snapshot" && !result && !denial)
+        return reply.code(503).send({ code: "database_unavailable" });
+      if (!result) return reply.code(404).send({ code: "board_not_found" });
+      return reply.header("Cache-Control", "no-store").code(action === "tab" ? 201 : 200).send(result);
+    } finally {
+      client.release();
+    }
+    } finally { diagnostic("handler-exit"); }
+  }
+
+  app.get<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/snapshot",
+    (request, reply) => teamsBoardRead(request, reply, "snapshot"));
+  app.post<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/tabs",
+    (request, reply) => teamsBoardRead(request, reply, "tab"));
+  app.get<{ Params: { boardId: string; operationId: string } }>("/api/teams/v1/boards/:boardId/receipts/:operationId",
+    (request, reply) => teamsBoardRead(request, reply, "receipt"));
+  const leaseRequest = z.strictObject({
+    action: z.enum(["acquire", "renew", "release"]), objectId: z.uuid(), tabProof: z.string().min(1).max(128),
+    proof: z.strictObject({ leaseId: z.uuid(), token: z.string().min(1).max(128),
+      connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^(0|[1-9][0-9]{0,18})$/) }).optional(),
+  }).refine(({ action, proof }) => action === "acquire" || proof !== undefined);
+  const legacyTeamsProjection = z.object({
+    id: z.uuid(), kind: z.literal("sticky"), text: z.string(), x: z.number(), y: z.number(),
+    colour: SPATIAL_MUTATION.shape.color, version: z.string().regex(/^[0-9]+$/),
+  });
+  function captureLegacyLease(request: FastifyRequest<{ Params: { boardId: string } }>, permit: ReturnType<typeof capturePermit>) {
+    const parsed = z.object({ legacyLease: legacyLeaseSchema }).safeParse(request.body);
+    const key = parsed.success ? digest(parsed.data.legacyLease.tabProof).toString("hex") : "";
+    const captured = teamsConnections.get(key);
+    return (auth: Auth) => async (client: PoolClient, objectId: string) => {
+      if (!parsed.success || !captured) return false;
+      const { tabProof, proof } = parsed.data.legacyLease;
+      const origin = captured.origin;
+      const current = () => ownsPermit(permit) && teamsConnections.get(key) === captured &&
+        teamTabs.get(origin.tabId) === key && origin.isOriginCurrent();
+      if (!current() || origin.boardId !== request.params.boardId || origin.actorId !== auth.userId ||
+          !origin.sessionDigest.equals(auth.sessionDigest) || origin.writerGeneration !== String(permit.generation) ||
+          origin.writerNonce !== permit.nonce) return false;
+      if (!await hasTeamsConnection(client, { ...origin, isOriginCurrent: current }, captured.ready.connectionId, tabProof) ||
+          !await hasTeamsTextLease(client, origin, captured.ready.connectionId, objectId, proof) || !current()) return false;
+      legacyLeaseResponses.add(request);
+      httpConnectionChecks.set(request, current);
+      return true;
+    };
+  }
+
+  async function protectTeamsMutation<T extends { tabProof: string }>(
+    request: FastifyRequest<{ Params: { boardId: string } }>, reply: FastifyReply,
+    parse: (input: unknown) => { success: true; data: T } | { success: false },
+    invalidCode: "invalid_lease" | "invalid_mutation",
+  ) {
+    const permit = httpPermits.get(request);
+    if (!permit?.generation || !permit.nonce || !ownsPermit(permit)) throw ownershipFailure();
+    const input = parse(request.body);
+    const key = input.success ? digest(input.data.tabProof).toString("hex") : "";
+    const captured = teamsConnections.get(key);
+    const auth = await authenticate(request, pool);
+    if (!auth) { reply.code(401).send({ code: "authentication_required" }); return null; }
+    if (!protectedMutation(request, auth, publicOrigin)) {
+      reply.code(403).send({ code: "request_protection_failed" }); return null;
+    }
+    if (!input.success) { reply.code(422).send({ code: invalidCode }); return null; }
+    const origin = captured?.origin;
+    const current = () => Boolean(origin && ownsPermit(permit) && teamsConnections.get(key) === captured &&
+      teamTabs.get(origin.tabId) === key && origin.isOriginCurrent());
+    if (!captured || !origin || !current() || origin.boardId !== request.params.boardId || origin.actorId !== auth.userId ||
+        !origin.sessionDigest.equals(auth.sessionDigest) ||
+        origin.writerGeneration !== String(permit.generation) || origin.writerNonce !== permit.nonce) {
+      reply.code(403).send({ code: "connection_unavailable" }); return null;
+    }
+    httpConnectionChecks.set(request, current);
+    return { origin: { ...origin, isOriginCurrent: current }, data: input.data, connectionId: captured.ready.connectionId };
+  }
+
+  app.post<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/commands", async (request, reply) => {
+    const bound = await protectTeamsMutation(request, reply, (input) => teamsCommand.safeParse(input), "invalid_mutation");
+    if (!bound) return;
+    if (!receiptDigestKey) return reply.code(503).send({ code: "command_unavailable" });
+    const client = await pool.connect();
+    let destroy = false;
+    try {
+      const result = await executeTeamsBoardCommand(client,
+        { ...bound.origin, connectionId: bound.connectionId, digestKey: receiptDigestKey,
+          textLayout: await loadTextLayout() }, bound.data, (upserts, deletions) => {
+            for (const item of deletions) {
+              if (item.kind !== "sticky") continue;
+              const version = Number(item.revision);
+              if (Number.isSafeInteger(version))
+                deliverLegacyFrame(bound.origin.boardId, BigInt(bound.origin.writerGeneration),
+                  JSON.stringify({ type: "sticky.deleted", id: item.id, version }));
+            }
+            for (const item of upserts) {
+              const parsed = legacyTeamsProjection.safeParse(item);
+              if (!parsed.success) continue;
+              const { id, text, x, y, colour, version: encoded } = parsed.data;
+              const version = Number(encoded);
+              if (Number.isSafeInteger(version))
+                deliverCommittedSticky(bound.origin.boardId, BigInt(bound.origin.writerGeneration),
+                  { id, text, x, y, color: colour, version }, bound.data.operationId);
+            }
+          });
+      if (!bound.origin.isOriginCurrent() || result.status === "denied")
+        return reply.code(403).send({ code: "connection_unavailable" });
+      if (result.status === "history-expired") {
+        protectedErrorResponses.add(request);
+        return reply.header("Cache-Control", "no-store").code(410).send({ code: "history_expired" });
+      }
+      if (result.status === "conflict") return reply.code(409).send({ code: "command_conflict" });
+      return reply.header("Cache-Control", "no-store").send(result);
+    } catch {
+      destroy = true;
+      return reply.code(503).send({ code: "operation_outcome_unknown" });
+    } finally {
+      client.release(destroy);
+    }
+  });
+
+  app.post<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/leases", async (request, reply) => {
+    const bound = await protectTeamsMutation(request, reply, (input) => leaseRequest.safeParse(input), "invalid_lease");
+    if (!bound) return;
+    const client = await pool.connect();
+    try {
+      const { proof, ...fields } = bound.data;
+      const outcome = await applyTeamsTextLease(client, bound.origin,
+        { ...fields, ...(proof ? { proof } : {}) });
+      if (!bound.origin.isOriginCurrent() || outcome.status === "denied")
+        return reply.code(403).send({ code: "connection_unavailable" });
+      if (outcome.status === "conflict") {
+        if (outcome.ownerDisplayName) protectedErrorResponses.add(request);
+        return reply.header("Cache-Control", "no-store").code(409).send({ code: "lease_conflict",
+          ...(outcome.ownerDisplayName ? { ownerDisplayName: outcome.ownerDisplayName } : {}) });
+      }
+      if (outcome.status === "released") return reply.code(204).send();
+      if (outcome.status === "granted") return reply.header("Cache-Control", "no-store").send(outcome.lease);
+    } finally {
+      client.release();
+    }
+  });
+
   app.after(() => {
-    app.get<{ Params: { boardId: string } }>(
+    app.get<{ Params: { boardId: string } }>("/ws/teams/v1/boards/:boardId", { websocket: true }, (socket, request) => {
+      const permit = capturePermit();
+      if (socket.protocol !== dualProofProfile) {
+        socket.close(4403, "request_protection_failed");
+        return;
+      }
+      if (!permit.generation || !permit.nonce || !ownsPermit(permit)) {
+        socket.close(1013, "writer_ownership_lost");
+        return;
+      }
+      const generation = String(permit.generation);
+      const nonce = permit.nonce;
+      let closed = false;
+      let busy = false;
+      let pongRequested = false;
+      let ready: TeamsConnection | undefined;
+      let connectionKey: string | undefined;
+      let cursor = "0";
+      let dropped = false;
+      const dropConnection = () => {
+        if (dropped || !connectionKey || !ready) return;
+        dropped = true;
+        const closedConnection = ready;
+        closeTeamsConnections.delete(connectionKey);
+        cursors.delete(closedConnection.ready.connectionId);
+        teamsConnections.delete(connectionKey);
+        if (teamTabs.get(ready.origin.tabId) === connectionKey) teamTabs.delete(ready.origin.tabId);
+        // Cleanup is best effort with bounded concurrent work. Expiry remains
+        // the fallback for process death, overload or a failed database call.
+        if (leaseCleanups >= 16 || !ownsPermit(permit)) return;
+        leaseCleanups++;
+        void pool.connect().then(async (client) => {
+          let discard = false;
+          try {
+            await retireTeamsConnectionLeases(client, closedConnection.origin, closedConnection.ready.connectionId);
+          } catch { discard = true; }
+          finally { client.release(discard); }
+        }).catch(() => {}).finally(() => { leaseCleanups--; });
+      };
+      const finish = (reason: TeamsDeliveryFailure | "database_unavailable" | "board_not_found") => {
+        if (closed) return;
+        closed = true;
+        dropConnection();
+        clearTimeout(firstFrame);
+        clearInterval(poll);
+        const code = reason === "session_invalid" ? 4401 : reason === "board_not_found" ? 1008 :
+          reason === "request_protection_failed" || reason === "membership_revoked" ? 4403 : 1013;
+        socket.close(code, reason);
+      };
+      const close = () => finish("request_protection_failed");
+      const unavailable = () => finish("database_unavailable");
+      const firstFrame = setTimeout(() => busy ? unavailable() : finish("backpressure_resync"), 2_000);
+      const current = () => !closed && socket.readyState === 1 && ownsPermit(permit);
+      const send = (message: unknown): TeamsDeliveryFailure | null => {
+        if (!ownsPermit(permit)) return "writer_ownership_lost";
+        if (!current()) return "backpressure_resync";
+        const serialized = JSON.stringify(message);
+        if (socket.bufferedAmount + Buffer.byteLength(serialized) > 128 * 1024) return "backpressure_resync";
+        socket.send(serialized);
+        return null;
+      };
+      let presenceFingerprint = "[]";
+      const reportedLeases = new Map<string, string>();
+      let cursorPublished = -Infinity;
+      async function deliver(pong = false) {
+        if (pong) pongRequested = true;
+        if (!ready || busy || !current()) return;
+        busy = true;
+        const { origin, ready: proof } = ready;
+        const client = await pool.connect();
+        try {
+          const peers = [];
+          for (const peer of teamsConnections.values()) {
+            if (peer.origin.boardId !== origin.boardId || peer.origin.teamId !== origin.teamId ||
+                peer.origin.writerGeneration !== origin.writerGeneration || !peer.origin.isOriginCurrent()) continue;
+            peers.push(peer.ready.connectionId);
+            if (peers.length > 64) return finish("backpressure_resync");
+          }
+          const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof,
+            cursor, (range, collaboration) => {
+              if (!range) return "request_protection_failed";
+              if (range.status === "gap")
+                return send({ type: "resync.required", reason: "gap", eventCursor: range.eventCursor }) ?? "backpressure_resync";
+              for (const event of range.events) {
+                const failure = send({ type: "board.committed", event });
+                if (failure) return failure;
+              }
+              cursor = range.eventCursor;
+              if (collaboration) {
+                const participants = new Map<string, { actorId: string; connectionId: string; displayName: string;
+                  cursor?: { x: number; y: number }; editingObjectId?: string }>();
+                const leases = new Map<string, string>();
+                for (const row of collaboration) {
+                  const point = cursors.get(row.connection_id);
+                  if (!participants.has(row.connection_id)) participants.set(row.connection_id, {
+                    actorId: row.actor_id, connectionId: row.connection_id, displayName: row.display_name,
+                    ...(point && performance.now() - point.at < 5_000 ? { cursor: point.point } : {}),
+                    ...(row.object_id ? { editingObjectId: row.object_id } : {}),
+                  });
+                  if (!row.object_id || !row.expires_at) continue;
+                  const frame = { type: "lease.changed", objectId: row.object_id, ownerConnectionId: row.connection_id,
+                    ownerDisplayName: row.display_name, expiresAt: row.expires_at.toISOString() };
+                  const fingerprint = JSON.stringify(frame);
+                  leases.set(row.object_id, fingerprint);
+                  if (reportedLeases.get(row.object_id) !== fingerprint) {
+                    const denied = send(frame);
+                    if (denied) return denied;
+                  }
+                }
+                for (const objectId of reportedLeases.keys()) {
+                  if (!leases.has(objectId)) {
+                    const denied = send({ type: "lease.changed", objectId, ownerConnectionId: null });
+                    if (denied) return denied;
+                  }
+                }
+                reportedLeases.clear();
+                for (const [objectId, fingerprint] of leases) reportedLeases.set(objectId, fingerprint);
+                const roster = [...participants.values()];
+                const fingerprint = JSON.stringify(roster);
+                if (fingerprint !== presenceFingerprint) {
+                  const denied = send({ type: "presence.changed", participants: roster });
+                  if (denied) return denied;
+                  presenceFingerprint = fingerprint;
+                }
+              }
+              if (!pongRequested) return null;
+              // The same authorized delivery services a ping received while
+              // it was waiting; no parallel or unfenced pong is sent.
+              pongRequested = false;
+              return send({ type: "session.pong" });
+            }, peers);
+          if (failure) finish(failure);
+        } finally {
+          client.release();
+          busy = false;
+        }
+      }
+      const poll = setInterval(() => {
+        if (!current()) finish("writer_ownership_lost");
+        else void deliver().catch(unavailable);
+      }, 500);
+      socket.once("close", () => {
+        closed = true;
+        dropConnection();
+        clearTimeout(firstFrame);
+        clearInterval(poll);
+      });
+      socket.on("error", () => finish("backpressure_resync"));
+      socket.on("message", (data, binary) => {
+        const value = data.toString();
+        if (binary || Buffer.byteLength(value) > 2048) { close(); return; }
+        if (ready) {
+          if (value === '{"type":"ping"}') { void deliver(true).catch(unavailable); return; }
+          let input: unknown;
+          try { input = JSON.parse(value); } catch { return; }
+          const update = cursorFrame.safeParse(input);
+          const now = performance.now();
+          if (update.success && current() && now - cursorPublished >= 100) {
+            cursorPublished = now;
+            const id = ready.ready.connectionId;
+            if (update.data.cursor) {
+              const { x, y } = update.data.cursor;
+              // The board wire schema uses quarter-unit coordinates.
+              cursors.set(id, { point: { x: Math.round(x * 4) / 4, y: Math.round(y * 4) / 4 }, at: now });
+            }
+            else cursors.delete(id);
+          }
+          return;
+        }
+        if (busy) { close(); return; }
+        busy = true;
+        void (async () => {
+          let input: unknown;
+          try { input = JSON.parse(value); } catch { close(); return; }
+          const frame = z.strictObject({ type: z.literal("subscribe"), tabProof: z.string().max(128),
+            afterCursor: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional() }).safeParse(input);
+          const boardId = z.uuid().safeParse(request.params.boardId);
+          if (!frame.success || !boardId.success) return close();
+          if (!current()) return finish("writer_ownership_lost");
+          const auth = await authenticate(request, pool);
+          if (!auth) return finish("session_invalid");
+          if (!protectedWebSocket(request, auth, publicOrigin)) return close();
+          if (!current()) return finish("writer_ownership_lost");
+          const client = await pool.connect();
+          try {
+            const { rows: [board] } = await client.query<{ team_id: string }>(
+              `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
+               WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
+            );
+            if (!board) return finish("board_not_found");
+            if (!current()) return finish("writer_ownership_lost");
+            const acceptance = await acceptTeamsContinuity(client, {
+              actorId: auth.userId, teamId: board.team_id, boardId: boardId.data, sessionDigest: auth.sessionDigest,
+              writerGeneration: generation, writerNonce: nonce, isOriginCurrent: current,
+            }, socket.protocol, frame.data.tabProof);
+            if ("denied" in acceptance) return finish(acceptance.denied);
+            const { origin, ready: proof } = acceptance;
+            const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof, null, () => {
+              const failure = send(proof);
+              if (failure) return failure;
+              const oldKey = teamTabs.get(origin.tabId);
+              if (oldKey) closeTeamsConnections.get(oldKey)?.("backpressure_resync");
+              ready = acceptance;
+              connectionKey = digest(proof.commandProof).toString("hex");
+              teamsConnections.set(connectionKey, acceptance);
+              closeTeamsConnections.set(connectionKey, finish);
+              teamTabs.set(origin.tabId, connectionKey);
+              return null;
+            });
+            if (failure) return finish(failure);
+            cursor = frame.data.afterCursor ?? proof.eventCursor;
+            clearTimeout(firstFrame);
+          } finally {
+            client.release();
+          }
+        })().catch(unavailable).finally(() => { busy = false; });
+      });
+    });
+
+    app.get<{ Params: { boardId: string }; Querystring: { recovery?: string } }>(
       "/ws/boards/:boardId",
       { websocket: true },
       async (socket, request) => {
+        const permit = capturePermit();
         const auth = await authenticate(request, pool);
         if (!auth) {
           socket.close(4401, "session_invalid");
@@ -1549,27 +2555,109 @@ export function createApp(
           socket.close(4403, "request_protection_failed");
           return;
         }
-        const allowed = await pool.query(
-          "SELECT 1 FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1",
-          [request.params.boardId, auth.userId],
-        );
-        if (!allowed.rowCount) {
-          socket.close(1008, "board_not_found");
-          return;
-        }
-        const set = subscriptions.get(request.params.boardId) ?? new Set();
+        let set = subscriptions.get(request.params.boardId) ?? new Set<Subscription>();
         const subscription: Subscription = {
           userId: auth.userId,
+          teamId: "",
           sessionDigest: auth.sessionDigest.toString("hex"),
           socket,
+          invalidated: false,
+          orderedLegacy: Boolean(receiptDigestKey && request.query?.recovery === "ordered"),
         };
-        set.add(subscription);
-        subscriptions.set(request.params.boardId, set);
-        const sessionExpiryTimer = await scheduleSessionExpiry(
-          auth,
-          subscription,
-          set,
-        );
+        let sessionExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+        let hardExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+        const currentPermit = () => ownsPermit(permit);
+        const invalidate = (code: number, reason: string) => {
+          subscription.invalidated = true;
+          clearTimeout(sessionExpiryTimer);
+          clearTimeout(hardExpiryTimer);
+          set.delete(subscription);
+          if (!set.size && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
+          if (subscription.generationSubscription)
+            deliveries.unsubscribe(subscription.generationSubscription);
+          socket.close(code, reason);
+        };
+        subscription.armDeadline = (deadline) => {
+          if (subscription.invalidated ||
+              (subscription.deadline && subscription.deadline.version > deadline.version)) return;
+          clearTimeout(sessionExpiryTimer);
+          clearTimeout(hardExpiryTimer);
+          subscription.deadline = deadline;
+          sessionExpiryTimer = setTimeout(() => {
+            void (async () => {
+              if (subscription.deadline !== deadline || subscription.invalidated) return;
+              if (!currentPermit()) {
+                invalidate(1013, "writer_ownership_lost");
+                return;
+              }
+              hardExpiryTimer = setTimeout(() => {
+                if (!subscription.invalidated && subscription.deadline === deadline)
+                  invalidate(4401, "session_invalid");
+              }, 1_000);
+              hardExpiryTimer.unref();
+              if (await transitionExpiredSession(auth, deadline, permit)) {
+                invalidate(4401, "session_invalid");
+              } else if (subscription.deadline === deadline && !subscription.invalidated) {
+                const nextDeadline = await readSessionDeadline(auth);
+                if (subscription.deadline === deadline)
+                  subscription.armDeadline?.(nextDeadline);
+              }
+            })().catch((error: unknown) => {
+              if (subscription.deadline !== deadline || subscription.invalidated) return;
+              invalidate(1013, error instanceof Error && error.message === "writer_ownership_lost"
+                ? "writer_ownership_lost" : "database_unavailable");
+            });
+          }, Math.max(1, Math.ceil(deadline.at - performance.now())));
+          sessionExpiryTimer.unref();
+        };
+        const admission = await pool.connect();
+        let firstDeadline: SessionDeadline;
+        try {
+          if (!(await beginAuthorityTransaction(admission, permit))) {
+            invalidate(1013, "writer_ownership_lost");
+            return;
+          }
+          const active = await admission.query(
+            "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR SHARE",
+            [auth.sessionDigest],
+          );
+          if (!active.rowCount) {
+            if (!committed.has(admission)) await admission.query("ROLLBACK");
+            invalidate(4401, "session_invalid");
+            return;
+          }
+          const allowed = await admission.query<{ team_id: string }>(
+            "SELECT 1,b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
+            [request.params.boardId, auth.userId],
+          );
+          if (!allowed.rowCount) {
+            if (!committed.has(admission)) await admission.query("ROLLBACK");
+            invalidate(1008, "board_not_found");
+            return;
+          }
+          subscription.teamId = allowed.rows[0]!.team_id;
+          firstDeadline = await readSessionDeadline(auth, admission);
+          const currentSet = subscriptions.get(request.params.boardId);
+          if (currentSet && currentSet !== set) {
+            // Another socket may have installed its bucket while admission waited.
+            set = currentSet;
+          }
+          set.add(subscription);
+          subscriptions.set(request.params.boardId, set);
+          await commitOwned(admission);
+        } catch {
+          if (!committed.has(admission)) await admission.query("ROLLBACK").catch(() => {});
+          invalidate(1013, currentPermit() ? "database_unavailable" : "writer_ownership_lost");
+          return;
+        } finally {
+          admission.release();
+        }
+        if (subscription.invalidated) return;
+        if (!currentPermit()) {
+          invalidate(1013, "writer_ownership_lost");
+          return;
+        }
+        subscription.armDeadline(firstDeadline);
         const expiryTimer = setInterval(() => {
           void closeInactiveSubscription(
             socket,
@@ -1579,32 +2667,79 @@ export function createApp(
             request.params.boardId,
           ).catch(socket.close.bind(socket, 1013, "database_unavailable"));
         }, 500);
-        const generation = options.writerGeneration?.();
-        if (generation !== undefined && generation !== null) {
+        const generation = permit.generation;
+        if (!subscription.orderedLegacy && generation !== undefined && generation !== null) {
           deliveries.activate(generation);
           subscription.generationSubscription = deliveries.subscribe(
             generation,
-            (message) => socket.send(message),
+            (message) => { if (currentPermit()) sendProtected(subscription, message); },
+            request.params.boardId,
           );
         }
-        socket.send(JSON.stringify({ type: "subscription.ready" }));
+        let cursor: string | undefined;
+        let cutBusy = false;
+        let cutTimer: ReturnType<typeof setInterval> | undefined;
+        const notifyCut = async () => {
+          if (cutBusy || subscription.invalidated || socket.readyState !== 1) return;
+          cutBusy = true;
+          let connection: PoolClient | undefined;
+          try {
+            if (!permit.generation || !permit.nonce || !currentPermit()) {
+              invalidate(1013, "writer_ownership_lost"); return;
+            }
+            connection = await pool.connect();
+            let denial: TeamsOriginDenial | undefined;
+            const outcome = await notifyAuthorizedBoardCut(connection, {
+              actorId: auth.userId, teamId: subscription.teamId, boardId: request.params.boardId,
+              sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation),
+              writerNonce: permit.nonce,
+              isOriginCurrent: () => currentPermit() && !subscription.invalidated && socket.readyState === 1,
+            }, (next) => {
+              if (next === cursor) return;
+              const frame = JSON.stringify({ type: cursor === undefined ? "subscription.ready" : "board.cut", eventCursor: next });
+              if (socket.bufferedAmount + Buffer.byteLength(frame) > 128 * 1024) {
+                invalidate(1013, "backpressure_resync"); return;
+              }
+              socket.send(frame);
+              cursor = next;
+            }, (reason) => { denial = reason; });
+            if (outcome === null && !subscription.invalidated) {
+              if (denial === "session_invalid") invalidate(4401, denial);
+              else if (denial === "membership_revoked") invalidate(4403, denial);
+              else invalidate(1013, denial === "writer_ownership_lost" ? denial : "database_unavailable");
+            }
+          } catch {
+            if (!subscription.invalidated) invalidate(1013, "database_unavailable");
+          } finally { connection?.release(); cutBusy = false; }
+        };
+        if (subscription.orderedLegacy) {
+          cutTimer = setInterval(() => void notifyCut(), 250);
+          socket.once("close", () => clearInterval(cutTimer));
+          void notifyCut();
+        } else {
+          socket.send(JSON.stringify({ type: "subscription.ready" }));
+        }
         options.logger?.event("subscription.lifecycle", {
           result: "opened",
           actorId: auth.userId,
           targetId: request.params.boardId,
         });
-        socket.on("message", () => {
-          void answerSocketMessage(socket, request).catch(
+        socket.on("message", (data, isBinary) => {
+          if (isBinary || data.toString() !== "ping" || subscription.invalidated) return;
+          void answerSocketMessage(socket, request, permit, subscription).catch(
             socket.close.bind(socket, 1013, "database_unavailable"),
           );
         });
         socket.on("close", () => {
+          subscription.invalidated = true;
+          pendingTerminations.delete(subscription);
           clearInterval(expiryTimer);
           clearTimeout(sessionExpiryTimer);
+          clearTimeout(hardExpiryTimer);
           set.delete(subscription);
           if (subscription.generationSubscription)
             deliveries.unsubscribe(subscription.generationSubscription);
-          if (set.size === 0) subscriptions.delete(request.params.boardId);
+          if (set.size === 0 && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
           options.logger?.event("subscription.lifecycle", {
             result: "closed",
             actorId: auth.userId,
@@ -1617,6 +2752,31 @@ export function createApp(
   return app;
 }
 
+type SessionDeadline = { version: bigint; at: number };
+type SessionRenewal = { allowed: boolean; deadline?: SessionDeadline };
+
+async function renewSession(client: PoolClient, digest: Buffer): Promise<SessionRenewal> {
+  // The caller holds the Session lock acquired before any membership lock. The
+  // UPDATE predicates compare the pre-renewal row, including both old deadlines.
+  const started = performance.now();
+  const { rowCount, rows } = await client.query<{ deadline_version: string; delay_ms: string }>(
+    `UPDATE sessions SET last_seen_at=clock_timestamp(),
+       idle_expires_at=LEAST(absolute_expires_at,clock_timestamp()+interval '30 minutes'),
+       deadline_version=deadline_version+1
+     WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp()
+       AND idle_expires_at>clock_timestamp()
+     RETURNING deadline_version, GREATEST(0,ceil(EXTRACT(EPOCH FROM (LEAST(absolute_expires_at,idle_expires_at)-clock_timestamp()))*1000))::bigint AS delay_ms`,
+    [digest],
+  );
+  const row = rows[0];
+  return {
+    allowed: Boolean(rowCount),
+    ...(row?.delay_ms !== undefined && {
+      deadline: { version: BigInt(row.deadline_version), at: started + Number(row.delay_ms) },
+    }),
+  };
+}
+
 async function spatialAccess(
   client: PoolClient,
   auth: Auth,
@@ -1626,7 +2786,7 @@ async function spatialAccess(
   code?: "authentication_required" | "board_not_found";
 }> {
   const activeSession = await client.query(
-    "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() FOR UPDATE",
+    "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
     [auth.sessionDigest],
   );
   if (!activeSession.rowCount) return { code: "authentication_required" };
@@ -1676,12 +2836,7 @@ async function persistSpatialSticky(
 const validOperationKind = (creating: boolean, kind: string) =>
   creating ? kind === "create" : kind !== "create";
 
-async function spatialReceipt(
-  client: PoolClient,
-  operationId: string,
-  binding: string,
-  operationKind: string,
-) {
+async function readSpatialReceipt(client: PoolClient, operationId: string) {
   const receipt = await client.query<{
     request_digest: Buffer;
     committed_text: string;
@@ -1695,7 +2850,21 @@ async function spatialReceipt(
     "SELECT request_digest,committed_text,committed_version,sticky_id,committed_x,committed_y,committed_color,operation_kind FROM operation_receipts WHERE operation_id=$1 FOR UPDATE",
     [operationId],
   );
-  const row = receipt.rows[0];
+  return receipt.rows[0];
+}
+
+function spatialBinding(actorId: string, teamId: string, boardId: string, stickyId: string,
+  data: z.infer<typeof SPATIAL_MUTATION>, text: string, operationKind: string) {
+  return operationBinding({ actorId, teamId, boardId, stickyId,
+    text: `${operationKind}\u0000${text}\u0000${data.x}\u0000${data.y}\u0000${data.color}`,
+    expectedVersion: String(data.expectedVersion) });
+}
+
+function spatialReceipt(
+  row: Awaited<ReturnType<typeof readSpatialReceipt>> | undefined,
+  binding: string,
+  operationKind: string,
+) {
   if (!row) return { state: "none" as const };
   if (
     row.request_digest.toString("hex") !== binding ||
@@ -1752,25 +2921,11 @@ type LegacyMutation = {
   writerNonce: string | null | undefined;
   sessionDigest: Buffer;
   beforeCommit: (() => Promise<void>) | undefined;
+  canvasCut: boolean;
+  checkLease(client: PoolClient, objectId: string): Promise<boolean>;
+  commit(client: PoolClient): Promise<void>;
+  committed(): boolean;
 };
-
-async function lockWriterGeneration(
-  client: PoolClient,
-  writerGeneration?: bigint | null,
-  writerNonce?: string | null,
-): Promise<boolean> {
-  if (writerGeneration === undefined) return true;
-  if (writerGeneration === null) return false;
-  await client.query("SELECT pg_advisory_xact_lock_shared($1)", [741922]);
-  const epoch = await client.query<{
-    generation: string;
-    owner_nonce: string | null;
-  }>("SELECT generation,owner_nonce FROM writer_epoch WHERE singleton=true");
-  return (
-    BigInt(epoch.rows[0]!.generation) === writerGeneration &&
-    (writerNonce === undefined || writerNonce === epoch.rows[0]!.owner_nonce)
-  );
-}
 
 async function mutate(
   client: PoolClient,
@@ -1787,6 +2942,10 @@ async function mutate(
     writerNonce,
     sessionDigest,
     beforeCommit,
+    canvasCut,
+    checkLease,
+    commit,
+    committed,
   } = mutation;
   await client.query("BEGIN");
   try {
@@ -1795,7 +2954,7 @@ async function mutate(
       return reply.code(503).send({ code: "writer_ownership_lost" });
     }
     const session = await client.query(
-      "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>now() AND idle_expires_at>now() FOR UPDATE",
+      "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
       [sessionDigest],
     );
     if (!session.rowCount) {
@@ -1806,26 +2965,12 @@ async function mutate(
       "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR UPDATE OF m",
       [boardId, userId],
     );
-    if (!access.rows[0]) {
+    const teamId = access.rows[0]?.team_id;
+    if (!teamId) {
       await client.query("ROLLBACK");
       return reply.code(404).send({ code: "board_not_found" });
     }
-    const sticky = await client.query<{
-      id: string;
-      text: string;
-      version: string;
-    }>("SELECT id,text,version FROM stickies WHERE board_id=$1 FOR UPDATE", [
-      boardId,
-    ]);
-    const stickyId = sticky.rows[0]?.id ?? randomUUID();
-    const binding = operationBinding({
-      actorId: userId,
-      teamId: access.rows[0].team_id,
-      boardId,
-      stickyId,
-      text,
-      expectedVersion: String(expectedVersion),
-    });
+    if (canvasCut) await lockLegacyCanvasWrite(client, boardId, operationId);
     const receipt = await client.query<{
       request_digest: Buffer;
       committed_text: string;
@@ -1835,17 +2980,45 @@ async function mutate(
       "SELECT request_digest,committed_text,committed_version,sticky_id FROM operation_receipts WHERE operation_id=$1 FOR UPDATE",
       [operationId],
     );
+    const bindTarget = (target: string) => operationBinding({
+      actorId: userId,
+      teamId,
+      boardId,
+      stickyId: target,
+      text,
+      expectedVersion: String(expectedVersion),
+    });
     if (receipt.rows[0]) {
-      if (receipt.rows[0].request_digest.toString("hex") !== binding) {
+      if (receipt.rows[0].request_digest.toString("hex") !== bindTarget(receipt.rows[0].sticky_id)) {
         await client.query("ROLLBACK");
         return reply.code(409).send({ code: "operation_conflict" });
       }
-      await client.query("COMMIT");
+      await beforeCommit?.();
+      const renewal = await renewSession(client, sessionDigest);
+      if (!renewal.allowed) {
+        await client.query("ROLLBACK");
+        return reply.code(401).send({ code: "authentication_required" });
+      }
+      await commit(client);
       return {
+        renewal,
+        replay: true,
         id: receipt.rows[0].sticky_id,
         text: receipt.rows[0].committed_text,
         version: Number(receipt.rows[0].committed_version),
       };
+    }
+    const sticky = await client.query<{
+      id: string;
+      text: string;
+      version: string;
+    }>("SELECT id,text,version FROM stickies WHERE board_id=$1 FOR UPDATE", [
+      boardId,
+    ]);
+    const stickyId = sticky.rows[0]?.id ?? randomUUID();
+    if (canvasCut && sticky.rows[0] && !await checkLease(client, stickyId)) {
+      await client.query("ROLLBACK");
+      return reply.code(403).send({ code: "connection_unavailable" });
     }
     const current = sticky.rows[0] ? Number(sticky.rows[0].version) : 0;
     if (current !== expectedVersion) {
@@ -1872,24 +3045,35 @@ async function mutate(
         "INSERT INTO stickies(id,board_id,text,version) VALUES($1,$2,$3,$4)",
         [stickyId, boardId, text, version],
       );
+    if (canvasCut) await publishLegacyCanvasWrite(client, boardId, operationId, stickyId,
+      sticky.rows[0] ? ["text"] : createdStickyFields);
     await client.query(
       "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
       [
         operationId,
         userId,
-        access.rows[0].team_id,
+        teamId,
         boardId,
         stickyId,
-        Buffer.from(binding, "hex"),
+        Buffer.from(bindTarget(stickyId), "hex"),
         version,
         text,
       ],
     );
     await beforeCommit?.();
-    await client.query("COMMIT");
-    return { id: stickyId, text, version };
+    const renewal = await renewSession(client, sessionDigest);
+    if (!renewal.allowed) {
+      await client.query("ROLLBACK");
+      return reply.code(401).send({ code: "authentication_required" });
+    }
+    if (canvasCut && sticky.rows[0] && !await checkLease(client, stickyId)) {
+      await client.query("ROLLBACK");
+      return reply.code(403).send({ code: "connection_unavailable" });
+    }
+    await commit(client);
+    return { id: stickyId, text, version, renewal, replay: false };
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (!committed()) await client.query("ROLLBACK");
     throw error;
   }
 }

@@ -47,12 +47,31 @@ const finiteCoordinate = (value: number) =>
 export function sanitizeView(
   view: { x: number; y: number; zoom: number },
   lastValidZoom: number,
+  floor = 0.1,
 ) {
   const zoom =
-    Number.isFinite(view.zoom) && view.zoom >= 0.1 && view.zoom <= 4
-      ? Math.round(view.zoom * 100) / 100
-      : Math.round(clamp(lastValidZoom, 0.1, 4) * 100) / 100;
+    Number.isFinite(view.zoom) && view.zoom >= floor && view.zoom <= 4
+      ? Math.max(floor, Math.round(view.zoom * 100) / 100)
+      : Math.max(floor, Math.round(clamp(lastValidZoom, floor, 4) * 100) / 100);
   return { x: finiteCoordinate(view.x), y: finiteCoordinate(view.y), zoom };
+}
+
+type TouchPoint = Readonly<{ x: number; y: number }>;
+type CameraView = { x: number; y: number; zoom: number };
+
+export function touchSpan(first: TouchPoint, second: TouchPoint) {
+  const distance = Math.hypot(second.x - first.x, second.y - first.y);
+  if (!Number.isFinite(distance) || distance === 0) return undefined;
+  return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2, distance };
+}
+
+type TouchSpan = NonNullable<ReturnType<typeof touchSpan>>;
+
+export function projectTouchPinch(camera: CameraView, before: TouchSpan, after: TouchSpan, floor = 0.1): CameraView {
+  const zoom = Math.max(floor, Math.round(clamp(camera.zoom * after.distance / before.distance, floor, 4) * 100) / 100);
+  const x = after.x - (before.x - camera.x) / camera.zoom * zoom;
+  const y = after.y - (before.y - camera.y) / camera.zoom * zoom;
+  return sanitizeView({ x, y, zoom }, camera.zoom, floor);
 }
 
 export function sortNotesForKeyboard<
@@ -62,4 +81,46 @@ export function sortNotesForKeyboard<
     (left, right) =>
       left.y - right.y || left.x - right.x || left.id.localeCompare(right.id),
   );
+}
+
+export type CameraBounds = Readonly<{ left: number; top: number; right: number; bottom: number }>;
+export type BoardCameraPreference = Readonly<{ v: 1; cx: number; cy: number; zoom: number; fitFloor?: number }>;
+
+export function fitBoardCamera(content: CameraBounds | undefined, viewport: CameraBounds): BoardCameraPreference | undefined {
+  const width = viewport.right - viewport.left, height = viewport.bottom - viewport.top;
+  if (!(width > 0 && height > 0)) return undefined;
+  if (!content) return { v: 1, cx: 0, cy: 0, zoom: 1, fitFloor: 0.1 };
+  const contentWidth = content.right - content.left, contentHeight = content.bottom - content.top;
+  const cx = (content.left + content.right) / 2, cy = (content.top + content.bottom) / 2;
+  const zoom = Math.min(4, width / (contentWidth || 1), height / (contentHeight || 1));
+  if (contentWidth < 0 || contentHeight < 0 || !Number.isFinite(zoom) || zoom <= 0 ||
+      !Number.isFinite(cx) || !Number.isFinite(cy)) return undefined;
+  return { v: 1, cx, cy, zoom, fitFloor: Math.min(0.1, zoom) };
+}
+
+export function restoreBoardCamera(camera: BoardCameraPreference, view: CameraBounds): CameraView {
+  return {
+    x: (view.left + view.right) / 2 - camera.cx * camera.zoom,
+    y: (view.top + view.bottom) / 2 - camera.cy * camera.zoom,
+    zoom: camera.zoom,
+  };
+}
+
+export function parseBoardCamera(raw: string | null): BoardCameraPreference | undefined {
+  if (!raw) return undefined;
+  try {
+    const { v, cx, cy, zoom, fitFloor } = JSON.parse(raw);
+    if (v !== 1 || !Number.isFinite(cx) || !Number.isFinite(cy) || Math.abs(cx) > 1e6 || Math.abs(cy) > 1e6 ||
+        !Number.isFinite(zoom) || zoom <= 0 || zoom > 4 ||
+        (fitFloor === undefined ? zoom < 0.1 : !Number.isFinite(fitFloor) || fitFloor <= 0 || fitFloor > Math.min(0.1, zoom))) return undefined;
+    return { v, cx, cy, zoom, ...(fitFloor === undefined ? {} : { fitFloor }) };
+  } catch { return undefined; }
+}
+
+export const boardCameraKey = (actorId: string, teamId: string, boardId: string) =>
+  `commonfield.camera.v1:${actorId}:${teamId}:${boardId}`;
+
+export function clearBoardCamera(key: string | undefined) {
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch { /* Preference storage is optional. */ }
 }

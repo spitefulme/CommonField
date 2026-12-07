@@ -36,6 +36,19 @@ vi.mock("pg", () => ({
   },
 }));
 vi.mock("node:fs/promises", () => ({ readFile: async () => "a".repeat(64) }));
+// The authority-recovery tests start after the protected record has loaded.
+// Its filesystem and metadata checks have a separate suite.
+vi.mock("../src/server/runtime-config.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/server/runtime-config.js")>();
+  return {
+    ...actual,
+    loadBootstrapOperatorRecord: async () => ({
+      normalizedEmail: "owner@example.invalid",
+      displayName: "Fixture owner",
+      passwordHash: "$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHQxMjM0NTY3OA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }),
+  };
+});
 vi.mock("../src/access-control/email-delivery.js", () => ({
   loadEmailConfig: async () => ({ transport: "local_capture" }),
   createInvitationDelivery: () => ({

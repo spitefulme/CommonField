@@ -1,5 +1,9 @@
 import type { Pool, PoolClient } from "pg";
 import { randomUUID } from "node:crypto";
+const probeTimeout = Symbol("writer-probe-timeout");
+
+export type WriterLoss = "probe-timeout" | "probe-query-rejected" | "client-error";
+
 export class PostgresWriterAuthority {
   private client: PoolClient | null = null;
   private currentGeneration: bigint | null = null;
@@ -7,13 +11,14 @@ export class PostgresWriterAuthority {
   private pid: number | null = null;
   private probe: NodeJS.Timeout | null = null;
   private lost = false;
+  private clientErrorHandler: (() => void) | null = null;
   constructor(
     private readonly pool: Pool,
     private readonly options: {
       lockKey: number;
       probeMs: number;
       probeTimeoutMs?: number;
-      onLoss?: () => void;
+      onLoss?: (reason: WriterLoss) => void;
     },
   ) {}
   async acquire(timeoutMs: number): Promise<boolean> {
@@ -45,7 +50,12 @@ export class PostgresWriterAuthority {
               await client.query<{ pid: number }>("SELECT pg_backend_pid() pid")
             ).rows[0]!.pid;
             this.lost = false;
-            client.on("error", () => this.handleLoss());
+            const onError = () => {
+              if (this.client === client && this.clientErrorHandler === onError)
+                this.handleLoss("client-error");
+            };
+            this.clientErrorHandler = onError;
+            client.on("error", onError);
             this.scheduleProbe();
             return true;
           } catch (error) {
@@ -77,7 +87,7 @@ export class PostgresWriterAuthority {
     }, this.options.probeMs);
     this.probe.unref();
   }
-  private handleLoss() {
+  private handleLoss(reason: WriterLoss) {
     if (this.lost) return;
     this.lost = true;
     this.currentGeneration = null;
@@ -87,25 +97,29 @@ export class PostgresWriterAuthority {
     this.probe = null;
     const client = this.client;
     this.client = null;
+    this.clientErrorHandler = null;
     client?.release(true);
-    this.options.onLoss?.();
+    this.options.onLoss?.(reason);
   }
   private async prove() {
-    if (!this.client || this.lost) return;
+    const client = this.client;
+    const acquisition = this.clientErrorHandler;
+    if (!client || !acquisition || this.lost) return;
     let timeout: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.client.query("SELECT 1"),
+        client.query("SELECT 1"),
         new Promise<never>((_resolve, reject) => {
           timeout = setTimeout(
-            () => reject(new Error("writer_probe_timeout")),
+            () => reject(probeTimeout),
             this.options.probeTimeoutMs ?? this.options.probeMs,
           );
           timeout.unref();
         }),
       ]);
-    } catch {
-      this.handleLoss();
+    } catch (error) {
+      if (this.client === client && this.clientErrorHandler === acquisition)
+        this.handleLoss(error === probeTimeout ? "probe-timeout" : "probe-query-rejected");
     } finally {
       if (timeout) clearTimeout(timeout);
     }
@@ -114,7 +128,9 @@ export class PostgresWriterAuthority {
     if (this.probe) clearInterval(this.probe);
     this.probe = null;
     const client = this.client;
+    const errorHandler = this.clientErrorHandler;
     this.client = null;
+    this.clientErrorHandler = null;
     this.currentGeneration = null;
     this.currentNonce = null;
     this.pid = null;
@@ -124,6 +140,7 @@ export class PostgresWriterAuthority {
           this.options.lockKey,
         ]);
         client.release();
+        if (errorHandler) client.removeListener("error", errorHandler);
       } catch {
         client.release(true);
       }

@@ -1,5 +1,11 @@
 # Operations
 
+## Protected-bootstrap candidate retention requirement
+
+The candidate backend loads a pinned operator identity/Argon2id record from `/run/secrets/bootstrap/first-admin.json` before opening pools or writer ownership. Its protected directory must be immutable/read-only, owned by UID/GID 1000:1000 with mode 0700; the regular file must be 0400 or 0600. Preserve this record and its trusted provisioning-policy provenance through an independently qualified packaging/backup/restore route. Never regenerate it or replace it with browser-supplied credentials to make startup pass.
+
+The legacy configuration archive commands below do not automatically include this newly required external operator input. They are not complete candidate restore instructions. A future registered clean-install/restore rehearsal must bind the protected mount, permissions, image, matching database/keys and readiness before release. No current restore success follows from source/unit checks or the earlier baseline RED. The record's encoded hash cannot prove originating password length; retain the operator's enforcement evidence without logging credential material.
+
 Run commands from the checkout. For HTTPS append `-f compose.yaml -f compose.https.yaml` immediately after `docker compose` in each command. Use the same project name across operations; changing directory or `COMPOSE_PROJECT_NAME` changes volume names.
 
 ## Backup
@@ -54,6 +60,7 @@ Migrations are ordered, advisory-locked and transactional with SHA-256 checksums
 ## Keys, origins and delivery recovery
 
 - Keep `.commonfield/invitation_key` across rebuilds, restarts, upgrades and restores. It encrypts retained invitation secrets; a lost key cannot be reconstructed from token hashes. Do not print it in logs or support messages.
+- The Teams command service derives its receipt binding key from that same retained installation secret with a separate, versioned HKDF context. Restore the matching key with the database to preserve exact-operation replay. Independent key rotation for Teams receipts is currently unsupported.
 - Invitation encryption is bound to the exact canonical origin as well as the invitation recipient, team and role. **Changing hostname, scheme or port invalidates redisclosure/delivery of old envelopes**. Existing copied URLs may also point to the old host. Complete local bootstrap before switching to HTTPS and issue invitations only after the final origin is configured. Revoke/reissue outstanding invitations after an intentional domain change; there is no automatic domain/key migration tool.
 - Interrupted `sending`/`queued` attempts are recovered as `uncertain` only after writer ownership acquisition, under generation/nonce fencing and before readiness. They are never automatically resent or marked failed. Inspect the private capture inbox/provider log and confirm with the recipient before explicitly resending; duplicates remain possible. Terminal invitation membership state is not reopened. See [SMTP setup and outcome semantics](smtp.md).
 - Setup refuses a partial retained-secret set instead of generating replacement keys. Restore the complete matching `.commonfield/` backup before rerunning setup. If **all** secret files were lost, setup cannot distinguish that loss from a fresh install: never run it to regenerate credentials for an existing database.

@@ -1,0 +1,1413 @@
+{
+  "accepted_inventory_sha256": "45ee4b2fb213b4cdceb3e37b671cd7ec111813e5077fa6b6473949e9cf503cc8",
+  "base_commit": "cdb2f092d94af95d013326dc58cc9c892c470eb2",
+  "files": [
+    {
+      "path": ".dockerignore",
+      "deployed_sha256": "bf2342f760c6317dbacee9d046809351641b3d657c41cadf0454482d833b9759",
+      "public_sha256": "05a30ca6563d566123b7b85397d87a4744fc87bc02155bb7cc4cf00027d54cbd",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "Dockerfile",
+      "deployed_sha256": "af14e1e5008393fe4a3afaf84b0233db4184abcd57159071433e2d2d769df2a0",
+      "public_sha256": "1955e9e03e277b6dbb9f0f4fe7e87df7115401d7dbb913c7d320443aaba321f3",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "README.md",
+      "deployed_sha256": "a018aeb132888422f88c04374eb3f739fbc30bdf01e8482eb907ecf83c9916d3",
+      "public_sha256": "941d72aa41911bf47fe51d423fdff736bbd541793609a2f3621cc0806675fe6d",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "compose.https.yaml",
+      "deployed_sha256": "0e98ccbfdcbf71b87502961196f66455d3d52f62a67d01d91289b7444e700ebb",
+      "public_sha256": "0e98ccbfdcbf71b87502961196f66455d3d52f62a67d01d91289b7444e700ebb",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "compose.smtp-qa-capture.yaml",
+      "deployed_sha256": "17e97c2707dfc296556b2da9a2c55fef76ebbe64384e46a1e2cec69f340caa55",
+      "public_sha256": "17e97c2707dfc296556b2da9a2c55fef76ebbe64384e46a1e2cec69f340caa55",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "compose.smtp-qa.yaml",
+      "deployed_sha256": "c5996c254803360a4391d15fefff2b643738f73a6365ee17a76cbc7042e42929",
+      "public_sha256": "c5996c254803360a4391d15fefff2b643738f73a6365ee17a76cbc7042e42929",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "compose.smtp.yaml",
+      "deployed_sha256": "3c7f451b75732f8235b792c2edde27c7db68371adc19c34495d23e1553a62441",
+      "public_sha256": "3c7f451b75732f8235b792c2edde27c7db68371adc19c34495d23e1553a62441",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "compose.u1-qa.yaml",
+      "deployed_sha256": "4264261f533f14c1bc40eda53779dca12dc90f73f6d8f4a405d1b5f7a38d3a71",
+      "public_sha256": "4264261f533f14c1bc40eda53779dca12dc90f73f6d8f4a405d1b5f7a38d3a71",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "compose.yaml",
+      "deployed_sha256": "8fee506a26485b161536e0739f628fd0df52311ca63c4687dba6e5ba11fd7c65",
+      "public_sha256": "8fee506a26485b161536e0739f628fd0df52311ca63c4687dba6e5ba11fd7c65",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/Caddyfile",
+      "deployed_sha256": "e4c9813bab0d180a2824867bdd1a7dd0f7717e1ef7e11b18f48aa1eabe10db14",
+      "public_sha256": "e4c9813bab0d180a2824867bdd1a7dd0f7717e1ef7e11b18f48aa1eabe10db14",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/Caddyfile.qa",
+      "deployed_sha256": "82c33a02ff41c8d922536e5e3ac2a45d7757b19bcbd396438994d5eb92cd696f",
+      "public_sha256": "82c33a02ff41c8d922536e5e3ac2a45d7757b19bcbd396438994d5eb92cd696f",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/compose.qa-https.yaml",
+      "deployed_sha256": "a527e9df8d2f6f7e2c94822456ac6ceff54c89a3b0710d0adfa253a40792be8e",
+      "public_sha256": "a527e9df8d2f6f7e2c94822456ac6ceff54c89a3b0710d0adfa253a40792be8e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/diagnostic.mjs",
+      "deployed_sha256": "95fc6e93a1e156c827214f62589390c40630506f6351be0d77253076b2e8178b",
+      "public_sha256": "95fc6e93a1e156c827214f62589390c40630506f6351be0d77253076b2e8178b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/health.mjs",
+      "deployed_sha256": "997c6c14bcfdc1358710921dca67827cc20370cb6f20b42e53e064333030cae6",
+      "public_sha256": "997c6c14bcfdc1358710921dca67827cc20370cb6f20b42e53e064333030cae6",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/init.sql",
+      "deployed_sha256": "e5cb3b91aede0d22e11536b03737f831238fa9744d84ace9fce844ff2e919c8e",
+      "public_sha256": "e5cb3b91aede0d22e11536b03737f831238fa9744d84ace9fce844ff2e919c8e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/migrate.mjs",
+      "deployed_sha256": "ec77895d578cf57ef77014bb8a15d3dfd192ad606b796e09daf3daad48293c03",
+      "public_sha256": "ec77895d578cf57ef77014bb8a15d3dfd192ad606b796e09daf3daad48293c03",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/provision-operator.mjs",
+      "deployed_sha256": "1e936a9c6cc377bd1ba6daff62ecbd654d39918e6c97ec94e06891468bfb5eeb",
+      "public_sha256": "1e936a9c6cc377bd1ba6daff62ecbd654d39918e6c97ec94e06891468bfb5eeb",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/setup.mjs",
+      "deployed_sha256": "5a41a85cfa06b627a89ff31f31af6a2ce5aa4f28f5d784e9d4297c23f30b55d1",
+      "public_sha256": "5a41a85cfa06b627a89ff31f31af6a2ce5aa4f28f5d784e9d4297c23f30b55d1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smoke.mjs",
+      "deployed_sha256": "dafd158af1709bf089e31116836c24d78dda41c54dc24e7fbbb27f04e3323163",
+      "public_sha256": "dafd158af1709bf089e31116836c24d78dda41c54dc24e7fbbb27f04e3323163",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smtp-fixture.mjs",
+      "deployed_sha256": "4dd582522175f0c15ddf41eedebcd92b138834cd54e60a967e812671b35173ce",
+      "public_sha256": "4dd582522175f0c15ddf41eedebcd92b138834cd54e60a967e812671b35173ce",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smtp-qa-init.mjs",
+      "deployed_sha256": "89f72bf025d5a858cf8422224901ed860ab4b1d8c9491946dd5ccf3ce66b15f0",
+      "public_sha256": "89f72bf025d5a858cf8422224901ed860ab4b1d8c9491946dd5ccf3ce66b15f0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smtp-qa-recovery.mjs",
+      "deployed_sha256": "a72f1f61340057b187236dc095d1d6f8741068d7ba0978d5f2f2cbd61bea3f5a",
+      "public_sha256": "a72f1f61340057b187236dc095d1d6f8741068d7ba0978d5f2f2cbd61bea3f5a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smtp-qa.mjs",
+      "deployed_sha256": "d6efc1f993dc5f4ce35a828b5325690865dd07624d3f0292fdfd0a6cc3744c67",
+      "public_sha256": "d6efc1f993dc5f4ce35a828b5325690865dd07624d3f0292fdfd0a6cc3744c67",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/smtp-secret.mjs",
+      "deployed_sha256": "9780d4f3627f12a97d04ad10fc79b974a8fff5ad3e50b4f146cda644dc7d7ed0",
+      "public_sha256": "9780d4f3627f12a97d04ad10fc79b974a8fff5ad3e50b4f146cda644dc7d7ed0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/start.mjs",
+      "deployed_sha256": "bec8a916b15230aa76c5f931be43a64be07c19de85377896b858734d1862d29c",
+      "public_sha256": "bec8a916b15230aa76c5f931be43a64be07c19de85377896b858734d1862d29c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docker/verify-database.mjs",
+      "deployed_sha256": "e1038b3fb1dbb421fe7e47e997d3c65692e9dd8fc118ca4582a1847897b09f9a",
+      "public_sha256": "e1038b3fb1dbb421fe7e47e997d3c65692e9dd8fc118ca4582a1847897b09f9a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/email-provider-options.md",
+      "deployed_sha256": "efa9832e7b01996e30d121408b4ef5503bad33560b4b4d37edcabeacb2b47743",
+      "public_sha256": "efa9832e7b01996e30d121408b4ef5503bad33560b4b4d37edcabeacb2b47743",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/installation.md",
+      "deployed_sha256": "520079efa70dce17749b606a6093393101873267be77e743cdb6e13bd8db156d",
+      "public_sha256": "520079efa70dce17749b606a6093393101873267be77e743cdb6e13bd8db156d",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/oci-email-delivery.md",
+      "deployed_sha256": "694d42bad399644a07add36e48ea6c3e01dc8447d5d6bfaab88b9878aa9c2df1",
+      "public_sha256": "694d42bad399644a07add36e48ea6c3e01dc8447d5d6bfaab88b9878aa9c2df1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/operations.md",
+      "deployed_sha256": "64a30abf97e28770815e1cd894aa853d62883af0ebe3a38418611858996b9ee1",
+      "public_sha256": "64a30abf97e28770815e1cd894aa853d62883af0ebe3a38418611858996b9ee1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/pr-quality-gate.md",
+      "deployed_sha256": "64dbecc1e355d0976495ab3f5797802451158cb0c68d8d11cded263c774958ba",
+      "public_sha256": "abb7ce4ddc85ced1cce333d5929971568563d829083388b82107685539d841fe",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "docs/smtp-verification.md",
+      "deployed_sha256": "57c2f36ac74903762d23f50e880fec5dfe7ffc0175da5414de2aad4717653807",
+      "public_sha256": "57c2f36ac74903762d23f50e880fec5dfe7ffc0175da5414de2aad4717653807",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/smtp.md",
+      "deployed_sha256": "ac84bc2616bfae05a4a5253abe5e293416e0a78f208703f2542cde21353ccd9b",
+      "public_sha256": "ac84bc2616bfae05a4a5253abe5e293416e0a78f208703f2542cde21353ccd9b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/source-scope.md",
+      "deployed_sha256": "aaec69487218a328bcd71b4efb20ce18a541a1ceede6dd2fe88153d17085bc75",
+      "public_sha256": "aaec69487218a328bcd71b4efb20ce18a541a1ceede6dd2fe88153d17085bc75",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "docs/testing.md",
+      "deployed_sha256": "e6ff9bd3163a728353d75e8cdba6cbc7609735ecee70eb2fbced0e8c60024ffa",
+      "public_sha256": "6ce7527173da00b7e6cf8997974fa3f891505192b0412cf30f64b77ff53dd985",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "docs/verification.md",
+      "deployed_sha256": "f7452e0467c1a53bc547a0372b0de553bb049009ffb9ad357717ea01ec5fcce0",
+      "public_sha256": "f7452e0467c1a53bc547a0372b0de553bb049009ffb9ad357717ea01ec5fcce0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "eslint.config.js",
+      "deployed_sha256": "1ee166440024d5d0b35d6ce8583bde734d8385131fc4f1c425cf0a402bd55ce0",
+      "public_sha256": "1ee166440024d5d0b35d6ce8583bde734d8385131fc4f1c425cf0a402bd55ce0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/001_u1.sql",
+      "deployed_sha256": "3d999818f77a8fe20a8c12dd7649aed4f5713d336883b0eebaf37ade800db362",
+      "public_sha256": "3d999818f77a8fe20a8c12dd7649aed4f5713d336883b0eebaf37ade800db362",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/002_spatial_stickies.sql",
+      "deployed_sha256": "95e534e00ad2f213553acd21ec18539b77c728373e71205ad18d31d1cab5b2ec",
+      "public_sha256": "95e534e00ad2f213553acd21ec18539b77c728373e71205ad18d31d1cab5b2ec",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/003_spatial_invariants.sql",
+      "deployed_sha256": "7aa6902115730778b0f2b810b8c31bd59e28352f1a375943f8f5fdf5a2ff2887",
+      "public_sha256": "7aa6902115730778b0f2b810b8c31bd59e28352f1a375943f8f5fdf5a2ff2887",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/004_sticky_color.sql",
+      "deployed_sha256": "651e53dd02c457ed7ae5cb62b32f3fcfb7928897769b948f2d969146e55db2c3",
+      "public_sha256": "651e53dd02c457ed7ae5cb62b32f3fcfb7928897769b948f2d969146e55db2c3",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/005_active_membership_uniqueness.sql",
+      "deployed_sha256": "c749befb7441141e52a3708cb7ab4edc55b629b3d769302f517da15db9240a14",
+      "public_sha256": "c749befb7441141e52a3708cb7ab4edc55b629b3d769302f517da15db9240a14",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/006_invitation_delivery.sql",
+      "deployed_sha256": "1f374748fb92585c4db1bac0e3ce4b90cb960ae93320f0d2e23d682e26e5f5d1",
+      "public_sha256": "1f374748fb92585c4db1bac0e3ce4b90cb960ae93320f0d2e23d682e26e5f5d1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/007_invitation_delivery_state_normalization.sql",
+      "deployed_sha256": "e85010faf4b1b6d4e66590b589583375cd940373bb09c5482b6bba19c5932550",
+      "public_sha256": "e85010faf4b1b6d4e66590b589583375cd940373bb09c5482b6bba19c5932550",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/008_authority_sessions_delivery.sql",
+      "deployed_sha256": "4a8a4b5141bb2d10bf8db29fce1f07fef5bf5aa8c7d0c196da9e5c7db6dfcafa",
+      "public_sha256": "4a8a4b5141bb2d10bf8db29fce1f07fef5bf5aa8c7d0c196da9e5c7db6dfcafa",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/009_invitation_transport.sql",
+      "deployed_sha256": "566b82276d37c91b11545467d55dc280d3a3165bb9276e497d0d71bd4dc0b33c",
+      "public_sha256": "566b82276d37c91b11545467d55dc280d3a3165bb9276e497d0d71bd4dc0b33c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/010_bootstrap_epoch_fence.sql",
+      "deployed_sha256": "c8fa36dd5678223ca3db4c05297b78a2e28659fac1f1a6ccfbe39d702529ba93",
+      "public_sha256": "c8fa36dd5678223ca3db4c05297b78a2e28659fac1f1a6ccfbe39d702529ba93",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/011_invitation_lookup.sql",
+      "deployed_sha256": "fa2bfd5c6e5d5ea6ca7581032de5df78c663927aefece5fb0aa1170e793f47f1",
+      "public_sha256": "fa2bfd5c6e5d5ea6ca7581032de5df78c663927aefece5fb0aa1170e793f47f1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/012_canvas_sticky_geometry_and_connectors.sql",
+      "deployed_sha256": "f58d6c5bca832d07d174e94e3e8f9963a749d672d853d4f4aad74bf3cdbaa972",
+      "public_sha256": "f58d6c5bca832d07d174e94e3e8f9963a749d672d853d4f4aad74bf3cdbaa972",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/013_canvas_text_and_typed_endpoints.sql",
+      "deployed_sha256": "257b568ac4afcb423e87dcef278031134fcf365578423023e20aac2cbd22b261",
+      "public_sha256": "257b568ac4afcb423e87dcef278031134fcf365578423023e20aac2cbd22b261",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/014_canvas_receipts_heads_and_history.sql",
+      "deployed_sha256": "73edc9d653a415a25065fb64d0505f72c9962f80c63539b8f12fba352da2a8fa",
+      "public_sha256": "73edc9d653a415a25065fb64d0505f72c9962f80c63539b8f12fba352da2a8fa",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/015_canvas_board_event_cut.sql",
+      "deployed_sha256": "27d7e30d1c07bd827314336ae15d27ca77b2a6c7b50cfb46a2f5dc924d97c5df",
+      "public_sha256": "27d7e30d1c07bd827314336ae15d27ca77b2a6c7b50cfb46a2f5dc924d97c5df",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/016_canvas_tabs_and_text_leases.sql",
+      "deployed_sha256": "6f3774d198038379f75d230a26787fe0e4329de15a34846a1052825d41134a98",
+      "public_sha256": "6f3774d198038379f75d230a26787fe0e4329de15a34846a1052825d41134a98",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/017_canvas_command_projection.sql",
+      "deployed_sha256": "2ed04befc37dd400420a5354f94b32debe81fab6b679aee73e902c47549abcf9",
+      "public_sha256": "2ed04befc37dd400420a5354f94b32debe81fab6b679aee73e902c47549abcf9",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/018_canvas_legacy_cut_and_redo.sql",
+      "deployed_sha256": "86292783c60052f0cedc8c5f936aa2e7fe8e923ec3282e6c56ed5d6ac00038aa",
+      "public_sha256": "86292783c60052f0cedc8c5f936aa2e7fe8e923ec3282e6c56ed5d6ac00038aa",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/019_canvas_retained_group_ids.sql",
+      "deployed_sha256": "b48478a9626557e7a06dbe50ed3eb410204e44215249c15752a192fe034ee92f",
+      "public_sha256": "b48478a9626557e7a06dbe50ed3eb410204e44215249c15752a192fe034ee92f",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/020_retained_legacy_sticky_geometry.sql",
+      "deployed_sha256": "afc6fc34eba56e909adca71d05863c1ba780de6dbb0e45848e1d4f18d714b84a",
+      "public_sha256": "afc6fc34eba56e909adca71d05863c1ba780de6dbb0e45848e1d4f18d714b84a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/021_scoped_pruned_history.sql",
+      "deployed_sha256": "ccbca18ad932ad0fd3bb3007e364fa924f7d566f8d60641ce6311f2116c66b5a",
+      "public_sha256": "ccbca18ad932ad0fd3bb3007e364fa924f7d566f8d60641ce6311f2116c66b5a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/022_connector_geometry_dependency_heads.sql",
+      "deployed_sha256": "36fec3e12d1f9232f8672c7265d2c13092b30000e8e961558f0f84ce07536d00",
+      "public_sha256": "36fec3e12d1f9232f8672c7265d2c13092b30000e8e961558f0f84ce07536d00",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/023_connector_scene_rank.sql",
+      "deployed_sha256": "bb0e2f24155a94f9bdf98256a92f3dee043a8aadd452b5cc6c8d33f0cb991e81",
+      "public_sha256": "bb0e2f24155a94f9bdf98256a92f3dee043a8aadd452b5cc6c8d33f0cb991e81",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "migrations/024_existing_sticky_text_colour_heads.sql",
+      "deployed_sha256": "4904b1b5daf0a3cf5bb3585acd0da7a4e5f9d57809ee25e123413c1f76662f8e",
+      "public_sha256": "4904b1b5daf0a3cf5bb3585acd0da7a4e5f9d57809ee25e123413c1f76662f8e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "package.json",
+      "deployed_sha256": "056b10b58fa07e71ca95c6a4025cab64a7b72002b7dd95e175692ed7d3369c25",
+      "public_sha256": "16d795da20d7a78e732cf755d261c0345764f981601d9307a42378cc1e224715",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "pnpm-lock.yaml",
+      "deployed_sha256": "395eece6d2ff6a27324a543189e0d3149054fd5e1ced2eefe275a630980c8332",
+      "public_sha256": "395eece6d2ff6a27324a543189e0d3149054fd5e1ced2eefe275a630980c8332",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "pnpm-workspace.yaml",
+      "deployed_sha256": "86c791b7b81b7b53d749d69b8ffebcf6b47d497ddd90aa28460adfadd19a9c6f",
+      "public_sha256": "86c791b7b81b7b53d749d69b8ffebcf6b47d497ddd90aa28460adfadd19a9c6f",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "scripts/build-text-layout-assets.mjs",
+      "deployed_sha256": "a561d6ac7ace838c6601474ecf02ef6515c9bdc7786f13ef082d21bb2052c65b",
+      "public_sha256": "a561d6ac7ace838c6601474ecf02ef6515c9bdc7786f13ef082d21bb2052c65b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "scripts/release-suite.mjs",
+      "deployed_sha256": "e8ace313dd51920da58b46fdd33cebf7d90b5cf286a6477cf7ad2d316599e049",
+      "public_sha256": "e8ace313dd51920da58b46fdd33cebf7d90b5cf286a6477cf7ad2d316599e049",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "scripts/smoke-https.sh",
+      "deployed_sha256": "9ed76ec805f0814a0a725513e380010add0b6a8c6007ecc031f4d919721bd3d7",
+      "public_sha256": "9ed76ec805f0814a0a725513e380010add0b6a8c6007ecc031f4d919721bd3d7",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "scripts/smoke.sh",
+      "deployed_sha256": "e0262e5cad916990606be0397df07a0597dabd8ccd2421b633b0f0b9887609dd",
+      "public_sha256": "e0262e5cad916990606be0397df07a0597dabd8ccd2421b633b0f0b9887609dd",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "setup.sh",
+      "deployed_sha256": "1fda1d16622fd33fdd7f92f58137efee9ef208a0e5562071a7c2811e89a34b75",
+      "public_sha256": "1fda1d16622fd33fdd7f92f58137efee9ef208a0e5562071a7c2811e89a34b75",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/delivery-policy.ts",
+      "deployed_sha256": "17c9bf4b9bf8a061e677895a733c47abc646da9416e4197ec09508b0d4ff8e4a",
+      "public_sha256": "17c9bf4b9bf8a061e677895a733c47abc646da9416e4197ec09508b0d4ff8e4a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/delivery-recovery.ts",
+      "deployed_sha256": "90c5d17087b424a7660de478f22b961aebea01ebf2840410fbd248b12dee92a6",
+      "public_sha256": "90c5d17087b424a7660de478f22b961aebea01ebf2840410fbd248b12dee92a6",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/email-delivery.ts",
+      "deployed_sha256": "d17e47340a5e0d02eccc25adc311409681e728ed11878b939aad48fdebc86c04",
+      "public_sha256": "d17e47340a5e0d02eccc25adc311409681e728ed11878b939aad48fdebc86c04",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/invitation-envelope.ts",
+      "deployed_sha256": "50bdccfc6514297268798962bc23e8d5f4f0c61fc726984ed330d84d976cb55c",
+      "public_sha256": "50bdccfc6514297268798962bc23e8d5f4f0c61fc726984ed330d84d976cb55c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/invitation-lifecycle.ts",
+      "deployed_sha256": "f8177c57a780781bd5268164bae934dd28b93c6e8e12124f69f5bed8bad90de2",
+      "public_sha256": "f8177c57a780781bd5268164bae934dd28b93c6e8e12124f69f5bed8bad90de2",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/invitation-url.ts",
+      "deployed_sha256": "22ccc7223f8205298dec84cc06515725502fc37f51e0eb4c4096a3d41533b183",
+      "public_sha256": "22ccc7223f8205298dec84cc06515725502fc37f51e0eb4c4096a3d41533b183",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/policies.ts",
+      "deployed_sha256": "660707412f68cb3768e40593c8f576150f8812608d6f56c288ab1051bbd98468",
+      "public_sha256": "660707412f68cb3768e40593c8f576150f8812608d6f56c288ab1051bbd98468",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/session-deadlines.ts",
+      "deployed_sha256": "b4f7502efb373237495f7f39c38867206078a219db4b51ca0d9cf719e60b0ad8",
+      "public_sha256": "b4f7502efb373237495f7f39c38867206078a219db4b51ca0d9cf719e60b0ad8",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/access-control/unique-secret.ts",
+      "deployed_sha256": "dd9a5b481d2319dafe5d01b0b8c1e83cc4eef9bfb759adff077a5ea457b98f00",
+      "public_sha256": "dd9a5b481d2319dafe5d01b0b8c1e83cc4eef9bfb759adff077a5ea457b98f00",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/connector-appearance.ts",
+      "deployed_sha256": "4c9e2728c60c6aa093caaf559eaf1fd28943d35d363b17166fec3d0f5caffb38",
+      "public_sha256": "4c9e2728c60c6aa093caaf559eaf1fd28943d35d363b17166fec3d0f5caffb38",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/connector-crossings.ts",
+      "deployed_sha256": "c5d13f48501c1c7af970c74d901b6a7834fb2996d53c913eb5dbe357cec2064e",
+      "public_sha256": "c5d13f48501c1c7af970c74d901b6a7834fb2996d53c913eb5dbe357cec2064e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/connector-geometry.ts",
+      "deployed_sha256": "6b7f294dea734434f07de3e6388c7f0fd6f3af9f0c7a7444ef210ef057f5a4fa",
+      "public_sha256": "6b7f294dea734434f07de3e6388c7f0fd6f3af9f0c7a7444ef210ef057f5a4fa",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/connector-head.ts",
+      "deployed_sha256": "6c6df7543130c1410b3b00cc5be3d2ca8f4404e7e59b441ad08a6e85fbaec264",
+      "public_sha256": "6c6df7543130c1410b3b00cc5be3d2ca8f4404e7e59b441ad08a6e85fbaec264",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/selection-geometry.ts",
+      "deployed_sha256": "ff027693123dc9a6db215e26635bd7b26a830e8f2bab329ad7fdd93ee10af17a",
+      "public_sha256": "ff027693123dc9a6db215e26635bd7b26a830e8f2bab329ad7fdd93ee10af17a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/sticky-geometry.ts",
+      "deployed_sha256": "e4752278089e9f7597cfade81f20040e2e72248f451cb1d9799f130a544a60ae",
+      "public_sha256": "e4752278089e9f7597cfade81f20040e2e72248f451cb1d9799f130a544a60ae",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/sticky-text.ts",
+      "deployed_sha256": "293df2b1137ee28cc2d5aeb1055cd98a80b3bbfca4afbbefe111f1be8b37e847",
+      "public_sha256": "293df2b1137ee28cc2d5aeb1055cd98a80b3bbfca4afbbefe111f1be8b37e847",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/board-content/text-layout-v1.ts",
+      "deployed_sha256": "575a90539d5d8b596f60242c1072d64d7364a978e9033704d6f1b3ac6265f23b",
+      "public_sha256": "575a90539d5d8b596f60242c1072d64d7364a978e9033704d6f1b3ac6265f23b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/canvas-group-copies.ts",
+      "deployed_sha256": "aceccdbde94498ca61bc65126c1c9d44aaa4938305dfd523826cf81965815e97",
+      "public_sha256": "aceccdbde94498ca61bc65126c1c9d44aaa4938305dfd523826cf81965815e97",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/canvas-mutation-repository.ts",
+      "deployed_sha256": "cb34db0ca6bf69174ee906ce1b404d06a4275169a7f507253be0117f8e8e24de",
+      "public_sha256": "cb34db0ca6bf69174ee906ce1b404d06a4275169a7f507253be0117f8e8e24de",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/canvas-sticky-state.ts",
+      "deployed_sha256": "28f1adf25b29871e4f8631dafeadc4682e26d05479c963be749e9955ed2a0cf5",
+      "public_sha256": "28f1adf25b29871e4f8631dafeadc4682e26d05479c963be749e9955ed2a0cf5",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/generation-delivery.ts",
+      "deployed_sha256": "651f6ba73914db5fc442658095d60448ca56fcf373dd02bb56f81f9c22b99f2a",
+      "public_sha256": "651f6ba73914db5fc442658095d60448ca56fcf373dd02bb56f81f9c22b99f2a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/legacy-canvas-cut.ts",
+      "deployed_sha256": "69de11a28f5e375a5299067b861f4efe4df1c1ad1541353a6b8ae8babed7c427",
+      "public_sha256": "69de11a28f5e375a5299067b861f4efe4df1c1ad1541353a6b8ae8babed7c427",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/mutation-ledger.ts",
+      "deployed_sha256": "fab30aed392a4a8bf291ecf10a2a78e028bf381b657ac7a5319a9ba96fa55988",
+      "public_sha256": "fab30aed392a4a8bf291ecf10a2a78e028bf381b657ac7a5319a9ba96fa55988",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/protocol.ts",
+      "deployed_sha256": "403e88e171b50d76d5de1c66811cf7d4cc28c6468ec811b689166cc4aedf00b8",
+      "public_sha256": "403e88e171b50d76d5de1c66811cf7d4cc28c6468ec811b689166cc4aedf00b8",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/teams-protocol.ts",
+      "deployed_sha256": "d53aaaed80e33c4dbf284156d4bbbbdf041b108674c75970d022fc14c1fce0fc",
+      "public_sha256": "d53aaaed80e33c4dbf284156d4bbbbdf041b108674c75970d022fc14c1fce0fc",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/collaboration/undo-plan.ts",
+      "deployed_sha256": "ded56333d8615437af24bee2afc7f42aa45cebc0e303689b53d94f299085f0ab",
+      "public_sha256": "ded56333d8615437af24bee2afc7f42aa45cebc0e303689b53d94f299085f0ab",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/app.ts",
+      "deployed_sha256": "7288f97fe899844b9e14bff2c0c062843d7fb4c770bec09b17bfbb820c1ed975",
+      "public_sha256": "7288f97fe899844b9e14bff2c0c062843d7fb4c770bec09b17bfbb820c1ed975",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/index.ts",
+      "deployed_sha256": "f24f1d34a0451f2cb6dd06ae799d6883df84f000026c7df6a70732546c2c2d57",
+      "public_sha256": "f24f1d34a0451f2cb6dd06ae799d6883df84f000026c7df6a70732546c2c2d57",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/provision-operator.ts",
+      "deployed_sha256": "ca32f207efb783d9c2420e4429f83aef84b210a5a047a02f9bcf5cc854859644",
+      "public_sha256": "ca32f207efb783d9c2420e4429f83aef84b210a5a047a02f9bcf5cc854859644",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/public-origin.ts",
+      "deployed_sha256": "1741eec3da95240bf585d6527b720cbae77e0b9199bb86b3b9eadd7af1075ae9",
+      "public_sha256": "1741eec3da95240bf585d6527b720cbae77e0b9199bb86b3b9eadd7af1075ae9",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/runtime-config.ts",
+      "deployed_sha256": "de5d5eaeabc3ad2d75ad28294e2a76fac537d7bf7074d898355435340d64b40c",
+      "public_sha256": "de5d5eaeabc3ad2d75ad28294e2a76fac537d7bf7074d898355435340d64b40c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/teams-board-command.ts",
+      "deployed_sha256": "42d6b271fe937492483d56f4404b9164e826017949d8625b1a75848a433bd9ee",
+      "public_sha256": "42d6b271fe937492483d56f4404b9164e826017949d8625b1a75848a433bd9ee",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/teams-board-state.ts",
+      "deployed_sha256": "5c326a516d1397da1fc83322ad0fe10dee4e9736514b6a6845b6bc1cacc12113",
+      "public_sha256": "5c326a516d1397da1fc83322ad0fe10dee4e9736514b6a6845b6bc1cacc12113",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/teams-position-authority.ts",
+      "deployed_sha256": "0decf942099ca820aee7010c2ba46356cd5bcfcd845fe425f3b65c2713181d30",
+      "public_sha256": "0decf942099ca820aee7010c2ba46356cd5bcfcd845fe425f3b65c2713181d30",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/server/teams-tab-lease.ts",
+      "deployed_sha256": "1e66e880546545ce2d34a717d3872595ddf1b26a33ad680f1e3d4eacc5b400e6",
+      "public_sha256": "1e66e880546545ce2d34a717d3872595ddf1b26a33ad680f1e3d4eacc5b400e6",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/shared/result-evidence.ts",
+      "deployed_sha256": "3823ef0540fd6990ead15c1b5bce9b733f791f2606b4946e8fa385e3d67a3df7",
+      "public_sha256": "3823ef0540fd6990ead15c1b5bce9b733f791f2606b4946e8fa385e3d67a3df7",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/shared/structured-logger.ts",
+      "deployed_sha256": "46d5e5053713a1c54b64e1a2a7b0a7d68d21fe43438823fcfa1a5c3ff070aedc",
+      "public_sha256": "46d5e5053713a1c54b64e1a2a7b0a7d68d21fe43438823fcfa1a5c3ff070aedc",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/board-tool-icon.tsx",
+      "deployed_sha256": "84a6c834b0ebdba318ce568ebcbb0ae37d344290476273c9b554f40fddc605a3",
+      "public_sha256": "84a6c834b0ebdba318ce568ebcbb0ae37d344290476273c9b554f40fddc605a3",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/canvas-selection-keyboard.ts",
+      "deployed_sha256": "effdaccf5b9ef889ce84c29fd4420dc2500403b757940d1740ae0df265645a70",
+      "public_sha256": "effdaccf5b9ef889ce84c29fd4420dc2500403b757940d1740ae0df265645a70",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/index.html",
+      "deployed_sha256": "4f9a8a3a14015e26379d91bdfb4539f800a064dc73dbb8e399be382005f31caf",
+      "public_sha256": "4f9a8a3a14015e26379d91bdfb4539f800a064dc73dbb8e399be382005f31caf",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/invitation-composer-policy.ts",
+      "deployed_sha256": "e0168b9a7c536cc6787415801016ff87e293c1c837f76739647b6dd19972b889",
+      "public_sha256": "e0168b9a7c536cc6787415801016ff87e293c1c837f76739647b6dd19972b889",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/legacy-text-lease.ts",
+      "deployed_sha256": "54d78087f259ec473fb1630388b6acb0e6abf9ea7a889695fc5ec9751a3a811c",
+      "public_sha256": "54d78087f259ec473fb1630388b6acb0e6abf9ea7a889695fc5ec9751a3a811c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/lucide-LICENSE.txt",
+      "deployed_sha256": "1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc",
+      "public_sha256": "1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/main.tsx",
+      "deployed_sha256": "8ec7ca73310f2dc649a18cd1f95d1bd870d1df2202634f59f8fe3e7a7940ff38",
+      "public_sha256": "8ec7ca73310f2dc649a18cd1f95d1bd870d1df2202634f59f8fe3e7a7940ff38",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/navigation-policy.ts",
+      "deployed_sha256": "555a74b78390f83256b8c00be94213ff41e4a2baa05e59e232d613f420dc0abb",
+      "public_sha256": "555a74b78390f83256b8c00be94213ff41e4a2baa05e59e232d613f420dc0abb",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/sticky-auto-fit-v1.ts",
+      "deployed_sha256": "73181f8ca43bc57eceb62fdf403d5b28894a51cedd385cb24c8982489512ce6b",
+      "public_sha256": "73181f8ca43bc57eceb62fdf403d5b28894a51cedd385cb24c8982489512ce6b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/sticky-menu.tsx",
+      "deployed_sha256": "18396fb40d3792f7c77c43b5581a381e11ddb95a957a9eb26bb074b8367b6d4e",
+      "public_sha256": "18396fb40d3792f7c77c43b5581a381e11ddb95a957a9eb26bb074b8367b6d4e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/style.css",
+      "deployed_sha256": "1be3b4f708d19bde6b5b978ebc28cf37c418ce77db0a3f12ef6caf4f17811993",
+      "public_sha256": "1be3b4f708d19bde6b5b978ebc28cf37c418ce77db0a3f12ef6caf4f17811993",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/team-access-panel.tsx",
+      "deployed_sha256": "06d818b5d2be31dcd5d89b42a3ecb399e47cdf112c1764b59967b1d3fc90c9b9",
+      "public_sha256": "06d818b5d2be31dcd5d89b42a3ecb399e47cdf112c1764b59967b1d3fc90c9b9",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/teams-board-menu.tsx",
+      "deployed_sha256": "926b5fb60db154bfbc3145a28d5897ac78e230808f7988de0254ef431275447d",
+      "public_sha256": "926b5fb60db154bfbc3145a28d5897ac78e230808f7988de0254ef431275447d",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/teams-canvas.tsx",
+      "deployed_sha256": "1a3c5ffee69b7baf6c14f92096fe87a03635913dcbfe4fea90b76c60b70cf65a",
+      "public_sha256": "1a3c5ffee69b7baf6c14f92096fe87a03635913dcbfe4fea90b76c60b70cf65a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/teams-session.ts",
+      "deployed_sha256": "3b9fd256bd0712c79566ec4fc90f280f1c6d6f840e7aee6b800eeb6efdfa1a15",
+      "public_sha256": "3b9fd256bd0712c79566ec4fc90f280f1c6d6f840e7aee6b800eeb6efdfa1a15",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/teams-sticky-fit.tsx",
+      "deployed_sha256": "e63620c218514683d24c8b7849c25d00781ac4597cb794e2c7d97f9f8e17237e",
+      "public_sha256": "e63620c218514683d24c8b7849c25d00781ac4597cb794e2c7d97f9f8e17237e",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/teams-transport.tsx",
+      "deployed_sha256": "bbf7847694747bb02603b10b3b03e39bd54deceab5cb4d5a9d62ceee3912b66a",
+      "public_sha256": "bbf7847694747bb02603b10b3b03e39bd54deceab5cb4d5a9d62ceee3912b66a",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/web/text-layout-v1-entry.ts",
+      "deployed_sha256": "93a681ff1bf5a23855e6910075361e6bb1c8c4f1a0962ae082cb29a4f3b58b03",
+      "public_sha256": "93a681ff1bf5a23855e6910075361e6bb1c8c4f1a0962ae082cb29a4f3b58b03",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/writer-authority/postgres-writer-authority.ts",
+      "deployed_sha256": "eb70c5bc4fa2b98754783b3f06ea048a4a4b319b564e0e95b06872b1b27cd590",
+      "public_sha256": "eb70c5bc4fa2b98754783b3f06ea048a4a4b319b564e0e95b06872b1b27cd590",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "src/writer-authority/writer-authority.ts",
+      "deployed_sha256": "579d46b1ca5e4ff0d02ea25b9d3d67ba93a73e5895f1dfc7b9e2d314ec8f3d54",
+      "public_sha256": "579d46b1ca5e4ff0d02ea25b9d3d67ba93a73e5895f1dfc7b9e2d314ec8f3d54",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/authority-recovery.test.ts",
+      "deployed_sha256": "77c7e84c9241324d1a1f189e52ed851788a53c96e2769eb0d669855ec021687b",
+      "public_sha256": "77c7e84c9241324d1a1f189e52ed851788a53c96e2769eb0d669855ec021687b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/deployment-setup.test.ts",
+      "deployed_sha256": "20b879ead11f1ab731e22dad1de8851b8c08ac4d9380a8e7a195116c5d7fcb39",
+      "public_sha256": "20b879ead11f1ab731e22dad1de8851b8c08ac4d9380a8e7a195116c5d7fcb39",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/deployment.test.ts",
+      "deployed_sha256": "4b1ac2758e39055d34d68c4921867ea1e97d09e90324bbcf805a0341633a2167",
+      "public_sha256": "4b1ac2758e39055d34d68c4921867ea1e97d09e90324bbcf805a0341633a2167",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/contexts.ts",
+      "deployed_sha256": "c95bf9a796f5d41187bd5b0e4298258f199e30588664df4b1b492270ddf362a8",
+      "public_sha256": "c95bf9a796f5d41187bd5b0e4298258f199e30588664df4b1b492270ddf362a8",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/unit1.config.ts",
+      "deployed_sha256": "c2e2b96ca13eecbce84d3f5eab4b0bee9d99fead097cb3e49e0aa03565802bee",
+      "public_sha256": "c2e2b96ca13eecbce84d3f5eab4b0bee9d99fead097cb3e49e0aa03565802bee",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/unit1.spec.ts",
+      "deployed_sha256": "67ba65657f34a48d859a0ff5b18b0938a4774034968094cd9ff86a21e99331ea",
+      "public_sha256": "67ba65657f34a48d859a0ff5b18b0938a4774034968094cd9ff86a21e99331ea",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/unit2-sticky-readiness.ts",
+      "deployed_sha256": "1ff740f25d47677b1a010911e5e5d4d4cc04a5b5c8c6038209bd0b6d7b88a639",
+      "public_sha256": "1ff740f25d47677b1a010911e5e5d4d4cc04a5b5c8c6038209bd0b6d7b88a639",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/unit2-teardown.ts",
+      "deployed_sha256": "d3ce60aa34af4f4198359e24fab72243ae4ca21d1ceee2cfb15fb362a8be012d",
+      "public_sha256": "d3ce60aa34af4f4198359e24fab72243ae4ca21d1ceee2cfb15fb362a8be012d",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/e2e/unit2.config.ts",
+      "deployed_sha256": "b45254284e7d34efb292be6a17a276871a3c27b8354843134eb777041c4e9afe",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tests/e2e/unit2.spec.ts",
+      "deployed_sha256": "b2bfff6de43164ec91612f72ee70d666cc10bed8b9955babeb6a35f649ced387",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tests/integration/u1/fixture.ts",
+      "deployed_sha256": "ee0e6512d38163627920bf03e62293332de5a4f4b899e2f9eb07326c3eab3745",
+      "public_sha256": "ee0e6512d38163627920bf03e62293332de5a4f4b899e2f9eb07326c3eab3745",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u1/lifecycle.pg.ts",
+      "deployed_sha256": "6af5fc3f5c8907deaffd4b2f888c63d24e2cd71bc51063ac1e9db7fe7da925c6",
+      "public_sha256": "6af5fc3f5c8907deaffd4b2f888c63d24e2cd71bc51063ac1e9db7fe7da925c6",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u1/protected-bootstrap.pg.ts",
+      "deployed_sha256": "d6488bf1cba80e6030cdf8128d5876ad4cfc395f478528102c5d257704b10fdd",
+      "public_sha256": "d6488bf1cba80e6030cdf8128d5876ad4cfc395f478528102c5d257704b10fdd",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u1/registered.pg.ts",
+      "deployed_sha256": "795603d8e2debeb542146fa8dc0e74db5c7dd89f638238a04ca5914f18261719",
+      "public_sha256": "795603d8e2debeb542146fa8dc0e74db5c7dd89f638238a04ca5914f18261719",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u1/registration.ts",
+      "deployed_sha256": "4f52fe83b7fc3f2d80b2cffac488c69fee93ebb50ae6c0d88bfaf61a8df63598",
+      "public_sha256": "4f52fe83b7fc3f2d80b2cffac488c69fee93ebb50ae6c0d88bfaf61a8df63598",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u1/vitest.config.ts",
+      "deployed_sha256": "6cfada297ceb4d5e2f65565c045ac9eb38d64b22005fc6082186d6781de0d7b3",
+      "public_sha256": "6cfada297ceb4d5e2f65565c045ac9eb38d64b22005fc6082186d6781de0d7b3",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/integration/u2/migration.pg.ts",
+      "deployed_sha256": "def18e3708238f0ed6a58ebe11c0b539d49c01ba699a30b65b9b754772124915",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tests/integration/u2/vitest.config.ts",
+      "deployed_sha256": "277d02ec7d988aec14f4df05b9846ae3bade3f466cab083269720173df68c339",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tests/integration/u2/window-registration.ts",
+      "deployed_sha256": "a0d1608d12d448de0445f87c4053c40a8ec3c729c4a986a5f5f5f7828c3d5e44",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tests/operator-install.test.ts",
+      "deployed_sha256": "4b5cc470623ffbfde4ee0c3c4ed6abd1510364c7606704c57b4f8f9fb99f5df0",
+      "public_sha256": "4b5cc470623ffbfde4ee0c3c4ed6abd1510364c7606704c57b4f8f9fb99f5df0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/smtp-dispatch.test.ts",
+      "deployed_sha256": "6a7dfa113537577c30daa0c16c31c3938ead096e6bfbb680bd69c866a05610ed",
+      "public_sha256": "6a7dfa113537577c30daa0c16c31c3938ead096e6bfbb680bd69c866a05610ed",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/smtp-secret.test.ts",
+      "deployed_sha256": "e4af6d202667a67c6954d69793ab9df7bf7590dfc47cc304f9f476884a1c4501",
+      "public_sha256": "e4af6d202667a67c6954d69793ab9df7bf7590dfc47cc304f9f476884a1c4501",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/smtp-wiring.test.ts",
+      "deployed_sha256": "93bcddeadb040c9561c757cc023ae5e09e3492ace80878c3b14da71a1b529996",
+      "public_sha256": "93bcddeadb040c9561c757cc023ae5e09e3492ace80878c3b14da71a1b529996",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/smtp.test.ts",
+      "deployed_sha256": "12a1005621fabf1873db0a6f871588d526734dabd5cf914c5940ad42163aaa41",
+      "public_sha256": "12a1005621fabf1873db0a6f871588d526734dabd5cf914c5940ad42163aaa41",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/app-entry-fixture.ts",
+      "deployed_sha256": "fddd0240ce2ec4a455d6badbc9afc52d52ac8790adf587f25ebd4b98b67f8b29",
+      "public_sha256": "fddd0240ce2ec4a455d6badbc9afc52d52ac8790adf587f25ebd4b98b67f8b29",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/app-routes.test.ts",
+      "deployed_sha256": "c2cbed17fa744dca7618ea0336cf6689483b7a42dafb1d2389e8d8011ac37e16",
+      "public_sha256": "c2cbed17fa744dca7618ea0336cf6689483b7a42dafb1d2389e8d8011ac37e16",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/board-isolation-handlers.test.ts",
+      "deployed_sha256": "300ea97d63e79281cb3ea5a10a0b5d442471c41444f0b3b2dcaf799ad00f8a48",
+      "public_sha256": "300ea97d63e79281cb3ea5a10a0b5d442471c41444f0b3b2dcaf799ad00f8a48",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/board-isolation.test.ts",
+      "deployed_sha256": "07c1a7b6b23dd8f7ca0249acb37b46b90f1d1a3a6f80748fe3dab2a968ebd081",
+      "public_sha256": "07c1a7b6b23dd8f7ca0249acb37b46b90f1d1a3a6f80748fe3dab2a968ebd081",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/bootstrap-operator-record.test.ts",
+      "deployed_sha256": "a3aa3283b6ba8f7520ffeead3e54cc322360ef04a642bf5ecf5cb0c36d9b3913",
+      "public_sha256": "a3aa3283b6ba8f7520ffeead3e54cc322360ef04a642bf5ecf5cb0c36d9b3913",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/bootstrap-route.test.tsx",
+      "deployed_sha256": "794cf128aa892782dd631e7a08d0b91a2f8f5b510b9bc58ec959654507c94764",
+      "public_sha256": "794cf128aa892782dd631e7a08d0b91a2f8f5b510b9bc58ec959654507c94764",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/delivery-policy.test.ts",
+      "deployed_sha256": "cfae2a4d4c79a73259836e643aa5d3464d85863171ce124b328734ddff3fcb4b",
+      "public_sha256": "cfae2a4d4c79a73259836e643aa5d3464d85863171ce124b328734ddff3fcb4b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/domain.test.ts",
+      "deployed_sha256": "f3d642e3c06498a677f3fd77200c0d802b8b01099a2b8881c445e9cb2f4742e5",
+      "public_sha256": "f3d642e3c06498a677f3fd77200c0d802b8b01099a2b8881c445e9cb2f4742e5",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/generation-delivery.test.ts",
+      "deployed_sha256": "6396721cc6b91b06f3df97a68fa86dce19a93789078be39940ff7de52638ca4f",
+      "public_sha256": "6396721cc6b91b06f3df97a68fa86dce19a93789078be39940ff7de52638ca4f",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/invitation-composer-policy.test.ts",
+      "deployed_sha256": "70ae433e245d9e06bfb78e77558f84024ea4713dc3df250f7c7c6a00aadf3c1b",
+      "public_sha256": "70ae433e245d9e06bfb78e77558f84024ea4713dc3df250f7c7c6a00aadf3c1b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/invitation-lifecycle.test.ts",
+      "deployed_sha256": "ed6fa191042bf6535c7e59987be9d9f1a651a9251cce3e4286cee6c4e50e0d3f",
+      "public_sha256": "ed6fa191042bf6535c7e59987be9d9f1a651a9251cce3e4286cee6c4e50e0d3f",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/lookup-quota-policy.test.ts",
+      "deployed_sha256": "47201aaa24fef235c505a51badff13b478aae143a5dd0731b8d05cb7502ac6aa",
+      "public_sha256": "47201aaa24fef235c505a51badff13b478aae143a5dd0731b8d05cb7502ac6aa",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/mutation-ledger.test.ts",
+      "deployed_sha256": "620d20274e392b713a0c3c752cfb056f5f89849bb655f03399dc951e0c7ca7e1",
+      "public_sha256": "620d20274e392b713a0c3c752cfb056f5f89849bb655f03399dc951e0c7ca7e1",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/navigation-policy.test.ts",
+      "deployed_sha256": "e85917d1d131d7b1cda18459b53bfddb09c86be4e030b46b9074f0cd222eb819",
+      "public_sha256": "e85917d1d131d7b1cda18459b53bfddb09c86be4e030b46b9074f0cd222eb819",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/phase-probe.d.mts",
+      "deployed_sha256": "4f73973422f68b329339ba8a12e1b8d98dce19ef448ea47fa21bf1bbfcb97128",
+      "public_sha256": "4f73973422f68b329339ba8a12e1b8d98dce19ef448ea47fa21bf1bbfcb97128",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/phase-probe.mjs",
+      "deployed_sha256": "254d32fc7dde71bc0432971565c9404d28003a28cb03bb1d4e9bf9272d27a7a7",
+      "public_sha256": "762bb22287c1ba0b32e83dd93b5f2b11d43808163f9d1504d90d2cee69acfdea",
+      "status": "public-packaging-delta",
+      "reason": "Public-safe documentation, licensing or memory-only test observer"
+    },
+    {
+      "path": "tests/unit/u1/runtime-boundaries.test.ts",
+      "deployed_sha256": "4f2a3b2d06040df9ee3c95fd4b185e3d9c7b820123975ab22a525d6542e31ccb",
+      "public_sha256": "4f2a3b2d06040df9ee3c95fd4b185e3d9c7b820123975ab22a525d6542e31ccb",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/security-authority.test.ts",
+      "deployed_sha256": "a14ec120429cc12cae9e5843fc75a89f56bfd7731e748c367d6d6eb44d4a8146",
+      "public_sha256": "a14ec120429cc12cae9e5843fc75a89f56bfd7731e748c367d6d6eb44d4a8146",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/session-deadlines.test.ts",
+      "deployed_sha256": "8e5fe09e6045549ea0cb080924fb03facf25af4efc2dabb704d051749411a7b4",
+      "public_sha256": "8e5fe09e6045549ea0cb080924fb03facf25af4efc2dabb704d051749411a7b4",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/sticky-menu.test.tsx",
+      "deployed_sha256": "d490c9ee2578f2f8cd0091ecddd618f3b5ff052fd782fc3a21c44536c83c2c7c",
+      "public_sha256": "d490c9ee2578f2f8cd0091ecddd618f3b5ff052fd782fc3a21c44536c83c2c7c",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/team-access-panel.test.tsx",
+      "deployed_sha256": "1bded8952534b2440de6ef26a333659a3c5f68dcbeaca0ab5bb3ab12a5f462f5",
+      "public_sha256": "1bded8952534b2440de6ef26a333659a3c5f68dcbeaca0ab5bb3ab12a5f462f5",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/user-owned-bootstrap.test.ts",
+      "deployed_sha256": "d02546279c8761f14d1522edab00ce8daef2c8d94c317305d93d34fe3e19a36b",
+      "public_sha256": "d02546279c8761f14d1522edab00ce8daef2c8d94c317305d93d34fe3e19a36b",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/ux-correction.test.tsx",
+      "deployed_sha256": "865b5b46559e6c33c2bf5d4c8e44dbe7d101c524401b766b022150b35a6aafae",
+      "public_sha256": "865b5b46559e6c33c2bf5d4c8e44dbe7d101c524401b766b022150b35a6aafae",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/verification-lifecycle.test.ts",
+      "deployed_sha256": "f545ee13349d9de1a5cf0b340e87aba58d256254a0d13584adaa539c13323958",
+      "public_sha256": "f545ee13349d9de1a5cf0b340e87aba58d256254a0d13584adaa539c13323958",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/verification-registration.test.ts",
+      "deployed_sha256": "db575dae8611174ffbb0d822fec8fa83901a7b054ffb5eeadc819f3524405ae8",
+      "public_sha256": "db575dae8611174ffbb0d822fec8fa83901a7b054ffb5eeadc819f3524405ae8",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u1/web.test.tsx",
+      "deployed_sha256": "75e68da634eae42ecbd451b1854691076d3ac24b6fc69220731559735c4a07b3",
+      "public_sha256": "75e68da634eae42ecbd451b1854691076d3ac24b6fc69220731559735c4a07b3",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/annotated-589.test.ts",
+      "deployed_sha256": "a166e025cba376457f883271ae0419b752354f06369e57492d24a56461faaa85",
+      "public_sha256": "a166e025cba376457f883271ae0419b752354f06369e57492d24a56461faaa85",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/canvas-selection-keyboard.test.ts",
+      "deployed_sha256": "86cfd8ed03e877d9ddb38782f9980744c1629b7fdae4db7e27280c86d4ead8a9",
+      "public_sha256": "86cfd8ed03e877d9ddb38782f9980744c1629b7fdae4db7e27280c86d4ead8a9",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/connector-appearance.test.ts",
+      "deployed_sha256": "ce7a3153965fe42e0d6dc47050ff777901982609ca4099f8519e4018e1829f15",
+      "public_sha256": "ce7a3153965fe42e0d6dc47050ff777901982609ca4099f8519e4018e1829f15",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/connector-crossings.test.ts",
+      "deployed_sha256": "be4673da24479a1fc04779664a1d87661143024d15c2353f676447bfafa10c92",
+      "public_sha256": "be4673da24479a1fc04779664a1d87661143024d15c2353f676447bfafa10c92",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/connector-geometry.test.ts",
+      "deployed_sha256": "6fdbc228cfbb02b1694ab05ee960503070e4207a597aee7a13b1c02fa56bbcb5",
+      "public_sha256": "6fdbc228cfbb02b1694ab05ee960503070e4207a597aee7a13b1c02fa56bbcb5",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/connector-head-589.test.ts",
+      "deployed_sha256": "8a9ab52a0d3112453744184400422a22b23b4fc79c1b17f39e3bba326157a808",
+      "public_sha256": "8a9ab52a0d3112453744184400422a22b23b4fc79c1b17f39e3bba326157a808",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/fixture-teardown.test.ts",
+      "deployed_sha256": "1c892ef6510e834cbaa229e5b2fd49a5c5a6c1eba334cf2cc0450b05ea1f60af",
+      "public_sha256": "1c892ef6510e834cbaa229e5b2fd49a5c5a6c1eba334cf2cc0450b05ea1f60af",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/legacy-text-lease.test.ts",
+      "deployed_sha256": "2ff160de80af24f1cab7e9fcab978498bdb7d91b9aa86674ff3eab421c921d56",
+      "public_sha256": "2ff160de80af24f1cab7e9fcab978498bdb7d91b9aa86674ff3eab421c921d56",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/original-board-connectors.test.tsx",
+      "deployed_sha256": "c4d8b49051c37b20308750fdc69554e94771cd75828f58a00e8d805e4df06345",
+      "public_sha256": "c4d8b49051c37b20308750fdc69554e94771cd75828f58a00e8d805e4df06345",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/selection-geometry.test.ts",
+      "deployed_sha256": "264237e585bb123e0b9fb6a8c65395586e9d5ffacedb0587dd91a318ff3c3500",
+      "public_sha256": "264237e585bb123e0b9fb6a8c65395586e9d5ffacedb0587dd91a318ff3c3500",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/sticky-autofit-589.test.ts",
+      "deployed_sha256": "0f195d5c7de08b319678d999885da18cb005e62481b0f3795b0b5c5263b7f3e0",
+      "public_sha256": "0f195d5c7de08b319678d999885da18cb005e62481b0f3795b0b5c5263b7f3e0",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/sticky-font-metrics.test.tsx",
+      "deployed_sha256": "deacedaf62f1deb6a53b50839aebda906e2e42a10d76da98456e57be0ba74ad8",
+      "public_sha256": "deacedaf62f1deb6a53b50839aebda906e2e42a10d76da98456e57be0ba74ad8",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/sticky-geometry.test.ts",
+      "deployed_sha256": "237753dfe03e2026ae2014bf5a6a273496d61f1807980bc6cd409b462203611d",
+      "public_sha256": "237753dfe03e2026ae2014bf5a6a273496d61f1807980bc6cd409b462203611d",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/teams-canvas.test.tsx",
+      "deployed_sha256": "3eac4951f9c50b2493cfd0e9952e98e7648e6fb93bfd00ee591ec2a026acb083",
+      "public_sha256": "3eac4951f9c50b2493cfd0e9952e98e7648e6fb93bfd00ee591ec2a026acb083",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/teams-lease-owner.test.ts",
+      "deployed_sha256": "2e584c9d61505f38837bb4996ad4ace95e025c8e7379c1929d127fcfd556b875",
+      "public_sha256": "2e584c9d61505f38837bb4996ad4ace95e025c8e7379c1929d127fcfd556b875",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/teams-session.test.ts",
+      "deployed_sha256": "0b54bae1fa23300273aacb1f5613df980348084806bf9d48cad387788a7d9e30",
+      "public_sha256": "0b54bae1fa23300273aacb1f5613df980348084806bf9d48cad387788a7d9e30",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/teams-sticky-command.test.ts",
+      "deployed_sha256": "f98b8dcc1091ace3a685245a992221416fca69a3d2c8dd0569964ff90fb85c48",
+      "public_sha256": "f98b8dcc1091ace3a685245a992221416fca69a3d2c8dd0569964ff90fb85c48",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/teams-transport.test.tsx",
+      "deployed_sha256": "892dfefad335064bd947864a4471b2e17b1c4f8d2fa6c8d1eb87598c2d586141",
+      "public_sha256": "892dfefad335064bd947864a4471b2e17b1c4f8d2fa6c8d1eb87598c2d586141",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/text-layout-v1.test.ts",
+      "deployed_sha256": "2e45e263fbdc81d0f2fd1f306bbd23d897a6a2698c5890ff276ebc8fe418d1ea",
+      "public_sha256": "2e45e263fbdc81d0f2fd1f306bbd23d897a6a2698c5890ff276ebc8fe418d1ea",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/undo-plan.test.ts",
+      "deployed_sha256": "7f7781906f9b735c3b7524a940f88d4617f2c65346e20d72a2b571c4817a4cce",
+      "public_sha256": "7f7781906f9b735c3b7524a940f88d4617f2c65346e20d72a2b571c4817a4cce",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tests/unit/u2/window-registration.test.ts",
+      "deployed_sha256": "d9df062407658edbdf0705e9adea0f15c9f1ab17c9f465bce887c7dde4862a81",
+      "public_sha256": null,
+      "status": "omitted",
+      "reason": "Private native registration/browser harness; embeds closed authority or depends on it; not portable app code."
+    },
+    {
+      "path": "tsconfig.build.json",
+      "deployed_sha256": "87ef7f58fc7798b855f5734144271d1185e810e89ce65d91707dd40fc2ed1637",
+      "public_sha256": "87ef7f58fc7798b855f5734144271d1185e810e89ce65d91707dd40fc2ed1637",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "tsconfig.json",
+      "deployed_sha256": "dc0484e57207f3ab01d809740a3d5679bc246fdac570b7a761d5cf4382cbc142",
+      "public_sha256": "dc0484e57207f3ab01d809740a3d5679bc246fdac570b7a761d5cf4382cbc142",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "vite.config.ts",
+      "deployed_sha256": "c2a632c0acef897603da2d70b7dfcfcdbc6a2e428f27478acaa558d28a81e296",
+      "public_sha256": "c2a632c0acef897603da2d70b7dfcfcdbc6a2e428f27478acaa558d28a81e296",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    },
+    {
+      "path": "vitest.config.ts",
+      "deployed_sha256": "6949f59abe444bd97e74951d9e7a3a3c7cc37bf9b8e855c067e163ef5aef5b1d",
+      "public_sha256": "6949f59abe444bd97e74951d9e7a3a3c7cc37bf9b8e855c067e163ef5aef5b1d",
+      "status": "identical",
+      "reason": "Accepted deployed bytes"
+    }
+  ]
+}

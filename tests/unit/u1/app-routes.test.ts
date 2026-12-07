@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { decodeTeamsFrame, dualProofProfile } from "../../../src/collaboration/teams-protocol.js";
+import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import argon2 from "argon2";
 import type WebSocket from "ws";
@@ -75,7 +76,7 @@ function harness(
           ? [{ user_id: user, csrf_digest: digest("csrf") }]
           : [],
       );
-    if (sql.includes("FROM writer_epoch"))
+    if (sql.includes("FROM writer_epoch") || sql.includes("FROM public.commonfield_bootstrap_epoch_fence()"))
       return ok([{ generation: "1", owner_nonce: "owner" }]);
     if (
       (sql.startsWith("SELECT 1 FROM sessions") &&
@@ -83,7 +84,10 @@ function harness(
       sql.startsWith("SELECT id_digest FROM sessions")
     )
       return ok([{ id_digest: digest("session") }]);
-    if (sql.startsWith("SELECT 1 FROM boards")) return ok([{}]);
+    if (sql.startsWith("SELECT 1 FROM boards") || sql.startsWith("SELECT 1,b.team_id FROM boards")) return ok([{ team_id: team }]);
+    if (sql.startsWith("SELECT i.team_id FROM invitations")) return ok([{ team_id: team }]);
+    if (sql.startsWith("SELECT id, delivery_status, delivery_attempts")) return ok([{ id: invitationId, delay_ms: "60000", delivery_status: "not_requested", delivery_attempts: 0 }]);
+    if (sql.startsWith("WITH due AS")) return ok();
     if (sql.startsWith("SELECT GREATEST")) return ok([{ delay_ms: "60000" }]);
     if (sql.startsWith("SELECT 1 FROM memberships")) return ok([{}]);
     if (sql.startsWith("SELECT id FROM memberships"))
@@ -97,6 +101,10 @@ function harness(
       return ok([
         { id: user, email: "owner@example.test", role: "administrator" },
       ]);
+    if (sql.startsWith("SELECT watermark_ms FROM invitation_lookup_clock"))
+      return ok([{ watermark_ms: "0" }]);
+    if (sql.startsWith("SELECT floor(extract(epoch FROM clock_timestamp())"))
+      return ok([{ now_ms: String(Date.now()) }]);
     if (sql.startsWith("SELECT i.id")) return ok([invitation()]);
     if (sql.startsWith("SELECT id,team_id,email,role FROM invitations"))
       return ok([
@@ -145,6 +153,27 @@ function harness(
 // Characterization of the public Fastify handlers against a deterministic DB boundary.
 // These tests intentionally pass against existing behavior, not invented bug REDs.
 describe("portable application routes", () => {
+  it("rejects a Teams command with no originating ready connection before starting a transaction", async () => {
+    const h = harness(undefined, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+    const body = {
+      contract: "teams-v1", boardId: board, operationId: invitationId, tabProof: "unbound-fixture",
+      expectedBoardRevision: "0", preconditions: [], action: {
+        kind: "transform-selection", ids: [board], transform: { type: "translate", dx: 1, dy: 0 },
+      },
+    };
+    const target = `/api/teams/v1/boards/${board}/commands`;
+    expect((await h.request("POST", target, body)).json()).toEqual({ code: "connection_unavailable" });
+    expect((await h.request("POST", target, { ...body, actorId: user })).statusCode).toBe(422);
+    expect((await h.request("POST", target, body, { ...headers, origin: "https://foreign.invalid" })).statusCode).toBe(403);
+    expect(h.query.mock.calls.some(([sql]) => sql === "BEGIN")).toBe(false);
+  });
+
+  it("requires the existing session before looking up a Teams receipt", async () => {
+    const h = harness(undefined, { writerGeneration: () => 1n, writerNonce: () => "owner" });
+    const response = await h.app.inject({ method: "GET", url: `/api/teams/v1/boards/${board}/receipts/${invitationId}` });
+    expect(response.statusCode).toBe(401);
+    expect(h.query.mock.calls.some(([sql]) => sql.includes("canvas_operation_receipts"))).toBe(false);
+  });
   it("serves readiness and preserves unavailable readiness details", async () => {
     expect((await harness().request("GET", "/api/ready")).json()).toEqual({
       ready: true,
@@ -288,7 +317,7 @@ describe("portable application routes", () => {
     expect(h.query).toHaveBeenCalledWith("COMMIT");
     expect(h.release).toHaveBeenCalledOnce();
   });
-  it("renews CSRF and exposes only active team state", async () => {
+  it("recovers the same CSRF across shared-cookie tabs and exposes only active team state", async () => {
     const h = harness();
     const r = await h.request("GET", "/api/session");
     expect(r.statusCode).toBe(200);
@@ -304,12 +333,28 @@ describe("portable application routes", () => {
     expect(r.json().invitations[0].invitationUrl).toContain(
       encodeURIComponent(token),
     );
-    expect(r.json().csrf).not.toBe("csrf");
-    expect(h.query).toHaveBeenCalledWith(
-      expect.stringContaining("csrf_digest=$2"),
-      [digest("session"), expect.any(Buffer)],
-    );
+    const sibling = await h.request("GET", "/api/session");
+    expect(sibling.statusCode).toBe(200);
+    expect(sibling.json().csrf === r.json().csrf).toBe(true);
+    expect(h.query.mock.calls.some(([sql]) => sql.includes("csrf_digest=$2"))).toBe(false);
+
   });
+  it("reads the roster under the requesting member's authorization locks", async () => {
+    let locked = false;
+    const h = harness((sql) => {
+      if (sql.startsWith("SELECT b.id,b.team_id")) {
+        locked = true;
+        return ok([{ id: board, team_id: team, role: "member" }]);
+      }
+      if (sql === "COMMIT") locked = false;
+      if (sql.startsWith("SELECT u.id,u.email")) {
+        expect(locked).toBe(true);
+        return ok([]);
+      }
+    });
+    expect((await h.request("GET", "/api/session")).statusCode).toBe(200);
+  });
+
   it("does not expose invitations to ordinary members or query a nonexistent team", async () => {
     for (const rows of [[{ id: board, team_id: team, role: "member" }], []]) {
       const h = harness((sql) =>
@@ -325,11 +370,11 @@ describe("portable application routes", () => {
   });
   it("rolls back a session that expires during renewal", async () => {
     const h = harness((sql) =>
-      sql.startsWith("UPDATE sessions SET csrf_digest") ? ok() : undefined,
+      sql.startsWith("UPDATE sessions SET last_seen_at") ? ok() : undefined,
     );
     expect((await h.request("GET", "/api/session")).statusCode).toBe(401);
     expect(h.query).toHaveBeenCalledWith("ROLLBACK");
-    expect(h.release).toHaveBeenCalledOnce();
+    expect(h.release).toHaveBeenCalledTimes(2);
   });
   it("returns numeric spatial coordinates and versions without leaking DB encodings", async () => {
     const h = harness((sql) =>
@@ -466,6 +511,98 @@ describe("invitation inventory and delivery handlers", () => {
         expect(r.json().invitations[0].lifecycleStatus).toBe("expired");
     },
   );
+  it("settles expired invitations durably before inventory is disclosed", async () => {
+    const h = harness();
+    expect((await h.request("GET", inviteUrl)).statusCode).toBe(200);
+    const calls = h.query.mock.calls.map(([sql]) => sql);
+    const expiry = calls.findIndex((sql) => sql.includes("status='expired',secret_envelope=NULL"));
+    expect(expiry).toBeGreaterThan(-1);
+    expect(calls[expiry]).toContain("status='uncertain'");
+    expect(expiry).toBeLessThan(calls.findIndex((sql) => sql.startsWith("SELECT i.id")));
+  });
+
+  it("does not disclose a new invite after the issuing writer changes during commit", async () => {
+    let generation = 1n;
+    const h = harness((sql) => { if (sql === "COMMIT") generation = 2n; return undefined; },
+      { writerGeneration: () => generation, writerNonce: () => "owner" });
+    const response = await h.request("POST", inviteUrl, { email: "new@example.test", role: "member" });
+    expect(response.statusCode).toBe(503);
+    expect(response.json().invitationUrl).toBeUndefined();
+    expect(h.query).not.toHaveBeenCalledWith("ROLLBACK");
+  });
+
+  it("rejects a bare confirmation before resending an uncertain invitation", async () => {
+    const send = vi.fn(async () => "sent" as const);
+    const h = harness((sql) => sql.startsWith("SELECT i.id") ?
+      ok([invitation({delivery_status: "uncertain", delivery_attempts: 4, team_name: "Team", inviter_name: "Owner"})]) : undefined,
+      {deliverInvitation: send});
+    const response = await h.request("POST", deliveryUrl, {uncertainResendConfirmed: true});
+    expect(response.statusCode).toBeGreaterThanOrEqual(400);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("denies invitation redisclosure when its durable audit cannot be written", async () => {
+    const h = harness((sql) => {
+      if (sql.startsWith("INSERT INTO invitation_lookup_audit")) throw new Error("audit unavailable");
+      return undefined;
+    });
+    const r = await h.request("GET", inviteUrl);
+    expect(r.statusCode).toBe(503);
+    expect(r.body).not.toContain(token);
+    expect(h.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE sessions"))).toBe(false);
+  });
+
+  it("shares the durable last slot across concurrent inventory lookups", async () => {
+    const now = Date.now();
+    const charges = Array<number>(29).fill(now);
+    let unlock: (() => void) | undefined;
+    let tail = Promise.resolve();
+    let locked = false;
+    const h = harness(async (sql, params) => {
+      if (sql.startsWith("SELECT watermark_ms FROM invitation_lookup_clock")) {
+        const previous = tail;
+        tail = new Promise<void>((resolve) => {
+          void previous.then(() => {
+            unlock = resolve;
+          });
+        });
+        await previous;
+        locked = true;
+        return ok([{ watermark_ms: String(now) }]);
+      }
+      if (sql.startsWith("SELECT last_trusted_ms"))
+        return ok([{ last_trusted_ms: String(now), charged_ms: [...charges] }]);
+      if (sql.startsWith("SELECT floor(extract"))
+        return ok([{ now_ms: String(now) }]);
+      if (sql.startsWith("INSERT INTO invitation_lookup_quota"))
+        charges.splice(0, charges.length, ...(params[3] as number[]));
+      if (sql === "COMMIT" && locked) {
+        locked = false;
+        unlock?.();
+      }
+      return undefined;
+    });
+    const [a, b] = await Promise.all([h.request("GET", inviteUrl), h.request("GET", inviteUrl)]);
+    expect([a.statusCode, b.statusCode].sort()).toEqual([200, 429]);
+    expect(charges).toHaveLength(30);
+    const refused = [a,b].find((r) => r.statusCode === 429)!;
+    expect(refused.headers["retry-after"]).toBe("60");
+    expect(refused.headers["cache-control"]).toBe("no-store");
+    expect(refused.body).not.toContain(token);
+  });
+
+  it("audits unscoped denial without charging and fails closed on clock regression", async () => {
+    const denied = harness((sql) => sql.startsWith("SELECT 1 FROM memberships") ? ok() : undefined);
+    expect((await denied.request("GET", inviteUrl)).statusCode).toBe(404);
+    expect(denied.query).toHaveBeenCalledWith(expect.stringContaining("INSERT INTO invitation_lookup_audit"), [user, null, "denied"]);
+    expect(denied.query.mock.calls.some(([sql]) => sql.includes("invitation_lookup_quota"))).toBe(false);
+    const regressed = harness((sql) => sql.startsWith("SELECT watermark_ms") ? ok([{watermark_ms: String(Date.now() + 60_000)}]) : undefined);
+    const response = await regressed.request("GET", inviteUrl);
+    expect(response.statusCode).toBe(503);
+    expect(response.body).not.toContain(token);
+    expect(regressed.query.mock.calls.some(([sql]) => sql.startsWith("INSERT INTO invitation_lookup_quota"))).toBe(false);
+  });
+
   it("hides the inventory from nonadministrators", async () => {
     expect(
       (
@@ -487,6 +624,13 @@ describe("invitation inventory and delivery handlers", () => {
         sql.startsWith("UPDATE invitations"),
       )?.[0],
     ).toContain("secret_envelope=NULL");
+    const calls = h.query.mock.calls.map(([sql]) => sql);
+    const settlement = calls.findIndex((sql) =>
+      sql.startsWith("UPDATE invitation_delivery_attempts") &&
+      sql.includes("status='uncertain'") && sql.includes("status='sending'"),
+    );
+    expect(settlement).toBeGreaterThan(calls.findIndex((sql) => sql.startsWith("UPDATE invitations")));
+    expect(settlement).toBeLessThan(calls.indexOf("COMMIT"));
     const denied = harness((sql) =>
       sql.startsWith("UPDATE invitations") ? ok() : undefined,
     );
@@ -505,7 +649,7 @@ describe("invitation inventory and delivery handlers", () => {
       const r = await h.request("POST", deliveryUrl, {});
       const expected = outcome === "throws" ? "uncertain" : outcome;
       expect(r.statusCode).toBe(200);
-      expect(r.json()).toEqual({
+      expect(r.json()).toMatchObject({
         deliveryStatus: expected,
         deliveryTransport: "local_capture",
       });
@@ -608,19 +752,21 @@ describe("invitation inventory and delivery handlers", () => {
         );
     },
   );
-  it("allows an explicitly confirmed uncertain SMTP resend", async () => {
-    const h = harness(
-      (sql) =>
-        sql.startsWith("SELECT i.id")
-          ? ok([invitation({ delivery_status: "uncertain" })])
-          : undefined,
-      { deliverInvitation: async () => "sent", deliveryTransport: "smtp" },
-    );
-    expect(
-      (
-        await h.request("POST", deliveryUrl, { uncertainResendConfirmed: true })
-      ).json(),
-    ).toEqual({ deliveryStatus: "sent", deliveryTransport: "smtp" });
+  it("allows only the currently reviewed attempt when resending an uncertain SMTP delivery", async () => {
+    const attempt = { id: invitationId, generation: 4 };
+    const send = vi.fn(async () => "sent" as const);
+    const h = harness((sql) => {
+      const row = { delivery_status: "uncertain", delivery_attempts: 4, current_delivery_attempt_id: invitationId, current_attempt_generation: 4 };
+      if (sql.startsWith("SELECT i.id")) return ok([invitation(row)]);
+      if (sql.startsWith("SELECT id, delivery_status, delivery_attempts"))
+        return ok([{ ...row, delay_ms: "60000" }]);
+      return undefined;
+    }, { deliverInvitation: send, deliveryTransport: "smtp" });
+    expect((await h.request("POST", deliveryUrl, {confirmAttempt: {...attempt, generation: 3}})).statusCode).toBe(409);
+    expect(send).not.toHaveBeenCalled();
+    expect((await h.request("POST", deliveryUrl, {confirmAttempt: attempt})).json())
+      .toMatchObject({ deliveryStatus: "sent", deliveryTransport: "smtp", currentAttempt: {generation: 5} });
+    expect(send).toHaveBeenCalledOnce();
   });
 });
 
@@ -673,11 +819,20 @@ describe("acceptance and membership handlers", () => {
       else expect(r.json().code).toBe("existing_identity_login_required");
     }
   });
+  it("refuses to revoke the last active administrator", async () => {
+    const h = harness((sql) => sql.startsWith("SELECT user_id,role,status")
+      ? ok([{ user_id: user, role: "administrator", status: "active" }])
+      : undefined);
+    const response = await h.request("DELETE", `/api/teams/${team}/members/${user}`);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().code).toBe("last_administrator");
+    expect(h.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE memberships"))).toBe(false);
+  });
   it("revokes a member only when the actor is an active administrator", async () => {
     for (const role of ["administrator", "member"]) {
       const h = harness((sql) =>
         sql.startsWith("SELECT user_id,role,status")
-          ? ok([{ user_id: user, role, status: "active" }])
+          ? ok([{ user_id: user, role, status: "active" }, { user_id: note, role: "administrator", status: "active" }])
           : undefined,
       );
       const r = await h.request("DELETE", `/api/teams/${team}/members/${user}`);
@@ -811,7 +966,41 @@ describe("board mutation transaction boundaries", () => {
       });
     if (failure === "missing") expect(r.json().canonical).toBeNull();
   });
-  it("replays a bound spatial operation without writing again", async () => {
+  it("never adopts a replacement writer during spatial admission", async () => {
+    let generation = 1n;
+    let owner = "owner";
+    const h = harness((sql) => {
+      if (sql.startsWith("SELECT user_id,csrf_digest")) {
+        generation = 2n;
+        owner = "replacement";
+      }
+      if (sql.includes("FROM writer_epoch"))
+        return ok([{ generation: String(generation), owner_nonce: owner }]);
+      return undefined;
+    }, { writerGeneration: () => generation, writerNonce: () => owner });
+    const response = await h.request("POST", `/api/boards/${board}/stickies`, spatial);
+    expect(response.statusCode).toBe(503);
+    expect(h.query.mock.calls.some(([sql]) => sql.startsWith("INSERT INTO stickies"))).toBe(false);
+  });
+
+  it("rolls back a spatial write when its session expires during precommit", async () => {
+    let expired = false;
+    const h = harness(
+      (sql) =>
+        expired && sql.startsWith("UPDATE sessions SET last_seen_at=") &&
+        sql.includes("absolute_expires_at>clock_timestamp()") &&
+        sql.includes("idle_expires_at>clock_timestamp()")
+          ? ok()
+          : undefined,
+      { beforeMutationCommit: async () => { expired = true; } },
+    );
+    const response = await h.request("POST", `/api/boards/${board}/stickies`, spatial);
+    expect(response.statusCode).toBe(401);
+    expect(h.query).toHaveBeenCalledWith("ROLLBACK");
+    expect(h.query).not.toHaveBeenCalledWith("COMMIT");
+  });
+
+  it.each([note, undefined])("replays a bound spatial operation with request sticky ID %s without writing again", async (stickyId) => {
     const binding = operationBinding({
       actorId: user,
       teamId: team,
@@ -836,9 +1025,12 @@ describe("board mutation transaction boundaries", () => {
           ])
         : undefined,
     );
-    const r = await h.request("POST", `/api/boards/${board}/stickies`, spatial);
+    const r = await h.request("POST", `/api/boards/${board}/stickies`, { ...spatial, stickyId });
     expect(r.statusCode).toBe(200);
     expect(r.json()).toMatchObject({ id: note, version: 1, x: 2.25 });
+    expect(h.query).toHaveBeenCalledWith(
+      expect.stringContaining("deadline_version=deadline_version+1"), [digest("session")],
+    );
     expect(
       h.query.mock.calls.some(([sql]) =>
         sql.startsWith("INSERT INTO stickies"),
@@ -943,6 +1135,42 @@ async function connectSocket(
 }
 
 describe("live websocket authorization and lifecycle", () => {
+  it("refuses an upgrade whose originating acquisition changes during authentication", async () => {
+    let generation = 1n;
+    let started!: () => void;
+    let resume!: () => void;
+    const authenticating = new Promise<void>((resolve) => { started = resolve; });
+    const delayed = new Promise<void>((resolve) => { resume = resolve; });
+    const h = harness(async (sql) => {
+      if (sql.startsWith("SELECT user_id,csrf_digest")) { started(); await delayed; }
+      if (sql.includes("FROM writer_epoch")) return ok([{ generation: String(generation), owner_nonce: String(generation) }]);
+      return undefined;
+    }, { writerGeneration: () => generation, writerNonce: () => String(generation) });
+    const opening = connectSocket(h);
+    await authenticating;
+    generation = 2n;
+    resume();
+    const ws = await opening;
+    await vi.waitFor(() => expect(ws.closed[0]?.code).toBe(1013));
+    expect(ws.messages).toEqual([]);
+  });
+
+  it("replaces the old socket timer with the committed renewal version", async () => {
+    const h = harness((sql) => {
+      if (sql.startsWith("SELECT GREATEST")) return ok([{ delay_ms: "300", deadline_version: "1" }]);
+      if (sql.startsWith("UPDATE sessions SET last_seen_at"))
+        return ok([{ delay_ms: "60000", deadline_version: "2" }]);
+      return undefined;
+    });
+    const ws = await connectSocket(h);
+    await vi.waitFor(() => expect(ws.messages).toContain('{"type":"subscription.ready"}'));
+    ws.socket.send("ping");
+    await vi.waitFor(() => expect(ws.messages).toContain('{"type":"session.pong"}'));
+    await new Promise((resolve) => setTimeout(resolve, 340));
+    expect(ws.closed).toEqual([]);
+    expect(h.query.mock.calls.some(([sql]) => sql.startsWith("SELECT LEAST"))).toBe(false);
+  });
+
   it("authenticates via cookie and renews the session on ping", async () => {
     const h = harness();
     const ws = await connectSocket(h);
@@ -967,7 +1195,7 @@ describe("live websocket authorization and lifecycle", () => {
     "denies %s websocket admission",
     async (failure, code, reason) => {
       const h = harness((sql) =>
-        failure === "membership" && sql.startsWith("SELECT 1 FROM boards")
+        failure === "membership" && sql.startsWith("SELECT 1,b.team_id FROM boards")
           ? ok()
           : undefined,
       );
@@ -1068,7 +1296,8 @@ describe("live websocket authorization and lifecycle", () => {
         state === "authority" ? { writerGeneration: () => null } : {},
       );
       const ws = await connectSocket(h);
-      await vi.waitFor(() => expect(ws.messages).toHaveLength(1));
+      if (state !== "authority")
+        await vi.waitFor(() => expect(ws.messages).toHaveLength(1));
       if (state === "renewed") {
         await vi.waitFor(() =>
           expect(
@@ -1143,6 +1372,23 @@ describe("live websocket authorization and lifecycle", () => {
     expect((await h.request("POST", "/api/logout")).statusCode).toBe(204);
     await vi.waitFor(() => expect(ws.closed[0]?.code).toBe(4401));
   });
+  it("retries the exact pending socket termination", async () => {
+    const terminate = vi.fn(async (socket: { close(code: number, reason: string): void }) => {
+      if (terminate.mock.calls.length === 1) throw new Error("termination pending");
+      socket.close(4403, "membership_revoked");
+    });
+    const h = harness((sql) => sql.startsWith("SELECT user_id,role,status")
+      ? ok([{user_id: user, role: "administrator", status: "active"}, {user_id: note, role: "administrator", status: "active"}]) : undefined,
+      { writerGeneration: () => 1n, terminateSubscription: terminate });
+    const ws = await connectSocket(h);
+    await vi.waitFor(() => expect(ws.messages).toHaveLength(1));
+    const url = `/api/teams/${team}/members/${user}`;
+    expect((await h.request("DELETE", url)).statusCode).toBe(503);
+    expect((await h.request("DELETE", url)).statusCode).toBe(204);
+    expect(terminate).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(ws.closed[0]?.code).toBe(4403));
+  });
+
   it.each([false, true])(
     "revokes live membership and reports termination failure=%s",
     async (fails) => {
@@ -1155,7 +1401,7 @@ describe("live websocket authorization and lifecycle", () => {
       const h = harness(
         (sql) =>
           sql.startsWith("SELECT user_id,role,status")
-            ? ok([{ user_id: user, role: "administrator", status: "active" }])
+            ? ok([{ user_id: user, role: "administrator", status: "active" }, { user_id: note, role: "administrator", status: "active" }])
             : undefined,
         { writerGeneration: () => 1n, terminateSubscription: terminate },
       );
@@ -1174,16 +1420,54 @@ describe("live websocket authorization and lifecycle", () => {
   );
 });
 
+describe("originating writer acknowledgement across protected routes", () => {
+  const routes = [
+    ["POST", "/api/bootstrap", { teamName: "Team" }],
+    ["POST", "/api/login", { email: "owner@example.test", password: "correct horse battery" }],
+    ["POST", "/api/logout", {}],
+    ["POST", inviteUrl, { email: "new@example.test", role: "member" }],
+    ["DELETE", `${inviteUrl}/${invitationId}`, {}],
+    ["POST", `/api/invitations/${invitationId}/revoke`, {}],
+    ["POST", "/api/invitations/accept", { token, email: "invitee@example.test", displayName: "New owner", password: "correct horse battery" }],
+    ["DELETE", `/api/teams/${team}/members/${user}`, {}],
+    ["GET", "/api/session", {}],
+    ["GET", `/api/boards/${board}`, {}],
+    ["GET", inviteUrl, {}],
+    ["POST", `/api/boards/${board}/stickies`, spatial],
+    ["PUT", `/api/boards/${board}/sticky`, spatial],
+  ] as const;
+
+  it.each(routes)("fails closed across COMMIT on %s %s", async (method, url, payload) => {
+    const passwordHash = await argon2.hash("correct horse battery", {
+      type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 1, hashLength: 32,
+    });
+    const bootstrapOptions = { bootstrapOperatorRecord: {
+      normalizedEmail: "owner@example.test", displayName: "Owner", passwordHash,
+    } };
+    let generation = 1n;
+    const h = harness((sql) => {
+      if (sql.startsWith("SELECT id,password_hash")) return ok([{ id: user, password_hash: bootstrapOptions.bootstrapOperatorRecord!.passwordHash }]);
+      if (sql.startsWith("SELECT user_id,role,status"))
+        return ok([{user_id: user, role: "administrator", status: "active"}, {user_id: note, role: "administrator", status: "active"}]);
+      if (sql === "COMMIT") generation = 2n;
+      return undefined;
+    }, { ...bootstrapOptions, writerGeneration: () => generation, writerNonce: () => "owner" });
+    const response = await h.request(method, url, payload);
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({code: "writer_ownership_lost"});
+    expect(response.headers["set-cookie"]).toBeUndefined();
+    expect(h.query).toHaveBeenCalledWith("COMMIT");
+    expect(h.query).not.toHaveBeenCalledWith("ROLLBACK");
+  });
+});
+
 describe("transaction exceptions", () => {
   it.each([
     [
       "POST",
       "/api/bootstrap",
       {
-        displayName: "Owner",
-        email: "owner@example.test",
         teamName: "Team",
-        password: "correct horse battery",
       },
       "INSERT INTO bootstrap_state",
     ],
@@ -1218,7 +1502,7 @@ describe("transaction exceptions", () => {
       {},
       "SELECT user_id,role,status",
     ],
-    ["GET", "/api/session", {}, "UPDATE sessions SET csrf_digest"],
+    ["GET", "/api/session", {}, "UPDATE sessions SET last_seen_at"],
     ["POST", `/api/boards/${board}/stickies`, spatial, "INSERT INTO stickies"],
     ["PUT", `/api/boards/${board}/sticky`, spatial, "INSERT INTO stickies"],
     ["POST", deliveryUrl, {}, "INSERT INTO invitation_delivery_attempts"],
@@ -1226,17 +1510,253 @@ describe("transaction exceptions", () => {
   ] as const)(
     "rolls back and releases %s %s when %s fails",
     async (method, url, payload, prefix) => {
+      const bootstrapOptions = url === "/api/bootstrap" ? {
+        writerGeneration: () => 1n,
+        writerNonce: () => "owner",
+        bootstrapOperatorRecord: {
+          normalizedEmail: "owner@example.test",
+          displayName: "Owner",
+          passwordHash: await argon2.hash(randomBytes(24), {
+            type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 1,
+            hashLength: 32, salt: randomBytes(16),
+          }),
+        },
+      } : {};
       const h = harness(
         (sql) => {
           if (sql.startsWith(prefix)) throw new Error("database unavailable");
           return undefined;
         },
-        { deliverInvitation: async () => "sent" },
+        { deliverInvitation: async () => "sent", ...bootstrapOptions },
       );
       const r = await h.request(method, url, payload);
-      expect(r.statusCode).toBe(500);
+      expect(r.statusCode).toBe(url === "/api/session" ? 503 : 500);
       expect(h.query).toHaveBeenCalledWith("ROLLBACK");
       expect(h.release).toHaveBeenCalled();
     },
   );
+});
+
+it.each([
+  ["gap", 1013, "backpressure_resync"],
+  ["revocation", 4401, "session_invalid"],
+  ["pressure", 1013, "backpressure_resync"],
+  ["read failure", 1013, "database_unavailable"],
+  ["writer loss", 1013, "writer_ownership_lost"],
+  ["admitted connection displacement", 1013, "backpressure_resync"],
+  ["writer loss at reconnect admission", 1013, "writer_ownership_lost"],
+  ["writer loss at reconnect recheck", 1013, "writer_ownership_lost"],
+  ["presence and lease ownership", 1000, "fixture"],
+  ["observed close", 1000, "fixture"],
+] as const)("distinguishes a stored Teams %s on the actual WebSocket route", async (event, code, reason) => {
+  let cursor = "0";
+  let sessionActive = true;
+  let readFailed = false;
+  let epoch = "1";
+  const continuity = "x".repeat(43);
+  let tab: { continuity_digest: Buffer; command_digest: Buffer; connection_id: string; writer_epoch: string } = {
+    continuity_digest: digest(continuity), command_digest: Buffer.alloc(32),
+    connection_id: "", writer_epoch: "1" };
+  const h = harness((sql, params) => {
+    if (sql.startsWith("SET LOCAL")) return ok();
+    if (sql.includes("FROM writer_epoch")) return ok([{ generation: epoch, owner_nonce: "owner" }]);
+    if (sql.includes("FROM public.sessions")) {
+      if (readFailed) throw new Error("synthetic read failure");
+      return ok(sessionActive ? [{}] : []);
+    }
+    if (sql.includes("FROM public.memberships")) return ok([{ lifecycle_revision: "1" }]);
+    if (sql.includes("FROM public.boards") && sql.includes("JOIN public.memberships")) return ok([{ team_id: team }]);
+    if (sql.startsWith("SELECT id FROM public.boards")) return ok([{ id: board }]);
+    if (sql.startsWith("SELECT canvas_event_cursor")) return ok([{ canvas_event_cursor: cursor }]);
+    if (sql.startsWith("SELECT t.actor_id,t.connection_id")) return ok(event === "presence and lease ownership" ? [{
+      actor_id: user, connection_id: tab.connection_id, display_name: "Fixture participant",
+      object_id: note, expires_at: new Date("2026-12-03T00:00:00Z"),
+    }] : []);
+    if (sql.includes("FROM public.canvas_tabs"))
+      return ok(sql.startsWith("SELECT tab_id") ? [{ tab_id: invitationId }] : [tab]);
+    if (sql.startsWith("DELETE FROM public.canvas_text_leases")) return ok();
+    if (sql.startsWith("UPDATE public.canvas_tabs")) {
+      tab = { ...tab, connection_id: params[1] as string, command_digest: params[2] as Buffer };
+      if (event === "writer loss at reconnect recheck") epoch = "2";
+      return ok();
+    }
+    return undefined;
+  }, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+  await h.app.ready();
+  const frames: Array<{ type: string; eventCursor?: string }> = [];
+  const closed: Array<{ code: number; reason: string }> = [];
+  const socket = await h.app.injectWS(`/ws/teams/v1/boards/${board}`, {
+    headers: { ...headers, "sec-websocket-protocol": "teams-v1-dual-proof, commonfield-csrf.csrf" },
+  }, { onInit(ws) {
+    ws.on("message", (data) => frames.push(JSON.parse(data.toString())));
+    ws.on("close", (actual, message) => closed.push({ code: actual, reason: message.toString() }));
+  } });
+  sockets.push(socket);
+  if (event === "writer loss at reconnect admission") epoch = "2";
+  socket.send(JSON.stringify({ type: "subscribe", tabProof: continuity }));
+  if (event === "writer loss at reconnect admission" || event === "writer loss at reconnect recheck") {
+    await vi.waitFor(() => expect(closed).toEqual([{ code, reason }]));
+    expect(frames).toEqual([]);
+    expect(h.query).toHaveBeenCalledWith("ROLLBACK");
+    expect(h.query).not.toHaveBeenCalledWith("COMMIT");
+    return;
+  }
+  await vi.waitFor(() => expect(frames.map(({ type }) => type),
+    JSON.stringify(h.query.mock.calls.map(([sql]) => sql.split("\n")[0]))).toEqual(["subscription.ready"]));
+  if (event === "presence and lease ownership") {
+    socket.send(JSON.stringify({ type: "presence.update", cursor: { x: 12.13, y: 40.06 } }));
+    socket.send('{"type":"ping"}');
+    await vi.waitFor(() => expect(frames).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "presence.changed", participants: [expect.objectContaining({
+        connectionId: tab.connection_id, cursor: { x: 12.25, y: 40 }, editingObjectId: note,
+      })] }),
+      expect.objectContaining({ type: "lease.changed", objectId: note, ownerConnectionId: tab.connection_id }),
+    ])));
+    expect(decodeTeamsFrame(dualProofProfile, frames.find(({ type }) => type === "presence.changed"))?.type)
+      .toBe("presence.changed");
+    return;
+  }
+  if (event === "observed close") {
+    socket.close(1000, "fixture");
+    await vi.waitFor(() => expect(h.query).toHaveBeenCalledWith(
+      expect.stringContaining("DELETE FROM public.canvas_text_leases l USING public.canvas_tabs t"),
+      [board, invitationId, tab.connection_id, "1"],
+    ));
+    return;
+  }
+  if (event === "gap") cursor = "1";
+  if (event === "revocation") sessionActive = false;
+  if (event === "pressure") {
+    const peer = [...h.app.websocketServer.clients][0]!;
+    vi.spyOn(peer, "bufferedAmount", "get").mockReturnValue(128 * 1024 + 1);
+  }
+  if (event === "read failure") readFailed = true;
+  if (event === "writer loss") epoch = "2";
+  if (event === "admitted connection displacement") tab = { ...tab, connection_id: board };
+  socket.send('{"type":"ping"}');
+  await vi.waitFor(() => expect(closed).toEqual([{ code, reason }]));
+  expect(frames.slice(1)).toEqual(event === "gap"
+    ? [{ type: "resync.required", reason: "gap", eventCursor: "1" }] : []);
+});
+
+it("keeps a timed-out Teams reconnect read recoverable without extending first-frame deadline", async () => {
+  let release!: () => void;
+  const stalled = new Promise<void>((resolve) => { release = resolve; });
+  let enteredRead = false;
+  const h = harness(async (sql) => {
+    if (sql.startsWith("SELECT user_id,csrf_digest")) {
+      enteredRead = true;
+      await stalled;
+    }
+    return undefined;
+  }, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+  await h.app.ready();
+  const closed: Array<{ code: number; reason: string }> = [];
+  const socket = await h.app.injectWS(`/ws/teams/v1/boards/${board}`, {
+    headers: { ...headers, "sec-websocket-protocol": "teams-v1-dual-proof, commonfield-csrf.csrf" },
+  }, { onInit(peer) {
+    peer.on("close", (code, reason) => closed.push({ code, reason: reason.toString() }));
+  } });
+  sockets.push(socket);
+  try {
+    socket.send(JSON.stringify({ type: "subscribe", tabProof: "x".repeat(43) }));
+    await vi.waitFor(() => expect(enteredRead).toBe(true));
+    await vi.waitFor(() => expect(closed).toEqual([{ code: 1013, reason: "database_unavailable" }]), { timeout: 3_000 });
+  } finally {
+    release();
+  }
+});
+
+it("bounds a missing first Teams subscribe without calling it authority revocation", async () => {
+  const h = harness(undefined, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+  await h.app.ready();
+  const closed: Array<{ code: number; reason: string }> = [];
+  const frames: unknown[] = [];
+  const socket = await h.app.injectWS(`/ws/teams/v1/boards/${board}`, {
+    headers: { ...headers, "sec-websocket-protocol": "teams-v1-dual-proof, commonfield-csrf.csrf" },
+  }, { onInit(peer) {
+    peer.on("close", (code, reason) => closed.push({ code, reason: reason.toString() }));
+    peer.on("message", (frame) => frames.push(frame));
+  } });
+  sockets.push(socket);
+  await vi.waitFor(() => expect(closed).toEqual([{ code: 1013, reason: "backpressure_resync" }]), { timeout: 3_000 });
+  expect(frames).toEqual([]);
+  expect(h.query).not.toHaveBeenCalledWith("COMMIT");
+});
+
+it.each(["snapshot", "receipts"] as const)(
+  "reports retryable writer loss at the ordered Teams %s HTTP read",
+  async (route) => {
+    const h = harness((sql) => {
+      if (sql.startsWith("SET LOCAL")) return ok();
+      if (sql.includes("JOIN public.memberships m")) return ok([{ team_id: team }]);
+      if (sql.includes("FROM writer_epoch")) return ok([{ generation: "2", owner_nonce: "replacement" }]);
+      return undefined;
+    }, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+    const response = await h.request("GET", `/api/teams/v1/boards/${board}/${route}${route === "receipts" ? "/" + invitationId : ""}`);
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ code: "writer_ownership_lost" });
+    expect(h.query).toHaveBeenCalledWith("ROLLBACK");
+  },
+);
+
+it("keeps a still-authorized Teams snapshot retryable when its canonical projection is incomplete", async () => {
+  const h = harness((sql) => {
+    if (sql.startsWith("SET LOCAL")) return ok();
+    if (sql.includes("FROM public.sessions")) return ok([{}]);
+    if (sql.includes("JOIN public.memberships m")) return ok([{ team_id: team }]);
+    if (sql.includes("FROM public.memberships m")) return ok([{ lifecycle_revision: "1" }]);
+    if (sql.startsWith("SELECT name,lifecycle_revision")) return ok([{
+      name: "Current board", lifecycle_revision: "1", canvas_snapshot_revision: "1", canvas_event_cursor: "1",
+    }]);
+    if (sql.includes("FROM public.canvas_connectors")) return ok([{ object: null }]);
+    return undefined;
+  }, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1) });
+  const response = await h.request("GET", `/api/teams/v1/boards/${board}/snapshot`);
+  expect(h.query.mock.calls.some(([text]) => text.includes("FROM public.canvas_connectors"))).toBe(true);
+  expect(response.statusCode).toBe(503);
+  expect(response.json()).toEqual({ code: "database_unavailable" });
+  expect(h.query).toHaveBeenCalledWith("ROLLBACK");
+});
+
+it.each(["update", "commit", "claim commit"] as const)("reconciles the same attempt when completion %s fails", async (fault) => {
+  let dispatched = false, claimed = false, rejected = false;
+  const deliverInvitation = vi.fn(async () => { dispatched = true; return "sent" as const; });
+  const h = harness((sql) => {
+    if (sql.startsWith("INSERT INTO invitation_delivery_attempts")) claimed = true;
+    const fails = fault === "claim commit" ? claimed && !dispatched && sql === "COMMIT"
+      : dispatched && (fault === "commit" ? sql === "COMMIT" : sql.startsWith("UPDATE invitations SET delivery_status=$3"));
+    if (!rejected && fails) {
+      rejected = true;
+      throw new Error("inert completion failure");
+    }
+    return undefined;
+  }, { deliverInvitation, isWriterReady: () => true, writerGeneration: () => 1n, writerNonce: () => "owner" });
+  const interval = vi.spyOn(globalThis, "setInterval");
+  try {
+    expect((await h.request("POST", deliveryUrl, {})).statusCode).toBeGreaterThanOrEqual(500);
+    const sweep = interval.mock.calls.find(([, ms]) => ms === 30_000)?.[0];
+    expect(sweep).toBeTypeOf("function");
+    (sweep as () => void)();
+    await vi.waitFor(() => expect(h.query).toHaveBeenCalledWith(
+      expect.stringContaining("completion_uncertain"), [invitationId, expect.any(String)],
+    ));
+    expect(deliverInvitation).toHaveBeenCalledTimes(fault === "claim commit" ? 0 : 1);
+  } finally { interval.mockRestore(); }
+});
+
+it("keeps parser and origin boundaries on the actual invitation acceptance route", async () => {
+  const h = harness();
+  const url = "/api/invitations/accept";
+  for (const type of ["text/plain", "application/x-www-form-urlencoded"]) {
+    const response = await h.app.inject({
+      method: "POST", url, headers: { ...headers, "content-type": type }, payload: "fixture",
+    });
+    expect(response.statusCode).toBe(type === "text/plain" ? 422 : 415);
+  }
+  const response = await h.request(
+    "POST", `/api/invitations/${invitationId}/revoke`, {}, { ...headers, origin: "https://foreign.invalid" },
+  );
+  expect(response.statusCode).toBe(403);
+  expect(h.query.mock.calls.some(([sql]) => /^(INSERT|UPDATE|DELETE)/.test(sql))).toBe(false);
 });

@@ -1,37 +1,35 @@
 # Commonfield
 
-Commonfield is a self-hosted team whiteboard: an administrator creates a workspace, invites members, and collaborates on a shared board with persistent coloured sticky notes. This repository includes the application, PostgreSQL schema, focused tests and a portable Docker installation.
+Commonfield is a self-hosted team whiteboard with sticky notes, standalone text, selection and resizing, connectors, collaborative editing and actor-safe undo/redo. This repository includes the Teams Unit 2 application, PostgreSQL migrations through 024, focused tests and a portable Docker installation. Physical iPhone/Brave owner acceptance is still pending; workshop and public self-service work are not included.
 
 ## License
 
 Copyright (C) 2026 Guillermo Moreno.
 
-CommonField is free software licensed under the **GNU Affero General Public License,
-version 3 or (at your option) any later version** (`AGPL-3.0-or-later`). See
-[LICENSE](LICENSE) for the complete terms and [NOTICE](NOTICE) for the project notice.
-
-You may use, modify and redistribute CommonField, including commercially, subject
-to those terms. If you run a modified version as a network service, you must
-prominently offer its users access to the corresponding source code as required
-by section 13. The source must correspond to the version they are using, including
-modifications, not just link to an unchanged upstream repository.
-
-CommonField is provided without warranty. Third-party dependencies and assets
-retain their own licences and copyright notices; this project licence does not
-replace them.
+CommonField is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) and [NOTICE](NOTICE). Modified network services must offer their users the corresponding source under section 13. Third-party dependencies and assets retain their own licences and notices, including the Lucide notice in `src/web/lucide-LICENSE.txt`.
 
 ## Local installation
 
-Requirements: Git, Docker Engine/Desktop with the **Docker Compose v2** plugin, a POSIX shell, and internet access for the first build. No host Node.js, Python or package manager is required. On Windows use WSL2. Docker daemon access is administrative access; use a trusted host.
+Requirements: Git, Docker Engine/Desktop with the **Docker Compose v2** plugin, a POSIX shell, and internet access for the first build. No host Node.js, Python or package manager is required. On Windows use WSL2. Docker daemon access is administrative access; use a trusted host. [Provision the protected operator record](docs/installation.md#protected-operator-record) before starting Compose.
 
 ```sh
-git clone https://github.com/spitefulme/CommonField.git commonfield
-cd commonfield
+# Run from a checkout that contains docker/provision-operator.mjs.
+docker build --target runtime -t commonfield-local:operator .
+# Administrator step. Use a new dedicated directory. For rootless or remapped
+# Docker, use the host owner/group that map to container UID/GID 1000:1000.
+sudo test ! -e /var/lib/commonfield/bootstrap && \
+  sudo install -d -m 0700 -o 1000 -g 1000 /var/lib/commonfield/bootstrap
+docker run --rm -it --network none --read-only --cap-drop ALL --user 1000:1000 \
+  --mount type=bind,src=/var/lib/commonfield/bootstrap,dst=/operator-target \
+  --entrypoint node commonfield-local:operator docker/provision-operator.mjs
+export COMMONFIELD_BOOTSTRAP_DIR=/var/lib/commonfield/bootstrap
 ./setup.sh
 docker compose up -d --build --wait
 ```
 
-Open **http://localhost:8080/bootstrap** and create **your own** name, email, team and password. There is no shipped administrator account. Bootstrap is transactional and available once per database. Use the same hostname as the configured origin, not an alternate IP. Sign in after creating the workspace.
+Choose your email, display name and password at the prompts. The provisioning command writes the protected record without replacing an existing one. Preserve that directory and existing state on repeat installs. The commands apply to this source checkout, including the protected operator helper. While the publication pull request is open, use its branch rather than the older default-branch source.
+
+Open **http://localhost:8080/bootstrap** privately and enter the **team name**. Bootstrap is transactional and available once per database. Sign in with the operator credentials you provisioned. Use the exact configured origin.
 
 The app listens on loopback only. PostgreSQL and internal SMTP have **no published ports**. The capture inbox at **http://localhost:8025** is also loopback-only. Default `EMAIL_MODE=capture` captures invitations locally; it does **not** email recipients. For real delivery, explicitly enable the [authenticated TLS SMTP override](docs/smtp.md) with private credential files and a verified provider sender. “SMTP accepted” means transport acceptance, never confirmed inbox delivery. No real provider or recipient receipt is claimed by this release.
 

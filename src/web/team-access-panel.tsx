@@ -7,6 +7,7 @@ export type MemberRow = {
 };
 export type InvitationRow = MemberRow & {
   lifecycle: "pending" | "accepted" | "revoked" | "expired";
+  currentAttempt?: { id: string; generation: number } | null;
   delivery: "not_requested" | "queued" | "sent" | "failed" | "uncertain";
   transport?: "local_capture" | "smtp" | null;
   url: string;
@@ -34,7 +35,7 @@ export function TeamAccessPanel(
     deliveryTransport?: "local_capture" | "smtp";
     deliveryUnavailableReason?: string;
     onCopy(url: string): void;
-    onSend(id: string, uncertainResendConfirmed: boolean): void | Promise<void>;
+    onSend(id: string, confirmAttempt?: NonNullable<InvitationRow["currentAttempt"]>): void | Promise<void>;
     onRevoke(id: string): void | Promise<void>;
   }>,
 ) {
@@ -125,7 +126,8 @@ export function TeamAccessPanel(
                     type="button"
                     disabled={
                       Boolean(pendingAction) ||
-                      props.deliveryAvailable === false
+                      props.deliveryAvailable === false ||
+                      (invitation.delivery === "uncertain" && !invitation.currentAttempt)
                     }
                     aria-label={`${pendingAction === "send" ? "Sending" : sendLabel} ${invitation.email}`}
                     onClick={() => {
@@ -138,7 +140,7 @@ export function TeamAccessPanel(
                         void run(invitation.id, "send", () =>
                           props.onSend(
                             invitation.id,
-                            invitation.delivery === "uncertain",
+                            invitation.delivery === "uncertain" ? invitation.currentAttempt ?? undefined : undefined,
                           ),
                         );
                     }}

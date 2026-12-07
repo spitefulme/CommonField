@@ -81,10 +81,7 @@ export function StickyMenu({
   }, []);
   useLayoutEffect(() => {
     const outside = (event: PointerEvent) => {
-      if (
-        !menu.current?.contains(event.target as Node) &&
-        !(event.target as Element).closest(".sticky-kebab")
-      )
+      if (!menu.current?.contains(event.target as Node))
         close.current(false);
     };
     document.addEventListener("pointerdown", outside);

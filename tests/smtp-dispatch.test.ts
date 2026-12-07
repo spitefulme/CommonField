@@ -64,7 +64,8 @@ function harness({
         ],
         rowCount: 1,
       };
-    if (sql.startsWith("SELECT i.id")) return { rows: [row], rowCount: 1 };
+    if (sql.startsWith("SELECT i.id") || sql.startsWith("SELECT id, delivery_status, delivery_attempts"))
+      return { rows: [{ ...row, delay_ms: "60000" }], rowCount: 1 };
     if (sql.startsWith("SELECT 1 FROM memberships"))
       return { rows: [], rowCount: admin ? 1 : 0 };
     if (sql.startsWith("UPDATE invitations SET delivery_status='queued'"))
@@ -168,7 +169,7 @@ describe("shared authorized invitation dispatch", () => {
     try {
       const response = await h.request();
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
+      expect(response.json()).toMatchObject({
         deliveryStatus: "sent",
         deliveryTransport: "smtp",
       });

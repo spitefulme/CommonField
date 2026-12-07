@@ -1,4 +1,37 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
+/** Called in a fenced transaction. Lock invitations before their attempts. */
+export async function expireInvitations(
+  client: PoolClient,
+  scope:
+    | { teamId: string }
+    | { invitationId: string }
+    | { tokenDigest: Buffer }
+    | null = null,
+): Promise<void> {
+  const predicate =
+    scope === null
+      ? ""
+      : "teamId" in scope
+        ? "AND team_id=$1"
+        : "invitationId" in scope
+          ? "AND id=$1"
+          : "AND token_digest=$1";
+  const values = scope === null ? [] : Object.values(scope);
+  await client.query(
+    `WITH due AS (
+       SELECT id FROM invitations WHERE status='pending' AND expires_at<=clock_timestamp() ${predicate}
+       ORDER BY id FOR UPDATE
+     ), expired AS (
+       UPDATE invitations i SET status='expired',secret_envelope=NULL,
+         delivery_status=CASE WHEN i.delivery_status='queued' THEN 'uncertain' ELSE i.delivery_status END
+       FROM due WHERE i.id=due.id RETURNING i.current_delivery_attempt_id
+     )
+     UPDATE invitation_delivery_attempts a SET status='uncertain',outcome_code='uncertain',completed_at=clock_timestamp()
+     FROM expired WHERE a.id=expired.current_delivery_attempt_id AND a.status='sending'`,
+    values,
+  );
+}
+
 /** Run only after acquiring writer ownership and before exposing its permit.
  * A prior worker may have transmitted DATA; never resend or declare failure. */
 export async function recoverInvitationDeliveries(
@@ -21,6 +54,7 @@ export async function recoverInvitationDeliveries(
       epoch.rows[0]?.owner_nonce !== nonce
     )
       throw new Error("writer_ownership_lost");
+    await expireInvitations(client);
     await client.query(
       "UPDATE invitation_delivery_attempts SET status='uncertain',outcome_code='restart_uncertain',completed_at=now() WHERE status IN ('queued','sending')",
     );

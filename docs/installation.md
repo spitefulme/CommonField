@@ -1,8 +1,20 @@
 # Installation
 
-## Local
+## Protected operator record
 
-Run the README commands from the repository root. `setup.sh` uses a network-isolated Node container to generate five cryptographically random secret files in `.commonfield/` without printing them. The host directory is mode 0700. Files are readable by the non-root container via Compose secret mounts; the surrounding host directory prevents other ordinary host users from traversing them. Docker administrators can access these secrets. Compose local secrets are file mounts, not an encrypted secret manager.
+The server requires a protected operator record before startup. Its fixed input is `/run/secrets/bootstrap/first-admin.json`, in a read-only, immutable protected directory owned by service UID/GID 1000:1000. The directory must be mode 0700 and the regular file mode 0400 or 0600; symlinks, aliases, exposed permissions and invalid records fail startup closed before database pools or writer ownership open. Existing database-role, origin and invitation-key checks remain.
+
+The record contains exactly `normalizedEmail`, `displayName` and `passwordHash`. Run the [README operator provisioning commands](../README.md#local-installation) before starting the stack. The one-shot, network-disabled Docker container prompts privately, uses the runtime image's Argon2 implementation, and publishes the record without overwriting an existing file. Keep the output outside the repository, image and browser. Keep the chosen credentials for login. For rootless or user-namespace-remapped Docker, set the host directory ownership to the IDs that the daemon maps to container 1000:1000. Never change ownership of an existing populated installation merely to rerun provisioning. Require normalized identity and Argon2id v19 with memory at least 64 MiB, at least three iterations, parallelism one, a CSPRNG salt of at least 16 bytes and 32 output bytes. The provisioning process must enforce the originating password's 12–128 Unicode-scalar policy; the encoded record cannot prove that length. Never print or copy credential material into support logs or source control.
+
+`POST /api/bootstrap` accepts exactly `teamName`. Identity, password, hash aliases and extra properties are rejected; no browser credential fallback exists. A successful bootstrap atomically creates the provisioned User, exact normalized Team name, sole administrator membership, default private Board and singleton marker. It returns only board/team identifiers, without an authenticated session; use ordinary login afterward.
+
+Compose mounts the **directory**, read-only, into the app only. The host path defaults to `/var/lib/commonfield/bootstrap`. Set `COMMONFIELD_BOOTSTRAP_DIR` to an absolute directory outside the checkout if you use a different path. Use a dedicated protected directory containing only `first-admin.json`, and maintain the required owner and modes on the host with the service's UID/GID mapping. Compose does not create a missing directory. `./setup.sh` provisions the database and invitation secrets only.
+
+Keep bootstrap private and enter only the team name at `/bootstrap`. Sign in separately using the identity and password established during provisioning. Additive migration 010 gives the bootstrap transaction a fixed epoch read/row-lock function while keeping the app role's epoch-table access SELECT-only.
+
+## Local setup
+
+Run the README commands from the repository root. `setup.sh` uses a network-isolated Node container to generate five cryptographically random secret files without printing them. By default they live in `.commonfield/`; set `COMMONFIELD_STATE_DIR` to a dedicated absolute directory for disposable QA so setup does not reuse the installed instance's secrets. Setup and Compose use the same selected directory, protected with mode 0700. `COMMONFIELD_IMAGE` can similarly select a dedicated QA image tag instead of overwriting `commonfield:local`. These options do not provision or rotate the separate administrator record. Files are readable by the non-root container via Compose secret mounts; the surrounding host directory prevents other ordinary host users from traversing them. Docker administrators can access these secrets. Compose local secrets are file mounts, not an encrypted secret manager.
 
 Database initialisation creates distinct `commonfield_migration`, `commonfield_app` and `commonfield_writer` login roles. Only the migration role owns schema objects; the app has required table DML and the writer can select/update fencing state, not users or credentials. No application role has superuser, database creation, role creation or bypass-RLS authority. The migration service sees only its credential; the application sees app/writer credentials and the invitation key, never the database administrator or migration password. The database administrator remains available only in the PostgreSQL container for recovery.
 
@@ -10,10 +22,10 @@ Database initialisation creates distinct `commonfield_migration`, `commonfield_a
 
 ## Server with HTTPS
 
-Use a DNS hostname under your control pointing at the host, with TCP 80/443 reachable for Caddy certificates and normal HTTPS access. Do not publish PostgreSQL, SMTP or the capture inbox. Do not expose an unclaimed bootstrap endpoint publicly: the first valid submitter becomes administrator.
+Use a DNS hostname under your control pointing at the host, with TCP 80/443 reachable for Caddy certificates and normal HTTPS access. Do not publish PostgreSQL, SMTP or the capture inbox. Do not expose an unclaimed bootstrap endpoint publicly: a submitter can claim the one-time team setup for the pre-provisioned administrator.
 
-1. Clone, run `./setup.sh`, and start the base stack with `docker compose up -d --build --wait`. Keep the default loopback bind and do **not** start Caddy yet. Keep the public firewall closed until step 4.
-2. From your own computer, open an SSH tunnel: `ssh -L 8080:127.0.0.1:8080 your-server`. Open `http://localhost:8080/bootstrap` locally, create your owner account, and sign in. On the server, verify the one-time bootstrap claim without disclosing account information:
+1. Clone, provision the protected operator record, run `./setup.sh`, and start the base stack with `docker compose up -d --build --wait`. Keep the default loopback bind and do **not** start Caddy yet. Keep the public firewall closed until step 4.
+2. From your own computer, open an SSH tunnel: `ssh -L 8080:127.0.0.1:8080 your-server`. Open `http://localhost:8080/bootstrap` locally, enter the team name, and sign in with your provisioned operator credentials. On the server, verify the one-time bootstrap claim without disclosing account information:
 
    ```sh
    docker compose exec -T postgres psql -U postgres -d commonfield -Atc 'SELECT count(*) FROM bootstrap_state'
