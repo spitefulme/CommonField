@@ -28,3 +28,4 @@ await mkdir(target, { recursive: true });
 for (const [subset, decoded] of assets)
   await writeFile(new URL(`${subset}.ttf`, target), decoded);
 await copyFile(new URL("LICENSE", origin), new URL("LICENSE", target));
+await copyFile(new URL("../src/web/lucide-LICENSE.txt", import.meta.url), new URL("../dist/web/lucide-LICENSE.txt", import.meta.url));

@@ -236,9 +236,9 @@
     {
       "path": "docs/source-scope.md",
       "deployed_sha256": "aaec69487218a328bcd71b4efb20ce18a541a1ceede6dd2fe88153d17085bc75",
-      "public_sha256": "aaec69487218a328bcd71b4efb20ce18a541a1ceede6dd2fe88153d17085bc75",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "c5646b098b7568b8055bdeabea9c6a3cef9d966b5b7ba68ae413288ed056895a",
+      "status": "public-packaging-delta",
+      "reason": "Public documentation fix PUB-2: 24 migrations; retained generic Unit 1 integration versus excluded private Unit 2 qualification drivers."
     },
     {
       "path": "docs/testing.md",
@@ -453,9 +453,9 @@
     {
       "path": "scripts/build-text-layout-assets.mjs",
       "deployed_sha256": "a561d6ac7ace838c6601474ecf02ef6515c9bdc7786f13ef082d21bb2052c65b",
-      "public_sha256": "a561d6ac7ace838c6601474ecf02ef6515c9bdc7786f13ef082d21bb2052c65b",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "2818f02044aa5a1e2ad890ddc79c1c662467b9533ea04817af1b1e8032a58e32",
+      "status": "public-packaging-delta",
+      "reason": "Public packaging fix PUB-1: copy unchanged Lucide ISC notice into normal dist/web build output; no runtime-source change."
     },
     {
       "path": "scripts/release-suite.mjs",
@@ -1408,6 +1408,23 @@
       "public_sha256": "6949f59abe444bd97e74951d9e7a3a3c7cc37bf9b8e855c067e163ef5aef5b1d",
       "status": "identical",
       "reason": "Accepted deployed bytes"
+    }
+  ],
+  "public_only_additions": [
+    {
+      "path": "tests/licensing-assets.test.ts",
+      "public_sha256": "505a591e9ec6a25634d7355ba362184743598d34fa956b429917d38b8e55ad57",
+      "reason": "Focused actual-build notice packaging regression (RED absent artifact, GREEN exact bytes/hash); asserts existing Docker runtime dist copy."
+    },
+    {
+      "path": "docs/teams-publication.md",
+      "public_sha256": "dba984555d6e25edf68267d26ed598870cd11b13f18164447c24bc3c669b7e5a",
+      "reason": "Public source/verification boundaries and packaging deltas."
+    },
+    {
+      "path": "tests/unit/u1/phase-probe.test.ts",
+      "public_sha256": "000e674553fbf4cd54245fa2827529ab7c1fef0add1dd8216074b9d7618c7874",
+      "reason": "Portable memory-only observer regression."
     }
   ]
 }
