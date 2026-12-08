@@ -1413,7 +1413,7 @@
   "public_only_additions": [
     {
       "path": "docs/teams-publication.md",
-      "public_sha256": "89e449c60cf1d4092b63e977418a053bb4ebc304e2dc7a590aefa2ea79c40a76",
+      "public_sha256": "2777e5829e394ac899fb5295132db845d54861ff2abd4bd034f52eefec9a78d8",
       "reason": "Public source/verification boundaries and packaging deltas."
     },
     {
@@ -1560,6 +1560,11 @@
       "path": "tests/unit/u2/pr5-official-web-followup.test.ts",
       "public_sha256": "ca974500fbdefac02b6587e26c70acf09096556a42f41e29f28af3a70bf715cb",
       "reason": "Owner-approved official-finding follow-up characterization; contains no private proofs or runtime credentials."
+    },
+    {
+      "path": "docs/reviews/canonical-canvas-accessibility-review.json",
+      "public_sha256": "6d55453d499316f7877e800d0f0554adb6db03911b1e8b6c455f30d39cf38181",
+      "reason": "Owner-approved exact-source five-issue accessibility review rationale; no automatic future-source classification or private approval records."
     }
   ],
   "other_inherited_public_files": [
@@ -1703,8 +1708,8 @@
       "quality-cleanup-delta": 26,
       "omitted": 6
     },
-    "public_only_additions": 30,
+    "public_only_additions": 31,
     "other_inherited_public_files": 17,
-    "enumerated_public_tracked_files_including_inventory": 243
+    "enumerated_public_tracked_files_including_inventory": 244
   }
 }
