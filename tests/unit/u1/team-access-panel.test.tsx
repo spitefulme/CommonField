@@ -75,6 +75,7 @@ const invitations = [
     role: "member" as const,
     lifecycle: "pending" as const,
     delivery: "uncertain" as const,
+    currentAttempt: {id: "attempt-3", generation: 3},
     url: "http://127.0.0.1:4412/invitations/accept#token=c",
   },
 ];
@@ -120,9 +121,9 @@ describe("responsive members and invitations panel", () => {
       screen.getByRole("button", { name: "Resend uncertain@example.test" }),
     );
     expect(onSend.mock.calls).toEqual([
-      ["inv-1", false],
-      ["inv-2", false],
-      ["inv-3", true],
+      ["inv-1", undefined],
+      ["inv-2", undefined],
+      ["inv-3", {id: "attempt-3", generation: 3}],
     ]);
   });
 

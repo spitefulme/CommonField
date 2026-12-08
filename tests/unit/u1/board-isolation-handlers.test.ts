@@ -1,0 +1,254 @@
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import type { FastifyRequest } from "fastify";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createApp } from "../../../src/server/app.js";
+
+const id = (n: number) =>
+  `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const A = id(1),
+  B = id(2),
+  C = id(3),
+  T1 = id(4),
+  T2 = id(5),
+  note = id(6);
+const users = { alice: id(10), dana: id(11), bob: id(12), carol: id(13) };
+const origin = "https://board.example.test";
+const digest = (s: string) => createHash("sha256").update(s).digest();
+const ok = (rows: object[] = []) => ({ rows, rowCount: rows.length });
+class Socket extends EventEmitter {
+  messages: string[] = [];
+  closed = false;
+  send = vi.fn((m: string) => {
+    if (this.closed) throw new Error("send_after_close");
+    this.messages.push(m);
+  });
+  close = vi.fn(() => {
+    this.closed = true;
+    this.emit("close");
+  });
+}
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0)) await close();
+});
+async function harness() {
+  let generation: bigint | null = 17n;
+  let loss: () => void = () => {};
+  let current: object[] = [];
+  let committed = false;
+  const access = (board: unknown, user: unknown) =>
+    board === B
+      ? user === users.bob
+      : [A, C].includes(String(board)) && user !== users.bob;
+  const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+    if (sql.startsWith("SELECT user_id,csrf_digest")) {
+      const name = Object.keys(users).find((n) =>
+        digest(n).equals(params[0] as Buffer),
+      ) as keyof typeof users | undefined;
+      return ok(
+        name ? [{ user_id: users[name], csrf_digest: digest("csrf") }] : [],
+      );
+    }
+    if (sql.startsWith("SELECT pg_advisory_xact_lock_shared")) return ok();
+    if (sql.includes("FROM writer_epoch"))
+      return ok([{ generation: "17", owner_nonce: "owner" }]);
+    if (sql.startsWith("SELECT GREATEST")) return ok([{ delay_ms: "60000" }]);
+    if (
+      sql.startsWith("SELECT 1 FROM boards") ||
+      sql.startsWith("SELECT 1,b.team_id FROM boards") ||
+      sql.startsWith("SELECT b.team_id")
+    )
+      return ok(
+        access(params[0], params[1])
+          ? [{ team_id: params[0] === B ? T2 : T1 }]
+          : [],
+      );
+    if (
+      sql.startsWith("SELECT 1 FROM sessions") ||
+      sql.startsWith("SELECT id_digest FROM sessions")
+    )
+      return ok([{}]);
+    if (
+      sql.startsWith("SELECT text,x,y") ||
+      sql.startsWith("SELECT id,text,version")
+    )
+      return ok(current);
+    if (sql.startsWith("SELECT request_digest")) return ok();
+    if (sql.startsWith("UPDATE sessions"))
+      return ok([{ deadline_version: "2" }]);
+    if (sql === "BEGIN") {
+      committed = false;
+      return ok();
+    }
+    if (sql === "COMMIT") {
+      committed = true;
+      return ok();
+    }
+    if (
+      sql === "ROLLBACK" ||
+      sql.startsWith("INSERT INTO") ||
+      sql.startsWith("UPDATE stickies")
+    )
+      return ok();
+    throw new Error(`Unexpected SQL: ${sql}`);
+  });
+  const app = createApp(
+    { query, connect: async () => ({ query, release() {} }) } as never,
+    {
+      publicOrigin: origin,
+      writerGeneration: () => generation,
+      writerNonce: () => "owner",
+      onAuthorityLoss: (cb) => {
+        loss = cb;
+      },
+    },
+  );
+  type Admission = (socket: Socket, request: FastifyRequest) => Promise<void>;
+  let admission: Admission | undefined;
+  // Capture the real declaration before the WS plugin wraps its HTTP handler.
+  app.addHook("onRoute", (route) => {
+    if (route.url === "/ws/boards/:boardId" && route.method === "GET")
+      admission = route.handler as unknown as Admission;
+  });
+  await app.ready();
+  expect(admission).toBeTypeOf("function");
+  const sockets: Socket[] = [];
+  cleanup.push(async () => {
+    sockets.forEach((s) => s.close());
+    await app.close();
+  });
+  async function subscribe(boardId: string, user: keyof typeof users) {
+    const socket = new Socket();
+    sockets.push(socket);
+    await admission!.call(app, socket, {
+      params: { boardId },
+      headers: {
+        origin,
+        cookie: `commonfield_session=${user}`,
+        "sec-websocket-protocol": "commonfield-csrf.csrf",
+      },
+    } as unknown as FastifyRequest);
+    if (access(boardId, users[user])) expect(socket.closed).toBe(false);
+    if (!socket.closed)
+      expect(socket.messages).toEqual(['{"type":"subscription.ready"}']);
+    socket.messages.length = 0;
+    socket.send.mockImplementation((m) => {
+      if (socket.closed) throw new Error("send_after_close");
+      expect(committed, "payload must follow SQL COMMIT").toBe(true);
+      socket.messages.push(m);
+    });
+    return socket;
+  }
+  const mutate = (boardId: string, kind: string, forge = B) => {
+    current =
+      kind === "create" || kind === "legacy"
+        ? []
+        : [
+            {
+              id: note,
+              text: "before",
+              x: 0,
+              y: 0,
+              color: "yellow",
+              version: "1",
+            },
+          ];
+    return app.inject({
+      method: kind === "legacy" ? "PUT" : kind === "create" ? "POST" : "PATCH",
+      url: `/api/boards/${boardId}/${kind === "legacy" ? "sticky" : `stickies${kind === "create" ? "" : `/${note}`}`}`,
+      headers: {
+        origin,
+        cookie: `commonfield_session=${boardId === B ? "bob" : "alice"}`,
+        "x-csrf-token": "csrf",
+      },
+      payload: {
+        operationId: randomUUID(),
+        stickyId: note,
+        text: "SOURCE_PRIVATE",
+        x: 4,
+        y: 8,
+        color: "pink",
+        expectedVersion: kind === "create" || kind === "legacy" ? 0 : 1,
+        ...(kind !== "legacy" ? { operationKind: kind } : {}),
+        boardId: forge,
+        teamId: T2,
+        sourceBoardId: forge,
+      },
+    });
+  };
+  return {
+    subscribe,
+    mutate,
+    query,
+    lose: () => {
+      generation = null;
+      loss();
+    },
+    replace: () => {
+      generation = 18n;
+    },
+  };
+}
+
+describe("real handlers board isolation with synthetic sockets", () => {
+  it.each(["create", "text", "position", "color", "legacy"])(
+    "commits %s only to source board, ignoring forged body scope",
+    async (kind) => {
+      const h = await harness();
+      const a = await h.subscribe(A, "alice"),
+        peer = await h.subscribe(A, "dana");
+      const b = await h.subscribe(B, "bob"),
+        c = await h.subscribe(C, "carol");
+      const r = await h.mutate(A, kind);
+      expect(r.statusCode, r.body).toBe(kind === "create" ? 201 : 200);
+      expect(a.messages).toHaveLength(1);
+      expect(peer.messages).toEqual(a.messages);
+      expect(JSON.parse(a.messages[0]!).sticky).toEqual(r.json());
+      expect.soft(b.messages, "cross-team foreign bytes").toEqual([]);
+      expect
+        .soft(c.messages, "same-team other-board foreign bytes")
+        .toEqual([]);
+      const reverse = await h.mutate(B, kind, A);
+      expect(reverse.statusCode, reverse.body).toBe(
+        kind === "create" ? 201 : 200,
+      );
+      expect(b.messages.at(-1)).toContain("SOURCE_PRIVATE");
+      expect.soft(a.messages).toHaveLength(1);
+      expect.soft(c.messages).toEqual([]);
+      const sameTeam = await h.mutate(C, kind, A);
+      expect(sameTeam.statusCode, sameTeam.body).toBe(
+        kind === "create" ? 201 : 200,
+      );
+      expect(c.messages.at(-1)).toContain("SOURCE_PRIVATE");
+      expect.soft(a.messages).toHaveLength(1);
+      expect.soft(b.messages).toHaveLength(1);
+      for (const [sql, params] of h.query.mock.calls)
+        if (sql.startsWith("INSERT INTO operation_receipts"))
+          expect([A, B, C]).toContain(params?.[3]);
+    },
+  );
+  it("rejects unauthorized WS admission and never sends to a closed handle", async () => {
+    const h = await harness();
+    const denied = await h.subscribe(A, "bob");
+    expect(denied.closed).toBe(true);
+    const closed = await h.subscribe(A, "alice");
+    closed.close();
+    const peer = await h.subscribe(A, "dana");
+    expect((await h.mutate(A, "create")).statusCode).toBe(201);
+    expect(closed.messages).toEqual([]);
+    expect(denied.messages).toEqual([]);
+    expect(peer.messages).toHaveLength(1);
+  });
+  it.each(["lose", "replace"] as const)(
+    "does not revive old sockets after generation %s",
+    async (action) => {
+      const h = await harness();
+      const a = await h.subscribe(A, "alice");
+      h[action]();
+      const r = await h.mutate(A, "create");
+      expect([201, 503]).toContain(r.statusCode);
+      expect(a.messages).toEqual([]);
+    },
+  );
+});

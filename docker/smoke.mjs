@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {randomBytes,randomUUID} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import https from 'node:https';
 import {createRequire} from 'node:module';
 import {diagnostic} from './diagnostic.mjs';
@@ -20,16 +20,30 @@ const request=async(path,method='GET',body,foreign=false)=>{
  return response;
 };
 try {
+ // Read the already provisioned disposable QA login from stdin before any HTTP request.
+ const chunks=[];
+ let size=0;
+ for await (const chunk of process.stdin) {
+   size+=chunk.length;
+   assert.ok(size<=4096,'smoke login input exceeds 4096 bytes');
+   chunks.push(chunk);
+ }
+ const loginCredentials=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+ assert.ok(loginCredentials && Object.keys(loginCredentials).sort().join() === 'email,password' &&
+   typeof loginCredentials.email === 'string' && loginCredentials.email.length > 0 &&
+   typeof loginCredentials.password === 'string' && loginCredentials.password.length > 0,
+   'smoke requires disposable operator login JSON on stdin');
  assert.equal((await request('/api/ready')).status,200);
  assert.match(await (await request('/bootstrap')).text(),/<div id="root">/);
  assert.equal((await request('/api/nonexistent')).status,404);
  assert.equal((await request('/missing.js')).status,404);
- const owner={displayName:'Install QA',email:`qa-${randomUUID()}@example.test`,teamName:'Install QA',password:randomBytes(24).toString('hex')};
- assert.equal((await request('/api/bootstrap','POST',owner,true)).status,403);
- const created=await request('/api/bootstrap','POST',owner);
+ const bootstrap={teamName:'Install QA'};
+ assert.equal((await request('/api/bootstrap','POST',bootstrap,true)).status,403);
+ const created=await request('/api/bootstrap','POST',bootstrap);
  assert.equal(created.status,201,'smoke requires a fresh disposable installation');
- assert.equal((await request('/api/bootstrap','POST',owner)).status,409);
- const login=await request('/api/login','POST',{email:owner.email,password:owner.password});
+ assert.equal(created.headers.get('set-cookie'),null);
+ assert.equal((await request('/api/bootstrap','POST',bootstrap)).status,409);
+ const login=await request('/api/login','POST',loginCredentials);
  assert.equal(login.status,200);
  cookie=login.headers.get('set-cookie').split(';')[0];
  assert.match(cookie,/^commonfield_session=/);

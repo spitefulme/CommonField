@@ -1,9 +1,12 @@
 *
 !Dockerfile
+!README.md
 !LICENSE
 !NOTICE
-!README.md
 !.dockerignore
+!setup.sh
+!scripts/
+!scripts/**
 !compose*.yaml
 !package.json
 !pnpm-lock.yaml

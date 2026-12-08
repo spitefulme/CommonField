@@ -1,37 +1,169 @@
 // @vitest-environment jsdom
+import { createProbe } from "./phase-probe.mjs";
+import { afterAll as mobileAfterAll } from "vitest";
+const mobileProbe=createProbe();
+const mobileOutput=process.env.U2_MOBILE_PHASE_OUTPUT ?? (process.env.COMMONFIELD_RELEASE_QUALIFICATION?.startsWith("formal-v83-") ? "@build-log@" : undefined);
+mobileAfterAll(()=>mobileProbe.flush(mobileOutput,"all-exit"));
 import {
   act,
   cleanup,
   fireEvent,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
-import type { Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { appEntryFixture } from "./app-entry-fixture.js";
 
-const mountedRoots: Root[] = [];
+const app = appEntryFixture();
 
 afterEach(async () => {
-  for (const root of mountedRoots.splice(0)) root.unmount();
-  cleanup();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  vi.restoreAllMocks();
-  document.body.innerHTML = "";
+  const mobileCleanup = mobileProbe.hasCurrent();
+  const teardownErrors: unknown[] = [];
+  const diagnosticErrors: unknown[] = [];
+  try {
+    if (mobileCleanup) { mobileProbe.cleanupBegin(); mobileProbe.flush(mobileOutput, "cleanup-enter"); }
+  } catch (error) { diagnosticErrors.push(error); }
+  try { app.unmount(); } catch (error) { teardownErrors.push(error); }
+  try { cleanup(); } catch (error) { teardownErrors.push(error); }
+  try { await new Promise<void>((resolve) => setImmediate(resolve)); } catch (error) { teardownErrors.push(error); }
+  try { vi.restoreAllMocks(); } catch (error) { teardownErrors.push(error); }
+  try { vi.unstubAllGlobals(); } catch (error) { teardownErrors.push(error); }
+  try { FakeWebSocket.instances.length = 0; } catch (error) { teardownErrors.push(error); }
+  try { document.body.innerHTML = ""; } catch (error) { teardownErrors.push(error); }
+  try {
+    if (mobileCleanup) { mobileProbe.cleanupEnd(); mobileProbe.flush(mobileOutput, "cleanup-exit"); }
+  } catch (error) { diagnosticErrors.push(error); }
+  if (teardownErrors.length || diagnosticErrors.length) {
+    throw new AggregateError([
+      ...teardownErrors,
+      ...(diagnosticErrors.length ? [new AggregateError(diagnosticErrors, "Mobile phase publication failed")] : []),
+    ], "Teardown or diagnostic publication failed");
+  }
 });
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
+  protocol = "teams-v1-dual-proof";
+  onopen?: () => void;
+  send = vi.fn();
   onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: (() => void) | null = null;
-  constructor() {
+  onclose: ((event?: CloseEvent) => void) | null = null;
+  constructor(readonly url?: string) {
     FakeWebSocket.instances.push(this);
   }
   close() {}
 }
 
+describe("canonical board shell", () => {
+  const boardId = "00000000-0000-4000-8000-000000000001";
+  const teamId = "00000000-0000-4000-8000-000000000002";
+  let deliverBoard: () => void;
+  let requestedBoard: boolean;
+
+  // Mount the fresh, mocked app as bounded fixture setup. Keep the board reply
+  // held until the test verifies that authority has not opened a socket.
+  beforeEach(async () => {
+    requestedBoard = false;
+    document.body.innerHTML = '<div id="root"></div>';
+    FakeWebSocket.instances.length = 0;
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const boardReply = new Promise<void>((resolve) => { deliverBoard = resolve; });
+    const fetch = vi.fn(async (input: string | URL) => {
+      const route = String(input);
+      if (route === "/api/session") return Response.json({ boardId, teamId, csrf: "csrf" });
+      if (route.endsWith("/tabs")) return Response.json({ tabId: teamId, proof: "continuity" }, { status: 201 });
+      if (route.endsWith("/snapshot")) return Response.json({
+        contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Original board", lifecycle: "live", lifecycleRevision: "1" },
+        eventCursor: "0", snapshotRevision: "0", connectors: [], deleted: [],
+        objects: [{ id: teamId, boardId, kind: "sticky", text: "Canonical note", colour: "yellow",
+          x: 300, y: 300, width: 200, height: 200, version: "1", fields: [],
+          creationAspectRatio: { a: 1, b: 1 } }],
+      });
+      if (route !== "/api/boards/" + boardId) return new Response(null, { status: 404 });
+      requestedBoard = true;
+      await boardReply;
+      return Response.json({ teamsCanvas: "teams-v1", legacyTextLease: true, eventCursor: "0",
+        stickies: [{ id: "one", text: "Legacy projection", x: 0, y: 0, color: "yellow", version: 1 }] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    await act(async () => {
+      await app.mount();
+    });
+  });
+
+  test("joins the canonical board in the original shell without mounting a legacy editor", async () => {
+    expect(requestedBoard).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    await act(async () => deliverBoard());
+    await waitFor(() => expect(FakeWebSocket.instances.map(({ url }) => new URL(url!).pathname))
+      .toEqual(["/ws/teams/v1/boards/" + boardId]));
+    expect(screen.getByRole("heading", { name: "Team board" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Teams board view" })).toBeNull();
+    expect(screen.queryByTestId("canvas")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Sticky note Legacy projection" })).toBeNull();
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => {
+      socket.onopen?.();
+      socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "subscription.ready",
+        connectionId: "current", commandProof: "command", writerEpoch: "1", eventCursor: "0" }) }));
+    });
+    await screen.findByRole("button", { name: "Select sticky Canonical note" });
+    expect(screen.getAllByTestId("canvas")).toHaveLength(1);
+    expect(screen.getAllByRole("toolbar", { name: "Board tools" })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Connection" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Sticky" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByRole("complementary")).toBeNull();
+  });
+});
+
+test("legacy canvas ignores malformed and closed-connection messages", async () => {
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => new Response(JSON.stringify(
+    String(input) === "/api/session" ? { boardId: "board", csrf: "csrf" } :
+      { stickies: [{ id: "one", text: "Current", x: 0, y: 0, color: "yellow", version: 1 }] },
+  ))));
+  await app.mount();
+  await screen.findByRole("textbox", { name: "Sticky note Current" });
+  const socket = FakeWebSocket.instances.at(-1)!;
+  expect(() => socket.onmessage?.(new MessageEvent("message", { data: "{" }))).not.toThrow();
+  await act(async () => {
+    socket.onclose?.(new CloseEvent("close", { code: 1000 }));
+    socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({
+      type: "sticky.committed", sticky: { id: "one", text: "Stale", x: 0, y: 0, color: "yellow", version: 2 },
+    }) }));
+  });
+  expect(screen.getByRole("textbox", { name: "Sticky note Current" })).toBeTruthy();
+});
+
+test.each([undefined, "board"])(
+  "session without permitted board never restores a canvas (%s)",
+  async (boardId) => {
+    document.body.innerHTML = '<div id="root"></div>';
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) =>
+        String(input) === "/api/session"
+          ? new Response(JSON.stringify({ csrf: "csrf", boardId }))
+          : new Response(JSON.stringify({ code: "not_found" }), {
+              status: 404,
+            }),
+      ),
+    );
+    await app.mount();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("no longer have access"),
+    );
+    expect(screen.queryByTestId("canvas")).toBeNull();
+    expect(screen.getByTestId("login-submit")).toBeTruthy();
+  },
+);
+
 test("mount-captured fetch uses the native global receiver", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("WebSocket", FakeWebSocket);
   let calls = 0;
   const nativeLikeFetch = function (
@@ -49,10 +181,7 @@ test("mount-captured fetch uses the native global receiver", async () => {
   };
   vi.stubGlobal("fetch", nativeLikeFetch);
 
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?native-fetch-receiver")).appRoot,
-  );
+  await app.mount();
 
   expect(await screen.findByTestId("canvas")).toBeTruthy();
   expect(calls).toBeGreaterThanOrEqual(2);
@@ -106,26 +235,14 @@ test("browser state completes bootstrap, login, save, remote update, and conflic
       });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?bootstrap-flow")).appRoot,
-  );
+  await app.mount();
   fireEvent.click(await screen.findByTestId("show-bootstrap"));
   expect(screen.queryByTestId("email")).toBeNull();
-  expect(screen.getByTestId("display-name")).toBeTruthy();
-  expect(screen.getByTestId("bootstrap-email")).toBeTruthy();
-  expect(screen.getByTestId("bootstrap-password")).toBeTruthy();
-  fireEvent.change(screen.getByTestId("display-name"), {
-    target: { value: "Admin" },
-  });
-  fireEvent.change(screen.getByTestId("bootstrap-email"), {
-    target: { value: "admin@example.test" },
-  });
+  expect(screen.queryByTestId("display-name")).toBeNull();
+  expect(screen.queryByTestId("bootstrap-email")).toBeNull();
+  expect(screen.queryByTestId("bootstrap-password")).toBeNull();
   fireEvent.change(screen.getByTestId("team-name"), {
     target: { value: "Team" },
-  });
-  fireEvent.change(screen.getByTestId("bootstrap-password"), {
-    target: { value: "correct horse battery" },
   });
   fireEvent.submit(screen.getByTestId("bootstrap-submit").closest("form")!);
   await waitFor(() =>
@@ -136,14 +253,7 @@ test("browser state completes bootstrap, login, save, remote update, and conflic
   expect(
     vi.mocked(fetch).mock.calls.find(([path]) => path === "/api/bootstrap")?.[1]
       ?.body,
-  ).toBe(
-    JSON.stringify({
-      displayName: "Admin",
-      email: "admin@example.test",
-      teamName: "Team",
-      password: "correct horse battery",
-    }),
-  );
+  ).toBe(JSON.stringify({ teamName: "Team" }));
   fireEvent.change(screen.getByTestId("email"), {
     target: { value: "admin@example.test" },
   });
@@ -183,7 +293,6 @@ test("browser state completes bootstrap, login, save, remote update, and conflic
 
 test("board exposes spatial tools, one-shot sticky placement, and zoom controls", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("WebSocket", FakeWebSocket);
   let uuidSequence = 100;
   vi.stubGlobal("crypto", {
@@ -229,13 +338,11 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
       );
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?spatial-tools")).appRoot,
-  );
+  await app.mount();
   expect(
     await screen.findByRole("toolbar", { name: "Board tools" }),
   ).toBeTruthy();
+  expect(screen.queryByRole("toolbar", { name: "Board editing" })).toBeNull();
   expect(screen.getByRole("button", { name: /Select/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Hand/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Sticky/ })).toBeTruthy();
@@ -252,7 +359,9 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   );
   const navigation = screen.getByRole("group", { name: "Canvas navigation" });
   expect(navigation.classList.contains("canvas-navigation")).toBe(true);
-  expect(navigation.querySelector(".zoom-divider")).toBeTruthy();
+  expect(within(navigation).getAllByRole("button").map((button) => button.getAttribute("aria-label"))).toEqual(
+    ["Zoom out", "Fit to content", "Zoom in"],
+  );
   expect(navigation.querySelectorAll("svg.tool-icon")).toHaveLength(3);
   expect(screen.queryByRole("group", { name: "Navigation input" })).toBeNull();
   expect(
@@ -264,8 +373,7 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   expect(
     labelledActions.every(
       (button) =>
-        button.querySelector("svg") ||
-        button.classList.contains("sticky-kebab"),
+        button.querySelector("svg"),
     ),
   ).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: /Sticky/ }));
@@ -302,7 +410,8 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
     toJSON: () => ({}),
   });
   fireEvent.pointerDown(edgeNote, { pointerType: "mouse" });
-  fireEvent.click(edgeNote.querySelector<HTMLButtonElement>(".sticky-kebab")!);
+  expect(edgeNote.querySelector(".sticky-kebab")).toBeNull();
+  fireEvent.contextMenu(draft);
   expect(document.querySelector(".canvas-world .sticky-menu")).toBeNull();
   expect(document.querySelector("main > .sticky-menu")).toBeTruthy();
   expect(
@@ -320,9 +429,9 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   fireEvent.blur(draft);
   await waitFor(() => expect(screen.getByText(/Saved version/)).toBeTruthy());
   const move = screen
-    .getAllByRole("button", { name: /Sticky actions/ })
+    .getAllByRole("textbox", { name: /Sticky note/ })
     .at(-1)!;
-  fireEvent.click(move);
+  fireEvent.keyDown(move, { key: "F10", shiftKey: true });
   fireEvent.click(screen.getByRole("menuitem", { name: "Move note" }));
   fireEvent.keyDown(move, { key: "ArrowRight" });
   fireEvent.keyDown(move, { key: "ArrowDown", shiftKey: true });
@@ -476,9 +585,11 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   fireEvent.click(screen.getByRole("button", { name: "Retry local draft" }));
 });
 
-test("mobile sticky editing is explicit and cancel never sends the draft", async () => {
+test.each(["retry", "reconnect", "discard", "discard-conflict"] as const)("mobile sticky editing preserves the submitted edit on reconnect (%s)", async (scenario) => {
+  const phase = mobileProbe.begin(scenario);
+
+  const reconnect = scenario === "reconnect";
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("innerWidth", 390);
   const viewportListeners = new Map<string, EventListener>();
   vi.stubGlobal("visualViewport", {
@@ -494,6 +605,8 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
   vi.stubGlobal("crypto", { randomUUID: () => "mobile-op" });
   const requests: Array<{ path: string; init: RequestInit | undefined }> = [];
   let mobileCommit = 0;
+  let finishReplay!: () => void;
+  const replayBlocked = new Promise<void>((resolve) => { finishReplay = resolve; });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL, init?: RequestInit) => {
@@ -524,6 +637,14 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
         );
       if (path === "/api/boards/board/stickies/note") {
         mobileCommit += 1;
+        if (mobileCommit === 1 && scenario === "discard-conflict")
+          return new Response(JSON.stringify({ code: "version_conflict", canonical: {
+            id: "note", text: "server text", x: 10, y: 20, version: 4, color: "yellow",
+          }}), { status: 409 });
+        if (mobileCommit === 2 && scenario.startsWith("discard")) {
+          const body = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ ...body, id: "note", version: 5 }));
+        }
         if (mobileCommit === 1)
           return new Response(JSON.stringify({ code: "invalid_text" }), {
             status: 422,
@@ -533,7 +654,8 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
             status: 503,
           });
         if (mobileCommit === 3) throw new TypeError("network down");
-        if (mobileCommit === 4)
+        if (mobileCommit === 4 && reconnect) await replayBlocked;
+        if (mobileCommit === 4 && !reconnect)
           return new Response(
             JSON.stringify({
               code: "version_conflict",
@@ -562,17 +684,23 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
       return new Response("{}", { status: 404 });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?mobile-editor")).appRoot,
-  );
-  const note = await screen.findByRole("textbox", {
-    name: /Sticky note committed/,
+  phase.mark("s0.enter");
+await act(async () => {
+    await app.mount();
   });
-  fireEvent.click(note);
-  const editor = await screen.findByRole("textbox", {
+phase.mark("s0.exit");
+  const note = screen.getByRole("textbox", { name: /Sticky note committed/ });
+  phase.mark("s1.enter");
+fireEvent.keyDown(note, { key: "F10", shiftKey: true });
+phase.mark("s1.exit");
+  phase.mark("s2.enter");
+fireEvent.click(screen.getByRole("menuitem", { name: "Edit note" }));
+phase.mark("s2.exit");
+  phase.mark("s3.enter");
+const editor = await screen.findByRole("textbox", {
     name: "Edit sticky note",
   });
+phase.mark("s3.exit");
   expect(
     document.documentElement.style.getPropertyValue("--visual-viewport-top"),
   ).toBe("80px");
@@ -588,10 +716,16 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
     name: "Commit mobile draft",
   });
   commitButton.focus();
-  fireEvent.keyDown(commitButton, { key: "Tab" });
+  phase.mark("s4.enter");
+fireEvent.keyDown(commitButton, { key: "Tab" });
+phase.mark("s4.exit");
   expect(document.activeElement).toBe(editor);
-  fireEvent.change(editor, { target: { value: "do not send" } });
-  fireEvent.click(screen.getByRole("button", { name: "Discard mobile draft" }));
+  phase.mark("s5.enter");
+fireEvent.change(editor, { target: { value: "do not send" } });
+phase.mark("s5.exit");
+  phase.mark("s6.enter");
+fireEvent.click(screen.getByRole("button", { name: "Discard mobile draft" }));
+phase.mark("s6.exit");
   expect(
     requests
       .filter(({ init }) => init?.method === "PATCH")
@@ -601,19 +735,61 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
     screen.getByRole("textbox", { name: /Sticky note committed/ }),
   ).toBeTruthy();
 
-  fireEvent.click(
-    screen.getByRole("textbox", { name: /Sticky note committed/ }),
-  );
-  fireEvent.change(
+  phase.mark("s7.enter");
+fireEvent.keyDown(screen.getByRole("textbox", { name: /Sticky note committed/ }), { key: "F10", shiftKey: true });
+phase.mark("s7.exit");
+  phase.mark("s8.enter");
+fireEvent.click(screen.getByRole("menuitem", { name: "Edit note" }));
+phase.mark("s8.exit");
+  phase.mark("s9.enter");
+fireEvent.change(
     await screen.findByRole("textbox", { name: "Edit sticky note" }),
     {
-      target: { value: "" },
+      target: { value: scenario.startsWith("discard") ? "rejected text" : "" },
     },
   );
-  fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
-  expect((await screen.findByRole("alert")).textContent).toContain(
+phase.mark("s9.exit");
+  const commit = screen.getByRole("button", { name: "Commit mobile draft" });
+  if (scenario.startsWith("discard")) {
+    // The rejection mock resolves immediately. Flush the action before reading its UI.
+    phase.mark("s10.enter");
+await act(async () => { fireEvent.click(commit); });
+phase.mark("s10.exit");
+    const canonical = scenario === "discard-conflict" ? "server text" : "committed";
+    screen.getByRole("alert");
+    expect((screen.getByRole("textbox", {name: "Edit sticky note"}) as HTMLTextAreaElement).value).toBe("rejected text");
+    phase.mark("s11.enter");
+fireEvent.click(screen.getByRole("button", {name: "Discard mobile draft"}));
+phase.mark("s11.exit");
+    const boardNote = document.querySelector<HTMLTextAreaElement>("textarea.spatial-sticky")!;
+    expect(boardNote.value).toBe(canonical);
+    const move = screen.getByRole("textbox", { name: /^Sticky note/ });
+    phase.mark("s12.enter");
+fireEvent.keyDown(move, { key: "F10", shiftKey: true });
+phase.mark("s12.exit");
+    phase.mark("s13.enter");
+fireEvent.click(screen.getByRole("menuitem", { name: "Move note" }));
+phase.mark("s13.exit");
+    phase.mark("s14.enter");
+fireEvent.keyDown(move, { key: "ArrowRight" });
+phase.mark("s14.exit");
+    phase.mark("s15.enter");
+await act(async () => { fireEvent.keyDown(move, { key: "Enter" }); });
+phase.mark("s15.exit");
+    const payloads = requests.filter(({init}) => init?.method === "PATCH");
+    expect(payloads).toHaveLength(2);
+    expect(JSON.parse(String(payloads[1]?.init?.body))).toMatchObject({text: canonical, operationKind: "position"});
+    phase.mark("return");
+return;
+  }
+  phase.mark("s16.enter");
+fireEvent.click(commit);
+phase.mark("s16.exit");
+  phase.mark("s17.enter");
+expect((await screen.findByRole("alert")).textContent).toContain(
     "invalid_text",
   );
+phase.mark("s17.exit");
   expect(
     (
       screen.getByRole("textbox", {
@@ -621,20 +797,26 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
       }) as HTMLTextAreaElement
     ).value,
   ).toBe("");
-  fireEvent.change(screen.getByRole("textbox", { name: "Edit sticky note" }), {
+  phase.mark("s18.enter");
+fireEvent.change(screen.getByRole("textbox", { name: "Edit sticky note" }), {
     target: { value: "mobile draft" },
   });
+phase.mark("s18.exit");
   for (const expectedError of [
     "writer_unavailable",
     "network_error",
-    "version_conflict",
+    ...(reconnect ? [] : ["version_conflict"]),
   ]) {
-    fireEvent.click(
+    phase.mark("s19.enter");
+fireEvent.click(
       screen.getByRole("button", { name: "Commit mobile draft" }),
     );
-    await waitFor(() =>
+phase.mark("s19.exit");
+    phase.mark("s20.enter");
+await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toContain(expectedError),
     );
+phase.mark("s20.exit");
     expect(
       (
         screen.getByRole("textbox", {
@@ -643,13 +825,46 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
       ).value,
     ).toBe("mobile draft");
   }
-  fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
-  await waitFor(() =>
+  if (reconnect) {
+    expect((screen.getByRole("button", { name: "Discard mobile draft" }) as HTMLButtonElement).disabled).toBe(true);
+    phase.mark("s21.enter");
+await act(async () => window.dispatchEvent(new Event("online")));
+phase.mark("s21.exit");
+    const saves = () => requests.filter(({ init }) => init?.method === "PATCH");
+    phase.mark("s22.enter");
+await waitFor(() => expect(saves()).toHaveLength(4));
+phase.mark("s22.exit");
+    phase.mark("s23.enter");
+fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
+phase.mark("s23.exit");
+    phase.mark("s24.enter");
+await act(async () => { await Promise.resolve(); });
+phase.mark("s24.exit");
+    expect(saves()).toHaveLength(4);
+    phase.mark("s25.enter");
+await act(async () => finishReplay());
+phase.mark("s25.exit");
+    phase.mark("s26.enter");
+await waitFor(() => expect(screen.queryByRole("textbox", {name: "Edit sticky note"})).toBeNull());
+phase.mark("s26.exit");
+    expect(saves()).toHaveLength(4);
+    expect(saves()[2]!.init?.body).toBe(saves()[3]!.init?.body);
+    expect((screen.getByRole("textbox", { name: /Sticky note mobile draft/, hidden: true }) as HTMLTextAreaElement).value).toBe("mobile draft");
+    phase.mark("return");
+return;
+  }
+  phase.mark("s27.enter");
+fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
+phase.mark("s27.exit");
+  phase.mark("s28.enter");
+await waitFor(() =>
     expect(
       screen.queryByRole("textbox", { name: "Edit sticky note" }),
     ).toBeNull(),
   );
-  await waitFor(() =>
+phase.mark("s28.exit");
+  phase.mark("s29.enter");
+await waitFor(() =>
     expect(
       requests.filter(
         ({ init }) =>
@@ -658,13 +873,15 @@ test("mobile sticky editing is explicit and cancel never sends the draft", async
       ),
     ).toHaveLength(4),
   );
+phase.mark("s29.exit");
+
+phase.mark("complete");
 });
 
 test.each([false, true])(
   "a create acknowledgement releases matching fields for remote commits while preserving a newer dirty draft (%s)",
   async (newerDirtyDraft) => {
     document.body.innerHTML = '<div id="root"></div>';
-    vi.resetModules();
     vi.stubGlobal("innerWidth", 1024);
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.stubGlobal("crypto", { randomUUID: () => "local-create-id" });
@@ -696,8 +913,7 @@ test.each([false, true])(
         return new Response("{}", { status: 404 });
       }),
     );
-    const modulePath = `../../../src/web/main.js?create-remote-${newerDirtyDraft}`;
-    await import(modulePath);
+    await app.mount();
     fireEvent.click(await screen.findByRole("button", { name: /Sticky/ }));
     fireEvent.pointerDown(screen.getByTestId("canvas"));
     const editor = document.querySelector<HTMLTextAreaElement>(
@@ -761,16 +977,22 @@ test.each([false, true])(
   },
 );
 
-test("a first-create late acknowledgement remaps queued work to the server ID without losing the newer draft", async () => {
+test.each([
+  [0, undefined], [1, undefined], [2, undefined], [3, undefined],
+  [2, "revoked"], [2, "logout"],
+] as const)("a first-create acknowledgement remaps queued work with %s losses, cancellation %s", async (losses, cancelled) => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("innerWidth", 1024);
   vi.stubGlobal("WebSocket", FakeWebSocket);
-  vi.stubGlobal("crypto", { randomUUID: () => "local-draft-id" });
+  let nextId = 0;
+  vi.stubGlobal("crypto", { randomUUID: () => `local-id-${++nextId}` });
+  let rejectCreate!: (reason: Error) => void;
   let resolveCreate!: (response: Response) => void;
-  const createResponse = new Promise<Response>((resolve) => {
+  const createResponse = new Promise<Response>((resolve, reject) => {
+    rejectCreate = reject;
     resolveCreate = resolve;
   });
+  let otherWrites = 0;
   const mutations: Array<{ path: string; body: Record<string, unknown> }> = [];
   vi.stubGlobal(
     "fetch",
@@ -779,20 +1001,31 @@ test("a first-create late acknowledgement remaps queued work to the server ID wi
       if (path === "/api/session")
         return new Response(JSON.stringify({ boardId: "board", csrf: "csrf" }));
       if (path === "/api/boards/board")
-        return new Response(JSON.stringify({ stickies: [] }));
+        return new Response(JSON.stringify({ stickies: [{ id: "other-note", text: "Other note", x: 100, y: 150, color: "pink", version: 4 }] }));
+      if (path === "/api/logout") return new Response(null, { status: 204 });
       if (init?.method === "POST") {
         mutations.push({ path, body: JSON.parse(String(init.body)) });
-        return createResponse;
+        return mutations.length === 1 ? createResponse : originalReceipt();
+      }
+      if (init?.method === "PATCH" && path.endsWith("/other-note")) {
+        otherWrites++;
+        const body = JSON.parse(String(init.body));
+        expect(body.text).toBe("Independent edit");
+        expect(body.expectedVersion).toBe(4);
+        return new Response(JSON.stringify({ id: "other-note", text: body.text, x: 100, y: 150, color: "pink", version: 5 }));
       }
       if (init?.method === "PATCH") {
-        mutations.push({ path, body: JSON.parse(String(init.body)) });
+        const body = JSON.parse(String(init.body));
+        mutations.push({ path, body });
+        const patch = mutations.filter((entry) => entry.path.endsWith("server-note-id")).length;
+        if (patch < losses) throw new Error("PATCH response lost after commit");
         return new Response(
           JSON.stringify({
             id: "server-note-id",
-            text: "Newer draft",
+            text: body.text,
             x: 400,
             y: 250,
-            version: 2,
+            version: body.expectedVersion + 1,
             color: "yellow",
           }),
         );
@@ -800,11 +1033,8 @@ test("a first-create late acknowledgement remaps queued work to the server ID wi
       return new Response("{}", { status: 404 });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?first-create-remap")).appRoot,
-  );
-  fireEvent.click(await screen.findByRole("button", { name: /Sticky/ }));
+  await app.mount();
+  fireEvent.click(await screen.findByText("Sticky", { selector: ".tool-label" }));
   const canvas = screen.getByTestId("canvas");
   vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
     x: 0,
@@ -818,39 +1048,54 @@ test("a first-create late acknowledgement remaps queued work to the server ID wi
     toJSON: () => ({}),
   });
   fireEvent.pointerDown(canvas, { clientX: 500, clientY: 350 });
-  const editor = document.querySelector<HTMLTextAreaElement>(
-    "textarea.spatial-sticky",
-  )!;
+  const editors = document.querySelectorAll<HTMLTextAreaElement>("textarea.spatial-sticky");
+  const other = [...editors].find((note) => note.value === "Other note")!;
+  const editor = [...editors].find((note) => note !== other)!;
   fireEvent.change(editor, { target: { value: "First draft" } });
   fireEvent.blur(editor);
   await waitFor(() => expect(mutations).toHaveLength(1));
   fireEvent.change(editor, { target: { value: "Newer draft" } });
   fireEvent.blur(editor);
-  resolveCreate(
-    new Response(
-      JSON.stringify({
-        id: "server-note-id",
-        text: "First draft",
-        x: 400,
-        y: 250,
-        version: 1,
-        color: "yellow",
-      }),
-    ),
-  );
-  await waitFor(() => expect(mutations).toHaveLength(2));
-  expect(mutations[1]!.path).toBe("/api/boards/board/stickies/server-note-id");
-  expect(mutations[1]!.body.text).toBe("Newer draft");
-  expect(document.querySelectorAll("textarea.spatial-sticky")).toHaveLength(1);
+  function originalReceipt() {
+    return new Response(JSON.stringify({ id: "server-note-id", text: "First draft", x: 400, y: 250, version: 1, color: "yellow" }));
+  }
+  for (const text of ["Third draft", "Fourth draft"].slice(0, Math.max(0, losses - 1))) {
+    fireEvent.change(editor, { target: { value: text } });
+    fireEvent.blur(editor);
+  }
+  fireEvent.change(other, { target: { value: "Independent edit" } });
+  fireEvent.blur(other);
+  await waitFor(() => expect(otherWrites).toBe(1));
+  expect(mutations).toHaveLength(1);
+  if (cancelled) {
+    if (cancelled === "revoked") {
+      await act(async () => FakeWebSocket.instances.at(-1)?.onclose?.(new CloseEvent("close", { code: 4403 })));
+    } else {
+      fireEvent.click(screen.getByTestId("logout"));
+      await screen.findByTestId("login-submit");
+    }
+    await act(async () => rejectCreate(new Error("response lost after access ended")));
+    expect(mutations).toHaveLength(1);
+    return;
+  }
+  if (losses) rejectCreate(new Error("response lost after commit"));
+  else resolveCreate(originalReceipt());
+  const lastText = ["Newer draft", "Newer draft", "Third draft", "Fourth draft"][losses];
+  await waitFor(() => expect(mutations.at(-1)?.body.text).toBe(lastText));
+  const creates = mutations.filter((entry) => entry.path.endsWith("/stickies"));
+  expect(creates).toEqual(losses ? [mutations[0], mutations[0]] : [mutations[0]]);
+  const patches = mutations.filter((entry) => entry.path.endsWith("/server-note-id"));
+  expect(patches).toHaveLength([1, 1, 3, 4][losses]!);
+  for (const retry of patches.slice(1, Math.max(1, losses))) expect(retry).toEqual(patches[0]);
+  expect(patches.at(-1)?.path).toBe("/api/boards/board/stickies/server-note-id");
+  expect(document.querySelectorAll("textarea.spatial-sticky")).toHaveLength(2);
   expect(
-    document.querySelector<HTMLTextAreaElement>("textarea.spatial-sticky")!
-      .value,
-  ).toBe("Newer draft");
+    [...document.querySelectorAll<HTMLTextAreaElement>("textarea.spatial-sticky")].map((note) => note.value),
+  ).toEqual(expect.arrayContaining([lastText, "Independent edit"]));
 });
 
 test("remote text commits merge with local colour and position intents while their acknowledgements are in flight", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("innerWidth", 1024);
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal("crypto", { randomUUID: () => "field-intent-op" });
@@ -884,19 +1129,12 @@ test("remote text commits merge with local colour and position intents while the
       return new Response("{}", { status: 404 });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?remote-field-intents")).appRoot,
-  );
+  await app.mount();
   const editor = await screen.findByRole("textbox", {
     name: /Sticky note Initial/,
   });
   fireEvent.pointerDown(editor, { pointerType: "touch" });
-  fireEvent.click(
-    editor
-      .closest("article")!
-      .querySelector<HTMLButtonElement>(".sticky-kebab")!,
-  );
+  fireEvent.contextMenu(editor);
   fireEvent.click(
     screen.getByRole("menuitemradio", { name: "Blue sticky color" }),
   );
@@ -937,10 +1175,10 @@ test("remote text commits merge with local colour and position intents while the
   );
   expect((editor as HTMLTextAreaElement).value).toBe("Remote text");
 
-  const move = screen.getByRole("button", {
-    name: /Sticky actions Remote text/,
+  const move = screen.getByRole("textbox", {
+    name: /Sticky note Remote text/,
   });
-  fireEvent.click(move);
+  fireEvent.keyDown(move, { key: "F10", shiftKey: true });
   fireEvent.click(screen.getByRole("menuitem", { name: "Move note" }));
   fireEvent.keyDown(move, { key: "ArrowRight" });
   expect(pending).toHaveLength(0);
@@ -988,7 +1226,6 @@ test("remote text commits merge with local colour and position intents while the
 
 test("a late save acknowledgement cannot overwrite a newer local draft", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("innerWidth", 1024);
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal("crypto", { randomUUID: () => "late-ack-op" });
@@ -1038,10 +1275,7 @@ test("a late save acknowledgement cannot overwrite a newer local draft", async (
       return new Response("{}", { status: 404 });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?late-text-ack")).appRoot,
-  );
+  await app.mount();
   const editor = await screen.findByRole("textbox", {
     name: /Sticky note Initial/,
   });
@@ -1069,7 +1303,6 @@ test("a late save acknowledgement cannot overwrite a newer local draft", async (
 
 test("a late colour acknowledgement cannot overwrite a newer local colour", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("innerWidth", 1024);
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal("crypto", { randomUUID: () => "late-colour-op" });
@@ -1119,27 +1352,16 @@ test("a late colour acknowledgement cannot overwrite a newer local colour", asyn
       return new Response("{}", { status: 404 });
     }),
   );
-  mountedRoots.push(
-    // @ts-expect-error Vite test query isolates the module's singleton root.
-    (await import("../../../src/web/main.js?late-colour-ack")).appRoot,
-  );
+  await app.mount();
   const editor = await screen.findByRole("textbox", {
     name: /Sticky note Initial/,
   });
   fireEvent.pointerDown(editor);
-  fireEvent.click(
-    editor
-      .closest("article")!
-      .querySelector<HTMLButtonElement>(".sticky-kebab")!,
-  );
+  fireEvent.contextMenu(editor);
   fireEvent.click(
     screen.getByRole("menuitemradio", { name: "Blue sticky color" }),
   );
-  fireEvent.click(
-    editor
-      .closest("article")!
-      .querySelector<HTMLButtonElement>(".sticky-kebab")!,
-  );
+  fireEvent.contextMenu(editor);
   fireEvent.click(
     screen.getByRole("menuitemradio", { name: "Green sticky color" }),
   );
@@ -1162,7 +1384,6 @@ test("a late colour acknowledgement cannot overwrite a newer local colour", asyn
 
 test("restores invitation inventory and CSRF, then uses canonical IDs for add, send, and revoke", async () => {
   document.body.innerHTML = '<div id="root"></div>';
-  vi.resetModules();
   vi.stubGlobal("WebSocket", FakeWebSocket);
   const requests: Array<{ path: string; init: RequestInit | undefined }> = [];
   vi.stubGlobal(
@@ -1224,8 +1445,7 @@ test("restores invitation inventory and CSRF, then uses canonical IDs for add, s
       });
     }),
   );
-  const invitationModule = "../../../src/web/main.js?invitation-restore";
-  mountedRoots.push((await import(invitationModule)).appRoot);
+  await app.mount();
   await screen.findByText("existing@example.test");
   fireEvent.click(screen.getByRole("button", { name: "Invite a member" }));
   const composer = screen.getByRole("dialog", { name: "Invite to Team board" });
@@ -1266,4 +1486,218 @@ test("restores invitation inventory and CSRF, then uses canonical IDs for add, s
       ),
     ).toBe(true),
   );
+});
+
+test("invitation acceptance waits for the board capability before opening a socket", async () => {
+  const priorUrl = location.pathname + location.search + location.hash;
+  history.replaceState(null, "", "/invitations/accept#token=synthetic-invitation");
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  const boardId = "00000000-0000-4000-8000-000000000001";
+  let accepted = false;
+  let boardRequested = false;
+  let releaseBoard!: () => void;
+  const boardReply = new Promise<void>((resolve) => { releaseBoard = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => {
+    switch (String(request)) {
+      case "/api/invitations/accept":
+        accepted = true;
+        return Response.json({ csrf: "csrf" });
+      case "/api/session":
+        return accepted ? Response.json({ csrf: "csrf", boardId, teamId: "team", role: "member" })
+          : new Response(null, { status: 401 });
+      case "/api/boards/" + boardId:
+        boardRequested = true;
+        await boardReply;
+        return Response.json({ id: boardId, legacyTextLease: true, eventCursor: "0",
+          stickies: [{ id: "current", text: "Joined board", x: 0, y: 0, color: "yellow", version: 1 }] });
+      default:
+        return new Response(null, { status: 404 });
+    }
+  }));
+  try {
+    await act(async () => {
+      await app.mount();
+    });
+    const before = FakeWebSocket.instances.length;
+    await act(async () => fireEvent.submit(screen.getByTestId("accept-submit").closest("form")!));
+    expect(boardRequested).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(before);
+    expect(screen.queryByTestId("canvas")).toBeNull();
+    await act(async () => releaseBoard());
+    expect(FakeWebSocket.instances).toHaveLength(before + 1);
+    const socket = FakeWebSocket.instances.at(-1)!;
+    expect(socket.url).toMatch(/\?recovery=ordered$/);
+    await act(async () => socket.onmessage?.(new MessageEvent("message", {
+      data: JSON.stringify({ type: "subscription.ready", eventCursor: "0" }),
+    })));
+    expect(screen.getByLabelText("Sticky note Joined board")).toHaveProperty("value", "Joined board");
+  } finally {
+    releaseBoard();
+    history.replaceState(null, "", priorUrl);
+  }
+});
+
+test.each([200, 403])("a late invitation board response (%s) cannot change an independently signed-in board", async (status) => {
+  const priorUrl = location.pathname + location.search + location.hash;
+  history.replaceState(null, "", "/invitations/accept#token=synthetic-invitation");
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  const board = (id: string, text: string) => ({ id, stickies: [
+    { id, text, x: 0, y: 0, version: 1, color: "yellow" },
+  ] });
+  let signedIn: string | undefined;
+  let invitationBoardRequested = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => {
+    switch (String(request)) {
+      case "/api/invitations/accept":
+        signedIn = "invited";
+        return Response.json({ csrf: "invite-csrf" });
+      case "/api/login":
+        signedIn = "independent";
+        return Response.json({ csrf: "other-csrf", boardId: signedIn });
+      case "/api/session":
+        return signedIn ? Response.json({ csrf: signedIn, boardId: signedIn, teamId: signedIn, role: "member" })
+          : new Response(null, { status: 401 });
+      case "/api/boards/invited":
+        invitationBoardRequested = true;
+        await held;
+        return status === 200 ? Response.json(board("invited", "Previous protected board"))
+          : new Response(null, { status });
+      case "/api/boards/independent":
+        return Response.json(board("independent", "Independently authorized board"));
+      default:
+        return new Response(null, { status: 404 });
+    }
+  }));
+  try {
+    await act(async () => {
+      await app.mount();
+    });
+    await act(async () => fireEvent.submit(screen.getByTestId("accept-submit").closest("form")!));
+    expect(invitationBoardRequested).toBe(true);
+    fireEvent.click(screen.getByTestId("show-login"));
+    await act(async () => fireEvent.submit(screen.getByTestId("login-submit").closest("form")!));
+    const socket = FakeWebSocket.instances.at(-1)!;
+    expect(socket.url).toMatch(/\/independent$/);
+    expect(screen.getByLabelText(/^Sticky note Independently authorized/)).toHaveProperty("value", "Independently authorized board");
+    await act(async () => release());
+    expect(screen.queryByLabelText(/^Sticky note Previous protected/)).toBeNull();
+    expect(screen.getByLabelText(/^Sticky note Independently authorized/)).toHaveProperty("value", "Independently authorized board");
+    expect(FakeWebSocket.instances.at(-1)).toBe(socket);
+  } finally {
+    release();
+    history.replaceState(null, "", priorUrl);
+  }
+});
+
+test("an authority close during logout cannot race a second cookie-setting sign-in", async () => {
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  let boardId = "before-logout";
+  let loginPosts = 0;
+  let logoutRequested = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => {
+    switch (String(request)) {
+      case "/api/logout":
+        logoutRequested = true;
+        await held;
+        return new Response(null, { status: 204 });
+      case "/api/login":
+        loginPosts++;
+        boardId = "after-logout";
+        return Response.json({ boardId, csrf: "new-csrf" });
+      case "/api/session":
+        return Response.json({ boardId, csrf: boardId });
+      default:
+        return Response.json({ stickies: [{ id: boardId, text: boardId, x: 0, y: 0, version: 1 }] });
+    }
+  }));
+  try {
+    await act(async () => {
+      await app.mount();
+    });
+    const logoutSocket = FakeWebSocket.instances.at(-1)!;
+    await act(async () => fireEvent.click(screen.getByTestId("logout")));
+    expect(logoutRequested).toBe(true);
+    await act(async () => logoutSocket.onclose?.(new CloseEvent("close", { code: 4401 })));
+    expect(screen.queryByTestId("canvas")).toBeNull();
+    await act(async () => fireEvent.submit(screen.getByTestId("login-submit").closest("form")!));
+    expect(loginPosts).toBe(0);
+    await act(async () => release());
+    await act(async () => fireEvent.submit(screen.getByTestId("login-submit").closest("form")!));
+    expect(loginPosts).toBe(1);
+    expect(screen.getByLabelText("Sticky note after-logout")).toHaveProperty("value", "after-logout");
+  } finally {
+    release();
+  }
+});
+
+test("a rejected restored-board read offers an explicit read-only retry", async () => {
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  let reads = 0;
+  const fetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    if (String(input) === "/api/session") return Response.json({ boardId: "board", csrf: "csrf" });
+    expect(String(input)).toBe("/api/boards/board");
+    if (++reads === 1) throw new TypeError("Synthetic fetch rejection");
+    return Response.json({ stickies: [{ id: "one", text: "Recovered", x: 0, y: 0, version: 1 }] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => { await app.mount(); });
+  expect(reads).toBe(1);
+  expect(FakeWebSocket.instances).toHaveLength(0);
+  expect(screen.queryByTestId("canvas")).toBeNull();
+  const retry = screen.getByRole("button", { name: "Retry workspace load" });
+  await act(async () => { fireEvent.click(retry); });
+  expect(reads).toBe(2);
+  expect(screen.getByRole("textbox", { name: "Sticky note Recovered" })).toBeTruthy();
+});
+
+test.each(["current", "denied", "malformed"] as const)("ordered legacy entry fences a held cut (%s)", async (outcome) => {
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  const held: Array<(response: Response) => void> = [];
+  const fetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    if (String(input) === "/api/session") return Response.json({ boardId: "board", csrf: "csrf" });
+    expect(String(input)).toBe("/api/boards/board");
+    return new Promise<Response>((resolve) => held.push(resolve));
+  });
+  vi.stubGlobal("fetch", fetch);
+  const cut = (eventCursor: string) => Response.json({ id: "board", legacyTextLease: true, eventCursor,
+    stickies: [{ id: "one", text: "Ordered", x: 0, y: 0, color: "yellow", version: 1 }] });
+  await act(async () => { await app.mount(); });
+  expect(held).toHaveLength(1);
+  expect(FakeWebSocket.instances).toHaveLength(0);
+  expect(screen.queryByTestId("canvas")).toBeNull();
+  await act(async () => held[0]!(cut("0")));
+  const socket = FakeWebSocket.instances[0]!;
+  const send = (type: string, eventCursor: string) => socket.onmessage?.(new MessageEvent("message", {
+    data: JSON.stringify({ type, eventCursor }),
+  }));
+  const editor = () => screen.getByRole("textbox", { name: "Sticky note Ordered" });
+  await act(async () => send("subscription.ready", "1"));
+  expect(held).toHaveLength(2);
+  expect(screen.queryByRole("textbox", { name: "Sticky note Ordered" })).toBeNull();
+  await act(async () => send("board.cut", "2"));
+  await act(async () => held[1]!(cut("1")));
+  expect(held).toHaveLength(3);
+  expect(screen.queryByRole("textbox", { name: "Sticky note Ordered" })).toBeNull();
+  const close = vi.spyOn(socket, "close");
+  const response = outcome === "current" ? cut("2") : outcome === "denied"
+    ? new Response(null, { status: 403 }) : Response.json({ eventCursor: "2" });
+  await act(async () => held[2]!(response));
+  if (outcome === "current") expect(editor()).toHaveProperty("readOnly", false);
+  else {
+    expect(screen.queryByRole("textbox", { name: "Sticky note Ordered" })).toBeNull();
+    if (outcome === "denied") expect(screen.queryByTestId("canvas")).toBeNull();
+    else expect(close).toHaveBeenCalledOnce();
+  }
+  expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
 });

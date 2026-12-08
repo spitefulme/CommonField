@@ -1,0 +1,118 @@
+{
+  "authorization": "Owner-approved source-specific dispositions preserving current behavior; exact five issues only.",
+  "mode": "one-shot exact-issue review; no automatic future-source classification",
+  "repository": "spitefulme/CommonField",
+  "reviewed_candidate": "495151fec98b9abb53345c766ef430a6bbf7a801",
+  "project": "commonfield-review",
+  "analysis_id": "b1d103cc-f2a9-4380-897f-dfc23a93aafe",
+  "compute_task": "9b7f8e1d-99b0-4750-9c5d-0d981e2b8eb6",
+  "source_path": "src/web/teams-canvas.tsx",
+  "source_sha256": "2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72",
+  "server_raw_sha256": "6cf13bf0207f1575830126a2dd1208f60c0e096f0b47b3ad908a4f102befa95e",
+  "server_raw_comparison": "exact Git bytes plus one API-appended LF; no other normalization",
+  "dispositions": [
+    {
+      "rule": "typescript:S6848",
+      "component": "commonfield-review:src/web/teams-canvas.tsx",
+      "line": 3989,
+      "textRange": {
+        "startLine": 3989,
+        "endLine": 4298,
+        "startOffset": 4,
+        "endOffset": 5
+      },
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "comment_id": "e6358146-f06f-41d0-866e-cabc0d47d4e8",
+      "rationale": "Owner-approved, one-shot source-specific FALSE-POSITIVE disposition for 46d8fddd-b67c-413c-a7b5-f0bef0570ed3, typescript:S6848, commonfield-review:src/web/teams-canvas.tsx line 3989. Reviewed CommonField PR5 candidate 495151fec98b9abb53345c766ef430a6bbf7a801, analysis b1d103cc-f2a9-4380-897f-dfc23a93aafe, complete Git-file SHA-256 2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72. The div is the custom spatial viewport, not an action button. It owns handleCanvasKey plus pointer/touch gesture capture for the board. Its conditional keyboard entry is retained alongside the named/described enclosing board section. No single native HTML action control represents this spatial editing surface; relabelling it button/grid or removing its listeners would misrepresent the interaction or change the approved behavior. This is a source-specific review of the non-native-interaction heuristic, not a claim that every generic div is accessible. Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+      "before": {
+        "status": "OPEN",
+        "resolution": null
+      },
+      "issue_id": "46d8fddd-b67c-413c-a7b5-f0bef0570ed3"
+    },
+    {
+      "rule": "typescript:S6845",
+      "component": "commonfield-review:src/web/teams-canvas.tsx",
+      "line": 3997,
+      "textRange": {
+        "startLine": 3997,
+        "endLine": 3997,
+        "startOffset": 6,
+        "endOffset": 73
+      },
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "comment_id": "e7a99b0e-1356-4898-a8a3-161ba0ee83b6",
+      "rationale": "Owner-approved, one-shot source-specific FALSE-POSITIVE disposition for b6c9e9a5-1759-41fc-aac9-5792abc112ee, typescript:S6845, commonfield-review:src/web/teams-canvas.tsx line 3997. Reviewed CommonField PR5 candidate 495151fec98b9abb53345c766ef430a6bbf7a801, analysis b1d103cc-f2a9-4380-897f-dfc23a93aafe, complete Git-file SHA-256 2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72. The viewport tabIndex is deliberately conditional: zero for boardShell or active text placement with an onAddText callback, otherwise absent. handleCanvasKey supplies its spatial editing keyboard path. Removing this focus entry merely to satisfy the interactive-element heuristic would strand the approved keyboard interaction; converting the viewport to a button would misstate the compound spatial editor semantics. Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+      "before": {
+        "status": "OPEN",
+        "resolution": null
+      },
+      "issue_id": "b6c9e9a5-1759-41fc-aac9-5792abc112ee"
+    },
+    {
+      "rule": "typescript:S6847",
+      "component": "commonfield-review:src/web/teams-canvas.tsx",
+      "line": 4735,
+      "textRange": {
+        "startLine": 4735,
+        "endLine": 4775,
+        "startOffset": 4,
+        "endOffset": 5
+      },
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "comment_id": "0aa024c6-5ca3-4d0a-ac16-a7e4c6095267",
+      "rationale": "Owner-approved, one-shot source-specific FALSE-POSITIVE disposition for 3542cec2-97a9-435c-9f88-317c37c9b248, typescript:S6847, commonfield-review:src/web/teams-canvas.tsx line 4735. Reviewed CommonField PR5 candidate 495151fec98b9abb53345c766ef430a6bbf7a801, analysis b1d103cc-f2a9-4380-897f-dfc23a93aafe, complete Git-file SHA-256 2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72. The section is a named, described board region (aria-labelledby and aria-describedby), not a clickable action. Its capture listeners reconcile pointer/click suppression, while keyboard delegation routes drawer navigation to handleDrawerKey and other events to handleCanvasKey only when the viewport does not already own them. Key-up and boundary blur release space-pan state. These listeners implement compound-region coordination, not an attempt to make ordinary static content behave as a button. Replacing the region role or removing delegation would change the approved board behavior. Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+      "before": {
+        "status": "OPEN",
+        "resolution": null
+      },
+      "issue_id": "3542cec2-97a9-435c-9f88-317c37c9b248"
+    },
+    {
+      "rule": "typescript:S6845",
+      "component": "commonfield-review:src/web/teams-canvas.tsx",
+      "line": 4759,
+      "textRange": {
+        "startLine": 4759,
+        "endLine": 4759,
+        "startOffset": 6,
+        "endOffset": 18
+      },
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "comment_id": "00a375a6-33cd-43e4-9d84-2712e0121c4e",
+      "rationale": "Owner-approved, one-shot source-specific FALSE-POSITIVE disposition for 79b7a764-0f26-4f20-9205-0e829b5d0506, typescript:S6845, commonfield-review:src/web/teams-canvas.tsx line 4759. Reviewed CommonField PR5 candidate 495151fec98b9abb53345c766ef430a6bbf7a801, analysis b1d103cc-f2a9-4380-897f-dfc23a93aafe, complete Git-file SHA-256 2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72. The labelled/described board section intentionally remains a sequential keyboard entry with tabIndex zero. Its onKeyDown delegates drawer navigation and canvas keys while avoiding duplicate processing of events owned by the viewport; key-up and boundary blur release space-pan state. The static-element tabIndex heuristic does not capture this compound spatial-region focus contract. Removing focus or substituting a native action button would lose entry or misrepresent semantics. Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+      "before": {
+        "status": "OPEN",
+        "resolution": null
+      },
+      "issue_id": "79b7a764-0f26-4f20-9205-0e829b5d0506"
+    },
+    {
+      "rule": "typescript:S6845",
+      "component": "commonfield-review:src/web/teams-canvas.tsx",
+      "line": 5701,
+      "textRange": {
+        "startLine": 5701,
+        "endLine": 5701,
+        "startOffset": 19,
+        "endOffset": 31
+      },
+      "status": "RESOLVED",
+      "resolution": "FALSE-POSITIVE",
+      "comment_id": "cd03612e-33d6-4217-8263-9e378911ea68",
+      "rationale": "Owner-approved, one-shot source-specific FALSE-POSITIVE disposition for 1393ff8b-48ae-41a8-a2e4-e7263ade24af, typescript:S6845, commonfield-review:src/web/teams-canvas.tsx line 5701. Reviewed CommonField PR5 candidate 495151fec98b9abb53345c766ef430a6bbf7a801, analysis b1d103cc-f2a9-4380-897f-dfc23a93aafe, complete Git-file SHA-256 2c35c8792eb36bba83a7a2f2826c02da92d485d9fca3061fa0325cde89babb72. The non-boardShell selected-object reader is a pre with tabIndex zero and aria-label Read selected object, containing the complete active text. Focus is intentional reading/keyboard access to preformatted content, not a button or editable widget. Removing it to satisfy the tabIndex heuristic would remove the approved reader focus access; changing it to a control would misrepresent read-only text. Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+      "before": {
+        "status": "OPEN",
+        "resolution": null
+      },
+      "issue_id": "1393ff8b-48ae-41a8-a2e4-e7263ade24af"
+    }
+  ],
+  "limits": "Evidence is bounded to the actual 19 review checks / 144 caller combinations against source F4 and earlier canvas comparison states. This is not screen-reader acceptance, physical iPhone acceptance, vendor acknowledgment, or proof of full accessibility conformance. No rule/profile/threshold/baseline changes, future automatic classification, merge or deployment are authorized.",
+  "remaining_unresolved": 0,
+  "unrelated_existing_dispositions": "Unchanged; historical dispositions are observations, not authority for this operation."
+}

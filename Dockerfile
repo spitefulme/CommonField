@@ -9,13 +9,17 @@ RUN npm pack pnpm@12.18.0 --ignore-scripts --pack-destination /tmp \
  && [ "$(pnpm --version)" = "12.18.0" ] \
  && pnpm install --frozen-lockfile
 COPY tsconfig.json tsconfig.build.json vite.config.ts vitest.config.ts ./
-COPY Dockerfile compose.yaml compose.https.yaml compose.smtp.yaml ./
+COPY Dockerfile compose.yaml compose.https.yaml compose.smtp.yaml compose.u1-qa.yaml ./
+COPY .dockerignore README.md LICENSE NOTICE ./
+COPY setup.sh ./
+COPY scripts ./scripts
 COPY src ./src
 COPY tests ./tests
 COPY docker ./docker
 COPY migrations ./migrations
-COPY README.md LICENSE NOTICE .dockerignore ./
-RUN pnpm test && pnpm run typecheck && pnpm run build
+ARG COMMONFIELD_RELEASE_QUALIFICATION=local
+LABEL org.commonfield.release-qualification=$COMMONFIELD_RELEASE_QUALIFICATION
+RUN node scripts/release-suite.mjs && pnpm run typecheck && pnpm run build
 
 # Disposable local SMTP fixture only; never used by the runtime image.
 FROM tested AS smtp-fixture

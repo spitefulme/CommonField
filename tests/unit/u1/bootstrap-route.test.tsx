@@ -1,20 +1,20 @@
 // @vitest-environment jsdom
 import { cleanup, screen } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
-import type { Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { appEntryFixture } from "./app-entry-fixture.js";
 
-const mountedRoots: Root[] = [];
+const app = appEntryFixture();
 
 afterEach(() => {
-  for (const root of mountedRoots.splice(0)) root.unmount();
+  app.unmount();
   cleanup();
   history.replaceState(null, "", "/");
   document.body.innerHTML = "";
   vi.restoreAllMocks();
-  vi.resetModules();
+  vi.unstubAllGlobals();
 });
 
-test("the private owner entry route lands directly on native first-run setup", async () => {
+beforeEach(async () => {
   history.replaceState(null, "", "/bootstrap");
   document.body.innerHTML = '<div id="root"></div>';
   vi.stubGlobal(
@@ -27,8 +27,10 @@ test("the private owner entry route lands directly on native first-run setup", a
     ),
   );
 
-  mountedRoots.push((await import("../../../src/web/main.js")).appRoot);
+  await app.mount();
+});
 
+test("the private owner entry route lands directly on native first-run setup", async () => {
   expect(
     await screen.findByRole("heading", {
       name: "Set up the first administrator",

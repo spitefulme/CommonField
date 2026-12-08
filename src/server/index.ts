@@ -1,7 +1,8 @@
 import { Pool } from "pg";
+import { hkdfSync } from "node:crypto";
 import { createApp } from "./app.js";
 import { PostgresWriterAuthority } from "../writer-authority/postgres-writer-authority.js";
-import { readinessResponse } from "./runtime-config.js";
+import { readinessResponse, loadBootstrapOperatorRecord } from "./runtime-config.js";
 import { StructuredLogger } from "../shared/structured-logger.js";
 import {
   loadEmailConfig,
@@ -13,6 +14,8 @@ import { isAllowedPublicOrigin } from "./public-origin.js";
 const publicOrigin = process.env.PUBLIC_ORIGIN ?? "http://localhost:8080";
 if (!isAllowedPublicOrigin(publicOrigin))
   throw new Error("configuration_invalid:PUBLIC_ORIGIN");
+// Validate and pin protected operator input before opening pools or authority.
+const bootstrapOperatorRecord = await loadBootstrapOperatorRecord();
 const host = "0.0.0.0";
 const port = 4173;
 const emailConfig = await loadEmailConfig(process.env);
@@ -45,6 +48,10 @@ const writerPool = await connect("commonfield_writer", "writer_password");
 const invitationEnvelopeKey = await secret("invitation_key");
 if (!/^[a-f0-9]{64}$/.test(invitationEnvelopeKey))
   throw new Error("invitation_key_invalid");
+// A stable domain-separated key uses the existing private, retained
+// installation secret. Never substitute a process-generated or public key.
+const receiptDigestKey = Buffer.from(hkdfSync("sha256", Buffer.from(invitationEnvelopeKey, "hex"),
+  "commonfield/installation/v1", "canvas-receipt-digest/v2", 32));
 let lossListener: (() => void) | undefined;
 let shuttingDown = false;
 let recovering = false;
@@ -110,6 +117,7 @@ if (!(await authority.acquire(10_000)))
   throw new Error("writer_ownership_unavailable");
 await recoverAuthority();
 const app = createApp(pool, {
+  bootstrapOperatorRecord,
   webRoot: `${process.cwd()}/dist/web`,
   isWriterReady: isAuthorityReady,
   writerGeneration: () =>
@@ -143,6 +151,7 @@ const app = createApp(pool, {
   publicOrigin,
   secureCookies: publicOrigin.startsWith("https://"),
   invitationEnvelopeKey,
+  receiptDigestKey,
   deliveryTransport: emailDelivery.transport,
   deliverInvitation: (message) => emailDelivery.send(message),
 });
