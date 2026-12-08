@@ -751,10 +751,8 @@ function connectTeamsTransport({
       operation: PendingMove | undefined,
       snapshot: TeamsSessionView["snapshot"],
     ): PendingGeometry | undefined => {
+      if (!boardShell || !operation || !snapshot) return;
       if (
-        !boardShell ||
-        !operation ||
-        !snapshot ||
         snapshot.board.lifecycleRevision !==
           operation.command.expectedBoardRevision ||
         (operation.cursor !== undefined &&
@@ -1258,7 +1256,6 @@ function connectTeamsTransport({
         setRejectedCreation(action.text);
       refuseTransportTextDraft(action, reply.status);
       void requestSnapshot();
-      return;
     };
     const dispatchTransportCommand = (
       handle: symbol,
@@ -1674,7 +1671,6 @@ function connectTeamsTransport({
           resizeSelection.current?.(accumulated, base);
         }, 500),
       };
-      return;
     };
     resizeSelection.current = (resize, displayed) => {
       const { anchor, scale } = resize;
@@ -1938,7 +1934,6 @@ function connectTeamsTransport({
       local.finishing = true;
       if (local.phase === "ready") scheduleEdit(local);
       renderDraft();
-      return;
     };
     editor.current = {
       open(id, displayed, initialText) {

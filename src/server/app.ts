@@ -1190,7 +1190,8 @@ export function createApp(
   ) {
     if (current.delivery_status !== deliveryRow.delivery_status) return true;
     if (current.delivery_status !== "uncertain") return Boolean(reference);
-    return !reference || reference.id !== current.current_delivery_attempt_id ||
+    if (!reference) return true;
+    return reference.id !== current.current_delivery_attempt_id ||
       reference.generation !== current.current_attempt_generation;
   }
 
@@ -1957,9 +1958,7 @@ export function createApp(
   async function writeSpatialOutcome(
     client: PoolClient,
     prepared: PreparedSpatialMutation,
-    boardId: string,
-    teamId: string,
-    id: string,
+    { boardId, teamId, id }: { boardId: string; teamId: string; id: string },
     creating: boolean,
     operationKind: NonNullable<z.output<typeof SPATIAL_MUTATION>["operationKind"]>,
     next: number,
@@ -1998,8 +1997,9 @@ export function createApp(
     );
   }
   async function commitSpatialOutcome(
-    client: PoolClient, prepared: PreparedSpatialMutation, id: string,
-    hasPrior: boolean, operationKind: string, boardId: string, version: number, reply: FastifyReply,
+    client: PoolClient, prepared: PreparedSpatialMutation,
+    { id, hasPrior, operationKind }: { id: string; hasPrior: boolean; operationKind: string },
+    boardId: string, version: number, reply: FastifyReply,
   ) {
     const { auth, checkLease, permitGeneration, permitNonce, data, text } = prepared;
     await options.beforeMutationCommit?.();
@@ -2098,8 +2098,8 @@ export function createApp(
       if (!current) return reply;
       const { version, prior } = current;
       const next = version + 1;
-      await writeSpatialOutcome(client, prepared, request.params.boardId, teamId, id, creating, operationKind, next, binding);
-      const outcome = await commitSpatialOutcome(client, prepared, id, Boolean(prior), operationKind, request.params.boardId, next, reply);
+      await writeSpatialOutcome(client, prepared, { boardId: request.params.boardId, teamId, id }, creating, operationKind, next, binding);
+      const outcome = await commitSpatialOutcome(client, prepared, { id, hasPrior: Boolean(prior), operationKind }, request.params.boardId, next, reply);
       if (!outcome) return reply;
       return reply.code(creating ? 201 : 200).send(outcome);
     } catch (error) {

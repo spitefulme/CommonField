@@ -2400,25 +2400,27 @@ function SnapshotCanvas({
       />
     );
   };
-  const publishSegmentProjection = (
-    id: string,
+  const commitSegmentProjection = (
+    _id: string,
     points: ReturnType<typeof projectConnectorRoute>,
     bends: ReturnType<typeof moveElbowSegment>,
-    movement: Point,
-    commit: boolean,
   ) => {
-    if (commit) {
-      if (points && bends)
-        updateConnector({ field: "route", route: "elbow", bends });
-      else if (bends) showHandleNotice("Move or retarget one note");
-    } else {
-      showHandleNotice(
-        !points && (movement.x || movement.y)
-          ? "Move or retarget one note"
-          : "",
-      );
-      setConnectorPreview(points ? { snapshot, id: id, points } : undefined);
-    }
+    if (points && bends)
+      updateConnector({ field: "route", route: "elbow", bends });
+    else if (bends) showHandleNotice("Move or retarget one note");
+  };
+  const previewSegmentProjection = (
+    id: string,
+    points: ReturnType<typeof projectConnectorRoute>,
+    _bends: ReturnType<typeof moveElbowSegment>,
+    movement: Point,
+  ) => {
+    showHandleNotice(
+      !points && (movement.x || movement.y)
+        ? "Move or retarget one note"
+        : "",
+    );
+    setConnectorPreview(points ? { snapshot, id: id, points } : undefined);
   };
   const projectSegmentDrag = (
     event: PointerEvent<SVGPathElement>,
@@ -2449,7 +2451,7 @@ function SnapshotCanvas({
     const points =
       bends &&
       projectConnectorRoute({ ...currentLink, bends }, geometry, false, true);
-    publishSegmentProjection(currentLink.id, points, bends, movement, commit);
+    (commit ? commitSegmentProjection : previewSegmentProjection)(currentLink.id, points, bends, movement);
   };
   const nearestSegment = (points: readonly Point[], position: Point) => {
     let distance = Infinity,
@@ -2922,7 +2924,6 @@ function SnapshotCanvas({
       current.base = current.camera;
       current.span = spanFor(current);
     }
-    return;
   };
   const finishCanvasTouch = (event: PointerEvent<HTMLDivElement>) => {
     const current = canvasTouch.current;
@@ -5366,8 +5367,7 @@ function SnapshotCanvas({
                           aria-hidden="true"
                         >
                           {menuConnector.lineJumps && "✓"}
-                        </span>
-                        Line jumps
+                        </span>{"Line jumps"}
                       </button>
                       {menuAction(
                         "Reset bends",
@@ -5610,8 +5610,7 @@ function SnapshotCanvas({
                         lineJumps: event.target.checked,
                       })
                     }
-                  />
-                  Line jumps
+                  />{"Line jumps"}
                 </label>
                 <label>
                   Connector route{" "}

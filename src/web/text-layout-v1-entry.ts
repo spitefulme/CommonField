@@ -3,7 +3,7 @@ import { createVerifiedTextLayoutV1, interRegularSubsets } from "../board-conten
 let engine: Promise<Awaited<ReturnType<typeof createVerifiedTextLayoutV1>>> | undefined;
 
 export function loadTextLayoutV1() {
-  if (engine) return engine;
+  if (engine !== undefined) return engine;
   engine = Promise.all(interRegularSubsets.map(async (name) => {
     const response = await fetch(`/text-layout/${name}.ttf`, { credentials: "same-origin" });
     if (!response.ok) throw new Error("text_layout_bundle_unavailable");

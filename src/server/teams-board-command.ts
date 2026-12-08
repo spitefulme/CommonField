@@ -299,7 +299,8 @@ async function canWriteConnectorRoute(
 }
 
 async function writeConnectorRoute(db: Db, origin: CommandOrigin, target: string, styles: AppearancePatch,
-  endpointsPatch: unknown, routePatch: unknown, bendsPatch: unknown, historyDependencies: Readonly<Record<string, string>> | undefined) {
+  { endpointsPatch, routePatch, bendsPatch }: { endpointsPatch: unknown; routePatch: unknown; bendsPatch: unknown },
+  historyDependencies: Readonly<Record<string, string>> | undefined) {
   const [old] = await readCanvasConnectors(db, origin.boardId, [target]);
   const prior = connectorProjection.safeParse(old);
   const objects = await readGeometryObjects(db, origin);
@@ -339,7 +340,7 @@ async function writeConnectorFields(
   if (!styles.success) return false;
   if (endpointsPatch === undefined && routePatch === undefined && bendsPatch === undefined)
     return writeConnectorAppearance(db, origin, target, styles.data);
-  return writeConnectorRoute(db, origin, target, styles.data, endpointsPatch, routePatch, bendsPatch, historyDependencies);
+  return writeConnectorRoute(db, origin, target, styles.data, { endpointsPatch, routePatch, bendsPatch }, historyDependencies);
 }
 
 function selectedDeletionObjects(
@@ -447,7 +448,8 @@ function buildDuplicateObjects(
 }
 
 function appendDuplicateConnectors(origin: CommandOrigin, links: z.infer<typeof orderedConnectors>, inside: z.infer<typeof orderedConnectors>,
-  source: ReadonlyMap<string, GeometryObject>, mapping: ReadonlyMap<string, string>, dx: number, dy: number, copyObjects: ReadonlyMap<string, ConnectorObject>, group: CopyGroup) {
+  { source, mapping }: { source: ReadonlyMap<string, GeometryObject>; mapping: ReadonlyMap<string, string> },
+  { dx, dy }: { dx: number; dy: number }, copyObjects: ReadonlyMap<string, ConnectorObject>, group: CopyGroup) {
   let highest = links.reduce((max, link) => BigInt(link.zOrderKey) > max ? BigInt(link.zOrderKey) : max, 0n);
   for (const link of inside) {
     if (link.start.kind !== "attached" || link.end.kind !== "attached") return false;
@@ -490,7 +492,7 @@ async function duplicateSelection(
   const dx = copies[0]!.x - originals[0]!.x;
   const dy = copies[0]!.y - originals[0]!.y;
   const copyObjects = buildDuplicateObjects(copies, source, mapping, group);
-  if (!copyObjects || !appendDuplicateConnectors(origin, links.data, inside, source, mapping, dx, dy, copyObjects, group))
+  if (!copyObjects || !appendDuplicateConnectors(origin, links.data, inside, { source, mapping }, { dx, dy }, copyObjects, group))
     return null;
   await insertGroupCopies(db, origin.boardId, group);
   return { ids: group.members.map(({ id }) => id), kind: "mixed", copies: group };
@@ -1212,7 +1214,7 @@ async function updateCommandRedoStack(db: Db, origin: CommandOrigin, action: Com
 }
 
 async function recordCommand(db: Db, origin: CommandOrigin, command: Command, actionId: string, digest: Buffer, changed: Effects,
-  upserts: Awaited<ReturnType<typeof readCommandUpserts>>, deletions: Deletion[]) {
+  { upserts, deletions }: { upserts: Awaited<ReturnType<typeof readCommandUpserts>>; deletions: Deletion[] }) {
   const { operationId, action, expectedBoardRevision } = command;
   const { rows: [cut] } = await db.query<{ canvas_event_cursor: string }>(
     `UPDATE public.boards SET canvas_event_cursor=canvas_event_cursor+1,canvas_snapshot_revision=canvas_snapshot_revision+1
@@ -1267,7 +1269,7 @@ export async function executeTeamsBoardCommand(
     const upserts = await readCommandUpserts(db, origin, changed);
     const deletions = changed.deletions ?? [];
     if (upserts.length + deletions.length !== changed.ids.length || upserts.some((item) => !item)) return conflict;
-    const outcome = await recordCommand(db, origin, command, actionId, digest, changed, upserts, deletions);
+    const outcome = await recordCommand(db, origin, command, actionId, digest, changed, { upserts, deletions });
     if (!await authority() || !await current() || !await leaseCurrent() ||
         !await renewTeamsOriginActivity(db, origin) || !origin.isOriginCurrent()) return denied;
     committing = true;

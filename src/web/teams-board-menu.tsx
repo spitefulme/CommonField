@@ -17,7 +17,7 @@ function verticalMenuTarget(key: string, all: HTMLElement[], row: HTMLElement[],
 }
 
 function menuNavigationTarget(event: MenuNavigation, all: HTMLElement[], row: HTMLElement[], index: number,
-  rowIndex: number, section: boolean, sections: boolean, sheet: boolean) {
+  rowIndex: number, { section, sections, sheet }: { section: boolean; sections: boolean; sheet: boolean }) {
   if (row.length && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
     return row[(rowIndex + (event.key === "ArrowLeft" ? -1 : 1) + row.length) % row.length];
   }
@@ -161,7 +161,7 @@ export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose,
           goBack();
           return;
         }
-        const next = menuNavigationTarget(event, all, row, index, rowIndex, Boolean(section), Boolean(sections), sheet);
+        const next = menuNavigationTarget(event, all, row, index, rowIndex, { section: Boolean(section), sections: Boolean(sections), sheet });
         if (next) { event.preventDefault(); next.focus(); }
   };
   const rootItems = <>

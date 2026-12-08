@@ -216,6 +216,8 @@ type LegacyPendingStatus = {
   status: LegacyOperationStatus;
 };
 
+type LegacyRecoveryState = "current" | "disconnected" | "unconfirmed";
+
 function startLegacyBoardConnection({
   mode,
   boardId,
@@ -260,7 +262,7 @@ function startLegacyBoardConnection({
   orderedLegacyBoard: React.RefObject<string | null>;
   csrf: string;
   setLegacyRecovery: (
-    state: "current" | "disconnected" | "unconfirmed",
+    state: LegacyRecoveryState,
   ) => void;
   observedLegacyAbsence: React.RefObject<Set<string>>;
   submittedSpatial: React.RefObject<
@@ -302,7 +304,7 @@ function startLegacyBoardConnection({
   setSticky: React.Dispatch<React.SetStateAction<Sticky | null>>;
   setMobileEditor: React.Dispatch<React.SetStateAction<MobileEditor>>;
   refreshLegacyCut: React.RefObject<(() => void) | undefined>;
-  legacyCut: React.RefObject<"current" | "disconnected" | "unconfirmed">;
+  legacyCut: React.RefObject<LegacyRecoveryState>;
   retryPendingSpatial: React.RefObject<() => void>;
   tombstonedLegacyVersions: React.RefObject<Map<string, number>>;
   canonicalConflicts: React.RefObject<Map<string, Sticky>>;
@@ -1049,7 +1051,7 @@ function App() {
   const orderedLegacyBoard = useRef<string | null>(null);
   const refreshLegacyCut = useRef<(() => void) | undefined>(undefined);
   const observedLegacyAbsence = useRef(new Set<string>());
-  const legacyCut = useRef<"current" | "disconnected" | "unconfirmed">("current");
+  const legacyCut = useRef<LegacyRecoveryState>("current");
   const [legacyRecovery, showLegacyRecovery] = useState(legacyCut.current);
   const setLegacyRecovery = (state: typeof legacyCut.current) => {
     legacyCut.current = state;
