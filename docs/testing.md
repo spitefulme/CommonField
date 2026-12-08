@@ -2,7 +2,7 @@
 
 ## Start with the standard local checks
 
-This publication includes the deployed Teams runtime, not its private native qualification apparatus. Unit 2 registered PostgreSQL/browser drivers and their registration-policy tests are excluded because they embed closed native authority and machine-specific paths. Unit 1's generic disposable registration helpers remain. The optional mobile timing observer is memory-only in this public tree; no private output paths or grants are published. See [Teams publication](teams-publication.md) for exact exclusions, source hashes and fresh public-tree checks. Historical native results do not qualify these changed packaging/test bytes.
+This publication starts from the deployed Teams runtime and includes a separately owner-approved application-code and test-quality cleanup. It is not byte-identical to the deployed source and does not include the private native qualification apparatus. Unit 2 registered PostgreSQL/browser drivers and their registration-policy tests are excluded because they embed closed native authority and machine-specific paths. Unit 1's generic disposable registration helpers remain. The optional mobile timing observer is memory-only in this public tree; no private output paths or grants are published. See [Teams publication](teams-publication.md) for exact exclusions, source hashes and fresh public-tree checks. Historical native results do not qualify these changed application-source, test or packaging bytes.
 
 From the application checkout, run:
 

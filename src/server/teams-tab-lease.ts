@@ -297,7 +297,7 @@ export async function applyTeamsTextLease(db: Connection, source: TeamsTabOrigin
       }
     } else {
       const proof = request.proof;
-      if (!proof || !current || current.tab_id !== origin.tabId || current.connection_id !== tab.connection_id ||
+      if (!proof || current?.tab_id !== origin.tabId || current.connection_id !== tab.connection_id ||
           proof.connectionId !== tab.connection_id || proof.writerEpoch !== origin.writerGeneration ||
           proof.leaseId !== current.lease_id || !matches(current.token_digest, proof.token)) return null;
       if (request.action === "release") {

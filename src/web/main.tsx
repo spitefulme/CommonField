@@ -41,7 +41,7 @@ type Sticky = {
 };
 type StickyColor = "yellow" | "pink" | "blue" | "green" | "orange" | "purple";
 type SpatialOperationKind = "create" | "text" | "position" | "color";
-const legacyCursor = z.string().regex(/^(0|[1-9][0-9]{0,18})$/);
+const legacyCursor = z.string().regex(/^(0|[1-9]\d{0,18})$/);
 const orderedLegacySnapshot = z.object({
   id: z.string(), eventCursor: legacyCursor, legacyTextLease: z.literal(true),
   stickies: z.array(z.object({
@@ -184,6 +184,731 @@ function ActionIcon({ name = "arrow" }: Readonly<{ name?: ActionIconName }>) {
 function isOwnScreenViewport() {
   return innerWidth <= 599 || (innerWidth <= 900 && innerHeight <= 500);
 }
+type SpatialScope = { boardId: string; abort: AbortController };
+type SpatialResponse = Sticky & { code?: string; canonical?: Sticky };
+type MobileEditor = {
+  note: Sticky;
+  draft: string;
+  pending?: boolean;
+  removed?: boolean;
+  error?: string;
+} | null;
+type LegacySubmission = {
+  boardId: string;
+  note: Sticky;
+  creating: boolean;
+  kind: SpatialOperationKind;
+  path: string;
+  method: string;
+  body: string;
+  mobileBaseline: string | undefined;
+};
+type LegacyOperationStatus = z.infer<typeof legacyOperationStatus>;
+type RecoveredLegacyDraft = {
+  id: number;
+  noteId: string;
+  text: string;
+  kind: "ordered" | "direct";
+};
+type LegacyPendingStatus = {
+  key: string;
+  pending: LegacySubmission;
+  status: LegacyOperationStatus;
+};
+
+function startLegacyBoardConnection({
+  mode,
+  boardId,
+  useCanonicalBoard,
+  orderedLegacyBoard,
+  csrf,
+  setLegacyRecovery,
+  observedLegacyAbsence,
+  submittedSpatial,
+  request,
+  denyBoard,
+  displayedLegacy,
+  logicalIds,
+  durableNotes,
+  retiredDesktopBaselines,
+  latestDrafts,
+  autosaves,
+  desktopDraftVersions,
+  dirtyNotes,
+  nextRecoveryDraftId,
+  fieldIntents,
+  setStatus,
+  queueId,
+  setRecoveredLegacyDrafts,
+  deliveredLegacyNotes,
+  setStickies,
+  setSticky,
+  setMobileEditor,
+  refreshLegacyCut,
+  legacyCut,
+  retryPendingSpatial,
+  tombstonedLegacyVersions,
+  canonicalConflicts,
+  leasedLegacyBoard,
+  dirty,
+  setDraft,
+  intentionalSocketClose,
+}: {
+  mode: "login" | "bootstrap" | "invite" | "board";
+  boardId: string;
+  useCanonicalBoard: boolean;
+  orderedLegacyBoard: React.RefObject<string | null>;
+  csrf: string;
+  setLegacyRecovery: (
+    state: "current" | "disconnected" | "unconfirmed",
+  ) => void;
+  observedLegacyAbsence: React.RefObject<Set<string>>;
+  submittedSpatial: React.RefObject<
+    Map<
+      string,
+      {
+        boardId: string;
+        note: Sticky;
+        creating: boolean;
+        kind: SpatialOperationKind;
+        path: string;
+        method: string;
+        body: string;
+        mobileBaseline: string | undefined;
+      }
+    >
+  >;
+  request: (path: string, init?: RequestInit) => Promise<Response>;
+  denyBoard: () => boolean;
+  displayedLegacy: React.RefObject<Sticky[]>;
+  logicalIds: React.RefObject<Map<string, string>>;
+  durableNotes: React.RefObject<Map<string, { id: string; version: number }>>;
+  retiredDesktopBaselines: React.RefObject<Map<string, number>>;
+  latestDrafts: React.RefObject<Map<string, string>>;
+  autosaves: React.RefObject<Map<string, number>>;
+  desktopDraftVersions: React.RefObject<Map<string, number>>;
+  dirtyNotes: React.RefObject<Set<string>>;
+  nextRecoveryDraftId: React.RefObject<number>;
+  fieldIntents: React.RefObject<Map<string, StickyFieldIntents>>;
+  setStatus: React.Dispatch<React.SetStateAction<string>>;
+  queueId: (id: string) => string;
+  setRecoveredLegacyDrafts: React.Dispatch<
+    React.SetStateAction<
+      { id: number; noteId: string; text: string; kind: "ordered" | "direct" }[]
+    >
+  >;
+  deliveredLegacyNotes: React.RefObject<Map<string, Sticky>>;
+  setStickies: React.Dispatch<React.SetStateAction<Sticky[]>>;
+  setSticky: React.Dispatch<React.SetStateAction<Sticky | null>>;
+  setMobileEditor: React.Dispatch<React.SetStateAction<MobileEditor>>;
+  refreshLegacyCut: React.RefObject<(() => void) | undefined>;
+  legacyCut: React.RefObject<"current" | "disconnected" | "unconfirmed">;
+  retryPendingSpatial: React.RefObject<() => void>;
+  tombstonedLegacyVersions: React.RefObject<Map<string, number>>;
+  canonicalConflicts: React.RefObject<Map<string, Sticky>>;
+  leasedLegacyBoard: React.RefObject<string | null>;
+  dirty: React.RefObject<boolean>;
+  setDraft: React.Dispatch<React.SetStateAction<string>>;
+  intentionalSocketClose: React.RefObject<boolean>;
+}) {
+  if (mode !== "board" || !boardId || useCanonicalBoard) return;
+  const protocol = location.protocol === "https:" ? "wss" : "ws";
+  let ws: WebSocket;
+  let reconnect: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  const ordered = orderedLegacyBoard.current === boardId;
+  let joinAbort: AbortController | undefined;
+  const connect = () => {
+    const socket = new WebSocket(
+      `${protocol}://${location.host}/ws/boards/${boardId}${ordered ? "?recovery=ordered" : ""}`,
+      csrf ? [`commonfield-csrf.${csrf}`] : [],
+    );
+    ws = socket;
+    let closed = false;
+    let required = -1n;
+    let installed = -1n;
+    let joining = false;
+    let retryRead = false;
+    const abort = (joinAbort = new AbortController());
+    const current = () =>
+      !disposed && !closed && ws === socket && !abort.signal.aborted;
+    const settleCreatedLegacyOperation = (
+      key: string,
+      pending: LegacySubmission,
+      status: Extract<LegacyOperationStatus, { state: "committed" }>,
+      separated: RecoveredLegacyDraft[],
+    ) => {
+      logicalIds.current.set(status.targetId, key);
+      durableNotes.current.set(key, {
+        id: status.targetId,
+        version: status.version,
+      });
+      retiredDesktopBaselines.current.set(pending.note.id, status.version);
+      // A status response settles only the original create. Keep
+      // later text private rather than assigning it a new baseline.
+      const laterDraft = latestDrafts.current.get(pending.note.id);
+      if (laterDraft !== undefined && laterDraft !== pending.note.text) {
+        window.clearTimeout(autosaves.current.get(pending.note.id));
+        autosaves.current.delete(pending.note.id);
+        latestDrafts.current.delete(pending.note.id);
+        desktopDraftVersions.current.delete(pending.note.id);
+        dirtyNotes.current.delete(pending.note.id);
+        separated.push({
+          id: nextRecoveryDraftId.current++,
+          noteId: status.targetId,
+          text: laterDraft,
+          kind: "ordered",
+        });
+      }
+    };
+    const settleCommittedLegacyOperation = (
+      key: string,
+      pending: LegacySubmission,
+      status: Extract<LegacyOperationStatus, { state: "committed" }>,
+      separated: RecoveredLegacyDraft[],
+      settledText: Map<string, string>,
+    ) => {
+      if (pending.creating) {
+        settleCreatedLegacyOperation(key, pending, status, separated);
+      }
+      if (pending.kind === "text" || pending.kind === "create")
+        settledText.set(pending.note.id, pending.note.text);
+      if (latestDrafts.current.get(pending.note.id) === pending.note.text) {
+        latestDrafts.current.delete(pending.note.id);
+        desktopDraftVersions.current.delete(pending.note.id);
+        dirtyNotes.current.delete(pending.note.id);
+      }
+      fieldIntents.current.delete(pending.note.id);
+    };
+    const settleLegacyOperations = (
+      statuses: LegacyPendingStatus[],
+      canonical: Map<string, Sticky>,
+      separated: RecoveredLegacyDraft[],
+      settledText: Map<string, string>,
+    ) => {
+      let refused = false;
+      for (const { key, pending, status } of statuses) {
+        if (submittedSpatial.current.get(key) !== pending) continue;
+        if (status.state === "not-recorded") {
+          if (
+            pending.creating ||
+            canonical.get(pending.note.id)?.version === pending.note.version
+          )
+            observedLegacyAbsence.current.add(key);
+          continue;
+        }
+        submittedSpatial.current.delete(key);
+        if (status.state === "committed") {
+          settleCommittedLegacyOperation(
+            key,
+            pending,
+            status,
+            separated,
+            settledText,
+          );
+        } else {
+          refused = true;
+          const intents = fieldIntents.current.get(pending.note.id);
+          if (intents && pending.kind !== "create")
+            delete intents[pending.kind];
+        }
+      }
+      return refused;
+    };
+    const separateChangedLegacyDrafts = (
+      canonical: Map<string, Sticky>,
+      separated: RecoveredLegacyDraft[],
+    ) => {
+      for (const [id, text] of latestDrafts.current) {
+        const baseline = desktopDraftVersions.current.get(id);
+        const note = canonical.get(id);
+        if (baseline === undefined || note?.version === baseline)
+          continue;
+        window.clearTimeout(autosaves.current.get(id));
+        autosaves.current.delete(id);
+        retiredDesktopBaselines.current.set(id, note?.version ?? baseline + 1);
+        latestDrafts.current.delete(id);
+        desktopDraftVersions.current.delete(id);
+        fieldIntents.current.delete(id);
+        dirtyNotes.current.delete(id);
+        separated.push({
+          id: nextRecoveryDraftId.current++,
+          noteId: id,
+          text,
+          kind: "ordered",
+        });
+      }
+    };
+    const readLegacyOperationStatus = async (pending: LegacySubmission) => {
+      const original = JSON.parse(pending.body);
+      let result: Response;
+      try {
+        result = await request(`/api/boards/${boardId}/operation-status`, {
+          method: "POST",
+          headers: { "x-csrf-token": csrf, origin: location.origin },
+          body: JSON.stringify({
+            ...original,
+            ...(pending.creating ? {} : { stickyId: pending.note.id }),
+          }),
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4_000)]),
+        });
+      } catch {
+        return current() ? null : undefined;
+      }
+      if (!current()) return undefined;
+      if (result.status === 401) {
+        denyBoard();
+        return undefined;
+      }
+      if (!result.ok) return null;
+      const parsed = legacyOperationStatus.safeParse(
+        await result.json().catch(() => null),
+      );
+      return parsed.success && parsed.data.operationId === original.operationId
+        ? parsed.data
+        : null;
+    };
+    const readLegacyOperationStatuses = async () => {
+      const statuses: LegacyPendingStatus[] = [];
+      for (const [key, pending] of submittedSpatial.current) {
+        if (pending.boardId !== boardId) continue;
+        const status = await readLegacyOperationStatus(pending);
+        if (status === undefined) return;
+        if (status === null) continue;
+        statuses.push({ key, pending, status });
+        required =
+          BigInt(status.eventCursor) > required
+            ? BigInt(status.eventCursor)
+            : required;
+      }
+      return statuses;
+    };
+    const admitLegacySnapshotResponse = (response: Response) => {
+      if (!current()) return false;
+      if ([401, 403, 404].includes(response.status)) {
+        denyBoard();
+        return false;
+      }
+      if (!response.ok) throw new Error("legacy cut unavailable");
+      return true;
+    };
+    const installLegacyCut = (
+      snapshot: z.infer<typeof orderedLegacySnapshot>,
+      statuses: LegacyPendingStatus[],
+    ) => {
+      const canonical = new Map(
+        snapshot.stickies.map((note) => [note.id, note]),
+      );
+      if (canonical.size !== snapshot.stickies.length)
+        throw new Error("legacy cut contains duplicate objects");
+      const displayed = displayedLegacy.current;
+      const settledText = new Map<string, string>();
+      const separated: RecoveredLegacyDraft[] = [];
+      const refused = settleLegacyOperations(
+        statuses,
+        canonical,
+        separated,
+        settledText,
+      );
+      if (refused)
+        setStatus(
+          "An original save was refused. Private drafts are preserved.",
+        );
+      const retained = displayed.filter(
+        (note) =>
+          note.version === 0 && !durableNotes.current.has(queueId(note.id)),
+      );
+      separateChangedLegacyDrafts(canonical, separated);
+      if (separated.length)
+        setRecoveredLegacyDrafts((old) => [...old, ...separated]);
+      deliveredLegacyNotes.current = canonical;
+      setStickies([
+        ...retained,
+        ...Array.from(canonical.values(), (note) =>
+          mergedLegacySnapshotNote(note, displayed, fieldIntents.current),
+        ),
+      ]);
+      setSticky((existing) =>
+        existing ? (canonical.get(existing.id) ?? null) : null,
+      );
+      setMobileEditor((editing) => {
+        if (!editing || editing.removed) return editing;
+        if (settledText.get(editing.note.id) === editing.draft) return null;
+        const note = canonical.get(editing.note.id);
+        const stillCurrent =
+          editing.note.version === 0
+            ? !settledText.has(editing.note.id)
+            : note?.version === editing.note.version;
+        return stillCurrent
+          ? editing
+          : {
+              ...editing,
+              removed: true,
+              pending: false,
+              error:
+                "This sticky changed or was removed. You can copy or discard the private draft.",
+            };
+      });
+    };
+    const installLegacySnapshotValue = (value: unknown, statuses: LegacyPendingStatus[]) => {
+      const snapshot = orderedLegacySnapshot.safeParse(value);
+      if (!current()) return undefined;
+      if (!snapshot.success || snapshot.data.id !== boardId) throw new Error("legacy cut invalid");
+      const cursor = BigInt(snapshot.data.eventCursor);
+      if (cursor < required || cursor < installed) return false;
+      installLegacyCut(snapshot.data, statuses);
+      installed = cursor;
+      setLegacyRecovery("current");
+      return true;
+    };
+    const join = async () => {
+      if (!current() || joining || required < 0n) return;
+      joining = true;
+      setLegacyRecovery("unconfirmed");
+      try {
+        // Check the exact legacy operation separately from board contents.
+        // A matching absence enables explicit retry only after the fresh cut.
+        observedLegacyAbsence.current.clear();
+        const statuses = await readLegacyOperationStatuses();
+        if (!statuses) return;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const response = await request(`/api/boards/${boardId}`, {
+            cache: "no-store",
+            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4_000)]),
+          });
+          if (!admitLegacySnapshotResponse(response)) return;
+          // Parse, recheck ownership and install synchronously after the body read.
+          const applied = installLegacySnapshotValue(await response.json(), statuses);
+          if (applied === undefined) return;
+          if (applied) return;
+        }
+        throw new Error("legacy cut moved ahead");
+      } catch {
+        if (current()) {
+          retryRead = true;
+          socket.close();
+        }
+      } finally {
+        joining = false;
+      }
+    };
+    refreshLegacyCut.current = () => {
+      void join();
+    };
+    const preserveDirectDraft = (noteId: string, text: string) => {
+      const draft = {
+        id: nextRecoveryDraftId.current++,
+        noteId,
+        text,
+        kind: "direct" as const,
+      };
+      setRecoveredLegacyDrafts((old) => [...old, draft]);
+    };
+    const receiveDirectLegacyDeletion = (event: {
+      id: string;
+      version: number;
+    }) => {
+      const id: string = event.id;
+      tombstonedLegacyVersions.current.set(id, event.version);
+      if (
+        (deliveredLegacyNotes.current.get(id)?.version ?? 0) <= event.version
+      ) {
+        deliveredLegacyNotes.current.delete(id);
+        const unsaved = latestDrafts.current.get(id);
+        if (unsaved !== undefined) preserveDirectDraft(id, unsaved);
+        window.clearTimeout(autosaves.current.get(id));
+        autosaves.current.delete(id);
+        dirtyNotes.current.delete(id);
+        fieldIntents.current.delete(id);
+        canonicalConflicts.current.delete(id);
+        latestDrafts.current.delete(id);
+        desktopDraftVersions.current.delete(id);
+      }
+      setStickies((current) =>
+        withoutLegacyVersion(current, id, event.version),
+      );
+      setSticky((current) =>
+        current?.id === id && current.version <= event.version ? null : current,
+      );
+      setMobileEditor((current) =>
+        current?.note.id === id && current.note.version <= event.version
+          ? {
+              ...current,
+              removed: true,
+              pending: false,
+              error:
+                "This sticky was removed. You can copy or discard your draft.",
+            }
+          : current,
+      );
+    };
+    const retainSupersededLegacyDraft = (
+      id: string,
+      version: number,
+      operationId: unknown,
+    ) => {
+      const opened = desktopDraftVersions.current.get(id);
+      const pending = submittedSpatial.current.get(queueId(id));
+      const ownAcknowledgment =
+        pending &&
+        typeof operationId === "string" &&
+        JSON.parse(pending.body).operationId === operationId;
+      if (opened !== undefined && opened < version && !ownAcknowledgment) {
+        const privateDraft = latestDrafts.current.get(id);
+        if (privateDraft !== undefined) preserveDirectDraft(id, privateDraft);
+        retiredDesktopBaselines.current.set(id, version);
+        window.clearTimeout(autosaves.current.get(id));
+        autosaves.current.delete(id);
+        latestDrafts.current.delete(id);
+        desktopDraftVersions.current.delete(id);
+        dirtyNotes.current.delete(id);
+        const intents = fieldIntents.current.get(id);
+        if (intents) delete intents.text;
+      }
+    };
+    const receiveDirectLegacyCommit = (event: {
+      sticky: Sticky;
+      operationId?: unknown;
+    }) => {
+      const { id, version } = event.sticky;
+      if (
+        version <= (tombstonedLegacyVersions.current.get(id) ?? 0) ||
+        version < (deliveredLegacyNotes.current.get(id)?.version ?? 0)
+      )
+        return;
+      deliveredLegacyNotes.current.set(id, event.sticky);
+      if (leasedLegacyBoard.current === boardId) {
+        retainSupersededLegacyDraft(id, version, event.operationId);
+        setMobileEditor((current) => {
+          if (!current) return current;
+          return current.note.id === id &&
+          current.note.version < version &&
+          !current.pending &&
+          !current.removed
+            ? {
+                ...current,
+                removed: true,
+                error:
+                  "This sticky changed. You can copy or discard your draft.",
+              }
+            : current;
+        });
+      }
+      setSticky(event.sticky);
+      setStickies((current) =>
+        mergeCommittedSticky(current, event.sticky, fieldIntents.current),
+      );
+      if (!dirty.current) setDraft(event.sticky.text);
+      setStatus(`Committed version ${event.sticky.version}`);
+    };
+    const receiveOrderedLegacyCut = (event: {
+      type?: unknown;
+      eventCursor?: unknown;
+    }) => {
+      if (event.type !== "subscription.ready" && event.type !== "board.cut")
+        return;
+      const cursor = legacyCursor.safeParse(event.eventCursor);
+      if (
+        !cursor.success ||
+        (required < 0n && event.type !== "subscription.ready")
+      )
+        return;
+      const next = BigInt(cursor.data);
+      if (next > required) required = next;
+      if (required > installed) void join();
+    };
+    socket.onmessage = (e) => {
+      if (disposed || closed || ws !== socket || typeof e.data !== "string")
+        return;
+      let event;
+      try {
+        event = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (!event || typeof event !== "object") return;
+      if (ordered) {
+        receiveOrderedLegacyCut(event);
+        return;
+      }
+      if (
+        event.type === "subscription.ready" &&
+        Object.keys(event).length === 1
+      ) {
+        if (legacyCut.current !== "current") setLegacyRecovery("unconfirmed");
+        else retryPendingSpatial.current();
+      }
+      // Legacy ready authorizes the socket, but does not identify a snapshot cut.
+      if (legacyCut.current !== "current") return;
+      if (
+        event.type === "sticky.deleted" &&
+        typeof event.id === "string" &&
+        Number.isSafeInteger(event.version) &&
+        event.version > (tombstonedLegacyVersions.current.get(event.id) ?? 0)
+      ) {
+        receiveDirectLegacyDeletion(event);
+      }
+      if (event.type === "sticky.committed") {
+        receiveDirectLegacyCommit(event);
+      }
+    };
+    socket.onclose = (event) => {
+      if (disposed || closed || ws !== socket) return;
+      closed = true;
+      abort.abort();
+      if (
+        event?.code === 4401 ||
+        event?.code === 4403 ||
+        event?.code === 1008
+      ) {
+        denyBoard();
+        return;
+      }
+      if (intentionalSocketClose.current) return;
+      if (leasedLegacyBoard.current === boardId) {
+        setLegacyRecovery("disconnected");
+        for (const timer of autosaves.current.values())
+          window.clearTimeout(timer);
+        autosaves.current.clear();
+      }
+      if (retryRead || event?.code === 1006 || event?.code === 1013) {
+        setStatus(
+          "Connection interrupted. Reconnecting with drafts preserved.",
+        );
+        reconnect = setTimeout(connect, 1_000);
+      } else {
+        setStatus("Connection closed. Your drafts are preserved.");
+      }
+    };
+  };
+  connect();
+  return () => {
+    disposed = true;
+    joinAbort?.abort();
+    refreshLegacyCut.current = undefined;
+    clearTimeout(reconnect);
+    ws.close();
+  };
+}
+
+type LoadedLegacyBoard = {
+  teamsCanvas?: string;
+  legacyTextLease?: boolean;
+  eventCursor?: unknown;
+  stickies?: Sticky[];
+  sticky?: Sticky;
+};
+function getShellCameraKey(actorId: string, teamId: string, boardId: string) {
+  return actorId && teamId && boardId
+    ? boardCameraKey(actorId, teamId, boardId)
+    : undefined;
+}
+function isCanonicalBoardReady(
+  boardId: string,
+  teamId: string,
+  csrf: string,
+  canonicalBoard: string | undefined,
+) {
+  return !!(boardId && teamId && csrf && canonicalBoard === boardId);
+}
+function shellClassName(ownScreenOpen: boolean, inviteOpen: boolean) {
+  return `board-shell${ownScreenOpen ? " has-own-screen" : ""}${inviteOpen ? " has-invitation-drawer" : ""}`;
+}
+function withoutLegacyVersion(notes: Sticky[], id: string, version: number) {
+  return notes.filter((item) => item.id !== id || item.version > version);
+}
+function mergedLegacySnapshotNote(
+  note: Sticky,
+  displayed: Sticky[],
+  intents: ReadonlyMap<string, StickyFieldIntents>,
+) {
+  return mergeCommittedSticky(
+    displayed.filter(
+      (old) => old.id === note.id && old.version === note.version,
+    ),
+    note,
+    intents,
+  )[0]!;
+}
+
+function hasNewSpatialIntent(
+  note: Sticky,
+  pending: LegacySubmission,
+  operationKind: SpatialOperationKind,
+) {
+  return (
+    note.text !== pending.note.text ||
+    note.x !== pending.note.x ||
+    note.y !== pending.note.y ||
+    note.color !== pending.note.color ||
+    (operationKind !== pending.kind && pending.kind !== "create")
+  );
+}
+function subsequentSpatialKind(kind: SpatialOperationKind) {
+  return kind === "create" ? "text" : kind;
+}
+function definitiveSpatialReceipt(
+  response: Response,
+  body: SpatialResponse,
+  replayOnly: boolean,
+) {
+  return (
+    response.ok ||
+    (response.status < 500 &&
+      response.status !== 401 &&
+      response.status !== 403 &&
+      response.status !== 404) ||
+    (!replayOnly &&
+      response.status === 403 &&
+      body.code === "connection_unavailable")
+  );
+}
+function spatialReceiptProjection(
+  response: Response,
+  body: SpatialResponse,
+  delivered: Map<string, Sticky>,
+  tombstones: Map<string, number>,
+) {
+  const projection = response.ok ? body : body.canonical;
+  const admitted = projection && delivered.get(projection.id);
+  const newer =
+    projection && admitted && projection.version < admitted.version
+      ? admitted
+      : undefined;
+  const removed =
+    projection && projection.version <= (tombstones.get(projection.id) ?? -1);
+  return { projection, admitted, newer, removed };
+}
+function orderedReceiptNeedsCut(
+  submission: LegacySubmission,
+  delivered: Map<string, Sticky>,
+  dispatchedVersions: Map<string, Sticky>,
+  projection: Sticky | undefined,
+  admitted: Sticky | undefined,
+  newer: Sticky | undefined,
+  removed: boolean | undefined,
+) {
+  const missing = !submission.creating && !delivered.has(submission.note.id);
+  return (
+    missing ||
+    newer ||
+    removed ||
+    (projection && !admitted && delivered !== dispatchedVersions)
+  );
+}
+
+function isOwnScreenOpen(narrowViewport: boolean, mobileEditor: MobileEditor, inviteOpen: boolean) {
+  return narrowViewport && (mobileEditor !== null || inviteOpen);
+}
+function invitationTransportHint(transport: "smtp" | "local_capture") {
+  return transport === "smtp"
+    ? "Sends Unsent or Failed only. Sent means mail-server accepted, not inbox delivery."
+    : "Local capture only — no inbox email is sent. Copy a link to share it.";
+}
+function invitationSendLabel(sending: boolean) {
+  return sending ? "Sending…" : "Send invitation";
+}
+
 function App() {
   const [mode, setMode] = useState<"login" | "bootstrap" | "invite" | "board">(
     () => (location.pathname === "/bootstrap" ? "bootstrap" : "login"),
@@ -197,9 +922,9 @@ function App() {
   const [actorId, setActorId] = useState("");
 
   const [teamId, setTeamId] = useState("");
-  const cameraKey = actorId && teamId && boardId ? boardCameraKey(actorId, teamId, boardId) : undefined;
+  const cameraKey = getShellCameraKey(actorId, teamId, boardId);
   const [canonicalBoard, setCanonicalBoard] = useState<string>();
-  const useCanonicalBoard = !!(boardId && teamId && csrf && canonicalBoard === boardId);
+  const useCanonicalBoard = isCanonicalBoardReady(boardId, teamId, csrf, canonicalBoard);
   const [role, setRole] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"member" | "administrator">(
@@ -484,6 +1209,35 @@ function App() {
     setStatus("You no longer have access to this workspace.");
     return false;
   };
+  const installLoadedLegacyBoard = (id: string, body: LoadedLegacyBoard) => {
+    const canonical =
+      body.teamsCanvas === "teams-v1" &&
+      body.legacyTextLease === true &&
+      legacyCursor.safeParse(body.eventCursor).success;
+    setCanonicalBoard(canonical ? id : undefined);
+    leasedLegacyBoard.current = body.legacyTextLease === true ? id : null;
+    orderedLegacyBoard.current =
+      body.legacyTextLease === true &&
+      legacyCursor.safeParse(body.eventCursor).success
+        ? id
+        : null;
+    setLegacyRecovery(orderedLegacyBoard.current ? "unconfirmed" : "current");
+    const notes: Sticky[] = (
+      body.stickies ?? (body.sticky ? [{ ...body.sticky, x: 0, y: 0 }] : [])
+    ).map((note: Sticky) => ({ ...note, color: note.color ?? "yellow" }));
+    if (!orderedLegacyBoard.current)
+      deliveredLegacyNotes.current = new Map(
+        notes.map((note) => [note.id, note]),
+      );
+    setStickies(notes);
+    setSticky(notes[0] ?? null);
+    setDraft(notes[0]?.text ?? "");
+    if (notes.length === 1)
+      setPan({
+        x: innerWidth / 2 - notes[0]!.x - 100,
+        y: (innerHeight - 60) / 2 - notes[0]!.y - 100,
+      });
+  };
   const load = async (id: string, currentEntry: () => boolean, signal?: AbortSignal) => {
     if (!currentEntry()) return false;
     if (typeof id !== "string" || !id) return denyBoard();
@@ -497,25 +1251,7 @@ function App() {
     if (r.ok) {
       const body = await r.json();
       if (!currentEntry()) return false;
-      const canonical = body.teamsCanvas === "teams-v1" && body.legacyTextLease === true &&
-        legacyCursor.safeParse(body.eventCursor).success;
-      setCanonicalBoard(canonical ? id : undefined);
-      leasedLegacyBoard.current = body.legacyTextLease === true ? id : null;
-      orderedLegacyBoard.current = body.legacyTextLease === true && legacyCursor.safeParse(body.eventCursor).success ? id : null;
-      setLegacyRecovery(orderedLegacyBoard.current ? "unconfirmed" : "current");
-      const notes: Sticky[] = (
-        body.stickies ?? (body.sticky ? [{ ...body.sticky, x: 0, y: 0 }] : [])
-      ).map((note: Sticky) => ({ ...note, color: note.color ?? "yellow" }));
-      if (!orderedLegacyBoard.current)
-        deliveredLegacyNotes.current = new Map(notes.map((note) => [note.id, note]));
-      setStickies(notes);
-      setSticky(notes[0] ?? null);
-      setDraft(notes[0]?.text ?? "");
-      if (notes.length === 1)
-        setPan({
-          x: innerWidth / 2 - notes[0]!.x - 100,
-          y: (innerHeight - 60) / 2 - notes[0]!.y - 100,
-        });
+      installLoadedLegacyBoard(id, body);
     }
     return true;
   };
@@ -572,264 +1308,8 @@ function App() {
       if (restoreRead.current === read) restoreRead.current = null;
     };
   }, [restoreAttempt]);
-  useEffect(() => {
-    if (mode !== "board" || !boardId || useCanonicalBoard) return;
-    const protocol = location.protocol === "https:" ? "wss" : "ws";
-    let ws: WebSocket;
-    let reconnect: ReturnType<typeof setTimeout> | undefined;
-    let disposed = false;
-    const ordered = orderedLegacyBoard.current === boardId;
-    let joinAbort: AbortController | undefined;
-    const connect = () => {
-      const socket = new WebSocket(
-        `${protocol}://${location.host}/ws/boards/${boardId}${ordered ? "?recovery=ordered" : ""}`,
-        csrf ? [`commonfield-csrf.${csrf}`] : [],
-      );
-      ws = socket;
-      let closed = false;
-      let required = -1n;
-      let installed = -1n;
-      let joining = false;
-      let retryRead = false;
-      const abort = joinAbort = new AbortController();
-      const current = () => !disposed && !closed && ws === socket && !abort.signal.aborted;
-      const join = async () => {
-        if (!current() || joining || required < 0n) return;
-        joining = true;
-        setLegacyRecovery("unconfirmed");
-        try {
-          // Check the exact legacy operation separately from board contents.
-          // A matching absence enables explicit retry only after the fresh cut.
-          observedLegacyAbsence.current.clear();
-          const statuses: Array<{ key: string; pending: (typeof submittedSpatial.current extends Map<string, infer V> ? V : never);
-            status: z.infer<typeof legacyOperationStatus> }> = [];
-          for (const [key, pending] of submittedSpatial.current) {
-            if (pending.boardId !== boardId) continue;
-            const original = JSON.parse(pending.body);
-            let result: Response;
-            try {
-              result = await request(`/api/boards/${boardId}/operation-status`, {
-                method: "POST", headers: { "x-csrf-token": csrf, origin: location.origin },
-                body: JSON.stringify({ ...original, ...(pending.creating ? {} : { stickyId: pending.note.id }) }),
-                signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4_000)]),
-              });
-            } catch { if (!current()) return; else continue; }
-            if (!current()) return;
-            if (result.status === 401) { denyBoard(); return; }
-            if (!result.ok) continue;
-            const parsed = legacyOperationStatus.safeParse(await result.json().catch(() => null));
-            if (parsed.success && parsed.data.operationId === original.operationId) {
-              statuses.push({ key, pending, status: parsed.data });
-              required = BigInt(parsed.data.eventCursor) > required ? BigInt(parsed.data.eventCursor) : required;
-            }
-          }
-          for (let attempt = 0; attempt < 3; attempt++) {
-            const response = await request(`/api/boards/${boardId}`, {
-              cache: "no-store",
-              signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4_000)]),
-            });
-            if (!current()) return;
-            if ([401, 403, 404].includes(response.status)) { denyBoard(); return; }
-            if (!response.ok) throw new Error("legacy cut unavailable");
-            const snapshot = orderedLegacySnapshot.safeParse(await response.json());
-            if (!current()) return;
-            if (!snapshot.success || snapshot.data.id !== boardId) throw new Error("legacy cut invalid");
-            const cursor = BigInt(snapshot.data.eventCursor);
-            if (cursor < required || cursor < installed) continue;
-            const canonical = new Map(snapshot.data.stickies.map((note) => [note.id, note]));
-            if (canonical.size !== snapshot.data.stickies.length) throw new Error("legacy cut contains duplicate objects");
-            const displayed = displayedLegacy.current;
-            const settledText = new Map<string, string>();
-            const separated: typeof recoveredLegacyDrafts = [];
-            let refused = false;
-            for (const { key, pending, status } of statuses) {
-              if (submittedSpatial.current.get(key) !== pending) continue;
-              if (status.state === "not-recorded") {
-                if (pending.creating || canonical.get(pending.note.id)?.version === pending.note.version)
-                  observedLegacyAbsence.current.add(key);
-                continue;
-              }
-              submittedSpatial.current.delete(key);
-              if (status.state === "committed") {
-                if (pending.creating) {
-                  logicalIds.current.set(status.targetId, key);
-                  durableNotes.current.set(key, { id: status.targetId, version: status.version });
-                  retiredDesktopBaselines.current.set(pending.note.id, status.version);
-                  // A status response settles only the original create. Keep
-                  // later text private rather than assigning it a new baseline.
-                  const laterDraft = latestDrafts.current.get(pending.note.id);
-                  if (laterDraft !== undefined && laterDraft !== pending.note.text) {
-                    window.clearTimeout(autosaves.current.get(pending.note.id));
-                    autosaves.current.delete(pending.note.id);
-                    latestDrafts.current.delete(pending.note.id);
-                    desktopDraftVersions.current.delete(pending.note.id);
-                    dirtyNotes.current.delete(pending.note.id);
-                    separated.push({ id: nextRecoveryDraftId.current++, noteId: status.targetId, text: laterDraft, kind: "ordered" });
-                  }
-                }
-                if (pending.kind === "text" || pending.kind === "create") settledText.set(pending.note.id, pending.note.text);
-                if (latestDrafts.current.get(pending.note.id) === pending.note.text) {
-                  latestDrafts.current.delete(pending.note.id);
-                  desktopDraftVersions.current.delete(pending.note.id);
-                  dirtyNotes.current.delete(pending.note.id);
-                }
-                fieldIntents.current.delete(pending.note.id);
-              } else {
-                refused = true;
-                const intents = fieldIntents.current.get(pending.note.id);
-                if (intents && pending.kind !== "create") delete intents[pending.kind];
-              }
-            }
-            if (refused) setStatus("An original save was refused. Private drafts are preserved.");
-            const retained = displayed.filter((note) => note.version === 0 && !durableNotes.current.has(queueId(note.id)));
-            for (const [id, text] of latestDrafts.current) {
-              const baseline = desktopDraftVersions.current.get(id);
-              const note = canonical.get(id);
-              if (baseline === undefined || (note && note.version === baseline)) continue;
-              window.clearTimeout(autosaves.current.get(id));
-              autosaves.current.delete(id);
-              retiredDesktopBaselines.current.set(id, note?.version ?? baseline + 1);
-              latestDrafts.current.delete(id);
-              desktopDraftVersions.current.delete(id);
-              fieldIntents.current.delete(id);
-              dirtyNotes.current.delete(id);
-              separated.push({ id: nextRecoveryDraftId.current++, noteId: id, text, kind: "ordered" });
-            }
-            if (separated.length) setRecoveredLegacyDrafts((old) => [...old, ...separated]);
-            deliveredLegacyNotes.current = canonical;
-            setStickies([...retained, ...Array.from(canonical.values(), (note) =>
-              mergeCommittedSticky(displayed.filter((old) => old.id === note.id && old.version === note.version),
-                note, fieldIntents.current)[0]!)]);
-            setSticky((existing) => existing ? canonical.get(existing.id) ?? null : null);
-            setMobileEditor((editing) => {
-              if (!editing || editing.removed) return editing;
-              if (settledText.get(editing.note.id) === editing.draft) return null;
-              const note = canonical.get(editing.note.id);
-              const stillCurrent = editing.note.version === 0
-                ? !settledText.has(editing.note.id)
-                : note?.version === editing.note.version;
-              return stillCurrent ? editing : { ...editing, removed: true, pending: false,
-                error: "This sticky changed or was removed. You can copy or discard the private draft." };
-            });
-            installed = cursor;
-            setLegacyRecovery("current");
-            return;
-          }
-          throw new Error("legacy cut moved ahead");
-        } catch {
-          if (current()) { retryRead = true; socket.close(); }
-        } finally { joining = false; }
-      };
-      refreshLegacyCut.current = () => { void join(); };
-      const preserveDirectDraft = (noteId: string, text: string) => {
-        const draft = { id: nextRecoveryDraftId.current++, noteId, text, kind: "direct" as const };
-        setRecoveredLegacyDrafts((old) => [...old, draft]);
-      };
-      socket.onmessage = (e) => {
-        if (disposed || closed || ws !== socket || typeof e.data !== "string") return;
-        let event;
-        try { event = JSON.parse(e.data); } catch { return; }
-        if (!event || typeof event !== "object") return;
-        if (ordered) {
-          if (event.type !== "subscription.ready" && event.type !== "board.cut") return;
-          const cursor = legacyCursor.safeParse(event.eventCursor);
-          if (!cursor.success || (required < 0n && event.type !== "subscription.ready")) return;
-          const next = BigInt(cursor.data);
-          if (next > required) required = next;
-          if (required > installed) void join();
-          return;
-        }
-        if (event.type === "subscription.ready" && Object.keys(event).length === 1) {
-          if (legacyCut.current !== "current") setLegacyRecovery("unconfirmed");
-          else retryPendingSpatial.current();
-        }
-        // Legacy ready authorizes the socket, but does not identify a snapshot cut.
-        if (legacyCut.current !== "current") return;
-        if (event.type === "sticky.deleted" && typeof event.id === "string" &&
-            Number.isSafeInteger(event.version) && event.version > (tombstonedLegacyVersions.current.get(event.id) ?? 0)) {
-          const id: string = event.id;
-          tombstonedLegacyVersions.current.set(id, event.version);
-          if ((deliveredLegacyNotes.current.get(id)?.version ?? 0) <= event.version) {
-            deliveredLegacyNotes.current.delete(id);
-            const unsaved = latestDrafts.current.get(id);
-            if (unsaved !== undefined) preserveDirectDraft(id, unsaved);
-            window.clearTimeout(autosaves.current.get(id));
-            autosaves.current.delete(id);
-            dirtyNotes.current.delete(id);
-            fieldIntents.current.delete(id);
-            canonicalConflicts.current.delete(id);
-            latestDrafts.current.delete(id);
-            desktopDraftVersions.current.delete(id);
-          }
-          setStickies((current) => current.filter((item) => item.id !== id || item.version > event.version));
-          setSticky((current) => current?.id === id && current.version <= event.version ? null : current);
-          setMobileEditor((current) => current?.note.id === id && current.note.version <= event.version
-            ? { ...current, removed: true, pending: false, error: "This sticky was removed. You can copy or discard your draft." }
-            : current);
-        }
-        if (event.type === "sticky.committed") {
-          const { id, version } = event.sticky;
-          if (version <= (tombstonedLegacyVersions.current.get(id) ?? 0) ||
-              version < (deliveredLegacyNotes.current.get(id)?.version ?? 0)) return;
-          deliveredLegacyNotes.current.set(id, event.sticky);
-          if (leasedLegacyBoard.current === boardId) {
-            const opened = desktopDraftVersions.current.get(id);
-            const pending = submittedSpatial.current.get(queueId(id));
-            const ownAcknowledgment = pending && typeof event.operationId === "string" &&
-              JSON.parse(pending.body).operationId === event.operationId;
-            if (opened !== undefined && opened < version && !ownAcknowledgment) {
-              const privateDraft = latestDrafts.current.get(id);
-              if (privateDraft !== undefined) preserveDirectDraft(id, privateDraft);
-              retiredDesktopBaselines.current.set(id, version);
-              window.clearTimeout(autosaves.current.get(id));
-              autosaves.current.delete(id);
-              latestDrafts.current.delete(id);
-              desktopDraftVersions.current.delete(id);
-              dirtyNotes.current.delete(id);
-              const intents = fieldIntents.current.get(id);
-              if (intents) delete intents.text;
-            }
-            setMobileEditor((current) => current && current.note.id === id && current.note.version < version &&
-                !current.pending && !current.removed
-              ? { ...current, removed: true, error: "This sticky changed. You can copy or discard your draft." }
-              : current);
-          }
-          setSticky(event.sticky);
-          setStickies((current) =>
-            mergeCommittedSticky(current, event.sticky, fieldIntents.current),
-          );
-          if (!dirty.current) setDraft(event.sticky.text);
-          setStatus(`Committed version ${event.sticky.version}`);
-        }
-      };
-      socket.onclose = (event) => {
-        if (disposed || closed || ws !== socket) return;
-        closed = true;
-        abort.abort();
-        if (event?.code === 4401 || event?.code === 4403 || event?.code === 1008) { denyBoard(); return; }
-        if (intentionalSocketClose.current) return;
-        if (leasedLegacyBoard.current === boardId) {
-          setLegacyRecovery("disconnected");
-          for (const timer of autosaves.current.values()) window.clearTimeout(timer);
-          autosaves.current.clear();
-        }
-        if (retryRead || event?.code === 1006 || event?.code === 1013) {
-          setStatus("Connection interrupted. Reconnecting with drafts preserved.");
-          reconnect = setTimeout(connect, 1_000);
-        } else {
-          setStatus("Connection closed. Your drafts are preserved.");
-        }
-      };
-    };
-    connect();
-    return () => {
-      disposed = true;
-      joinAbort?.abort();
-      refreshLegacyCut.current = undefined;
-      clearTimeout(reconnect);
-      ws.close();
-    };
-  }, [mode, boardId, csrf, useCanonicalBoard]);
+  useEffect(() => startLegacyBoardConnection({ mode, boardId, useCanonicalBoard, orderedLegacyBoard, csrf, setLegacyRecovery, observedLegacyAbsence, submittedSpatial, request, denyBoard, displayedLegacy, logicalIds, durableNotes, retiredDesktopBaselines, latestDrafts, autosaves, desktopDraftVersions, dirtyNotes, nextRecoveryDraftId, fieldIntents, setStatus, queueId, setRecoveredLegacyDrafts, deliveredLegacyNotes, setStickies, setSticky, setMobileEditor, refreshLegacyCut, legacyCut, retryPendingSpatial, tombstonedLegacyVersions, canonicalConflicts, leasedLegacyBoard, dirty, setDraft, intentionalSocketClose }),
+    [mode, boardId, csrf, useCanonicalBoard]);
   useEffect(() => {
     if (mode !== "board" || !boardId) return;
     spatialScope.current = { boardId, abort: new AbortController() };
@@ -1106,43 +1586,381 @@ function App() {
       setSelectedNoteId((id) => (id === note.id ? body.id : id));
     }
     if (mobileBaseline !== undefined)
-      setMobileEditor((editor) =>
-        editor?.note.id !== note.id ? editor
-          : !superseded ? { ...editor, note: body }
-          : editor.draft === note.text ? null
-          : { ...editor, removed: true, pending: false },
-      );
+      setMobileEditor((editor) => {
+        if (editor?.note.id !== note.id) return editor;
+        if (!superseded) return { ...editor, note: body };
+        if (editor.draft === note.text) return null;
+        return { ...editor, removed: true, pending: false };
+      });
     setSticky(body);
     setStatus(superseded ? `Committed version ${body.version}` : `Saved version ${body.version}`);
   };
-  const commitSpatial = async (
+  const dispatchSpatialSubmission = async (
+    submission: LegacySubmission,
+    scope: SpatialScope,
+    pending: LegacySubmission | undefined,
+    replayOnly: boolean,
+  ) => {
+    let response: Response;
+    let body: SpatialResponse;
+    const send = (payload: string, signal?: AbortSignal) => {
+      if (
+        spatialScope.current !== scope ||
+        legacyCut.current !== "current" ||
+        submission.note.version <=
+          (tombstonedLegacyVersions.current.get(submission.note.id) ?? -1)
+      ) {
+        throw new LegacyLeaseUnavailable();
+      }
+      return request(submission.path, {
+        method: submission.method,
+        headers: { "x-csrf-token": csrf, origin: location.origin },
+        body: payload,
+        signal: signal ?? scope.abort.signal,
+      });
+    };
+    const needsLease =
+      leasedLegacyBoard.current === boardId &&
+      submission.kind === "text" &&
+      !submission.creating;
+    const sendLeased = () =>
+      withLegacyTextLease(
+        boardId,
+        csrf,
+        submission.note.id,
+        scope.abort.signal,
+        (legacyLease, signal) =>
+          send(
+            JSON.stringify({ ...JSON.parse(submission.body), legacyLease }),
+            signal,
+          ),
+      );
+    response =
+      needsLease && !pending ? await sendLeased() : await send(submission.body);
+    body = await response.json();
+    if (
+      needsLease &&
+      pending &&
+      !replayOnly &&
+      response.status === 403 &&
+      body.code === "connection_unavailable"
+    ) {
+      response = await sendLeased();
+      body = await response.json();
+    }
+    return { response, body };
+  };
+  const handleSpatialTransportFailure = (
+    error: unknown,
+    scope: SpatialScope,
+    pending: LegacySubmission | undefined,
+    key: string,
     note: Sticky,
-    creating = false,
-    operationKind: SpatialOperationKind = creating ? "create" : "text",
-    replayOnly = false,
-    mobileBaseline?: string,
-    explicitRecovery = false,
-  ): Promise<Sticky | undefined> => {
+  ) => {
+    if (error instanceof LegacyLeaseAuthorityLost) {
+      if (spatialScope.current === scope) denyBoard();
+      return;
+    }
+    if (error instanceof LegacyLeaseUnavailable) {
+      if (spatialScope.current === scope) {
+        if (!pending) submittedSpatial.current.delete(key);
+        lastSaveErrors.current.set(note.id, "connection_unavailable");
+        setStatus("Editing lease unavailable. Your draft is preserved.");
+      }
+      return undefined;
+    }
+    if (spatialScope.current !== scope) {
+      return;
+    }
+    lastSaveErrors.current.set(note.id, "network_error");
+    setStatus("Save outcome is uncertain. Your draft is preserved for retry.");
+    return undefined;
+  };
+  const retireSupersededCreation = (
+    submission: LegacySubmission,
+    body: Sticky,
+  ) => {
+    const id = submission.note.id;
+    const draft = latestDrafts.current.get(id);
+    retiredDesktopBaselines.current.set(id, body.version);
+    window.clearTimeout(autosaves.current.get(id));
+    autosaves.current.delete(id);
+    latestDrafts.current.delete(id);
+    fieldIntents.current.delete(id);
+    dirtyNotes.current.delete(id);
+    dirty.current = dirtyNotes.current.size > 0;
+    setStickies((current) => current.filter((item) => item.id !== id));
+    if (draft !== undefined && draft !== submission.note.text) {
+      const recovery = {
+        id: nextRecoveryDraftId.current++,
+        noteId: body.id,
+        text: draft,
+        kind: "direct" as const,
+      };
+      setRecoveredLegacyDrafts((old) => [...old, recovery]);
+    }
+    setMobileEditor((editor) => {
+      if (editor?.note.id !== id) return editor;
+      if (editor.draft === submission.note.text) return null;
+      return { ...editor, removed: true, pending: false };
+    });
+  };
+  const finalizeSpatialReceipt = ({
+    note,
+    submission,
+    body,
+    newer,
+    removed,
+    key,
+    ordered,
+    durable,
+    delivered,
+    replayOnly,
+    pending,
+    operationKind,
+    mobileBaseline,
+  }: {
+    note: Sticky;
+    submission: LegacySubmission;
+    body: Sticky;
+    newer: Sticky | undefined;
+    removed: boolean | undefined;
+    key: string;
+    ordered: boolean;
+    durable: { id: string; version: number } | undefined;
+    delivered: Map<string, Sticky>;
+    replayOnly: boolean;
+    pending: LegacySubmission | undefined;
+    operationKind: SpatialOperationKind;
+    mobileBaseline: string | undefined;
+  }): Sticky | Promise<Sticky | undefined> | undefined => {
+    submittedSpatial.current.delete(key);
+    if (removed || (newer && submission.creating)) {
+      if (submission.creating) {
+        retireSupersededCreation(submission, body);
+      }
+      return;
+    }
+    if (
+      submission.kind === "text" &&
+      body.version < (retiredDesktopBaselines.current.get(body.id) ?? 0)
+    )
+      return;
+    if (
+      submission.kind === "text" &&
+      latestDrafts.current.get(body.id) === submission.note.text
+    )
+      desktopDraftVersions.current.delete(body.id);
+    if (submission.creating || durable) {
+      logicalIds.current.set(body.id, key);
+      durableNotes.current.set(key, { id: body.id, version: body.version });
+    }
+    if (!ordered && !newer) delivered.set(body.id, body);
+    reconcileSpatialSuccess(
+      submission.note,
+      newer ?? body,
+      submission.creating,
+      submission.kind,
+      submission.mobileBaseline,
+      Boolean(newer),
+    );
+    if (newer) return;
+    if (
+      !replayOnly &&
+      pending &&
+      hasNewSpatialIntent(note, pending, operationKind)
+    ) {
+      return commitSpatial(
+        { ...note, id: body.id, version: body.version },
+        false,
+        subsequentSpatialKind(operationKind),
+        false,
+        mobileBaseline,
+      );
+    }
+    return body;
+  };
+  const rejectSpatialReceipt = ({
+    definitive,
+    key,
+    ordered,
+    newer,
+    removed,
+    body,
+    delivered,
+    note,
+  }: {
+    definitive: boolean;
+    key: string;
+    ordered: boolean;
+    newer: Sticky | undefined;
+    removed: boolean | undefined;
+    body: SpatialResponse;
+    delivered: Map<string, Sticky>;
+    note: Sticky;
+  }) => {
+    if (definitive) submittedSpatial.current.delete(key);
+    if (
+      !ordered &&
+      !newer &&
+      !removed &&
+      body.code === "version_conflict" &&
+      body.canonical
+    )
+      delivered.set(body.canonical.id, body.canonical);
+    return handleSpatialFailure(note, body, !newer && !removed);
+  };
+  const applySpatialReceipt = ({
+    scope,
+    response,
+    body,
+    note,
+    key,
+    submission,
+    ordered,
+    replayOnly,
+    dispatchedVersions,
+    durable,
+    pending,
+    operationKind,
+    mobileBaseline,
+  }: {
+    scope: SpatialScope;
+    response: Response;
+    body: SpatialResponse;
+    note: Sticky;
+    key: string;
+    submission: LegacySubmission;
+    ordered: boolean;
+    replayOnly: boolean;
+    dispatchedVersions: Map<string, Sticky>;
+    durable: { id: string; version: number } | undefined;
+    pending: LegacySubmission | undefined;
+    operationKind: SpatialOperationKind;
+    mobileBaseline: string | undefined;
+  }): Sticky | Promise<Sticky | undefined> | undefined => {
+    if (spatialScope.current !== scope) return;
+    if (
+      response.status === 401 ||
+      (response.status === 404 && body.code === "board_not_found")
+    ) {
+      denyBoard();
+      return;
+    }
+    if (
+      submittedSpatial.current.get(key) !== submission ||
+      legacyCut.current !== "current"
+    )
+      return;
+    const definitive = definitiveSpatialReceipt(response, body, replayOnly);
+    if (
+      submission.note.version <=
+      (tombstonedLegacyVersions.current.get(submission.note.id) ?? -1)
+    ) {
+      // A definitive direct receipt settles this exact operation, even
+      // though the deleted incarnation must never receive its projection.
+      if (!ordered && definitive) submittedSpatial.current.delete(key);
+      return;
+    }
+    const delivered = deliveredLegacyNotes.current;
+    const { projection, admitted, newer, removed } = spatialReceiptProjection(
+      response,
+      body,
+      delivered,
+      tombstonedLegacyVersions.current,
+    );
+    if (
+      ordered &&
+      orderedReceiptNeedsCut(
+        submission,
+        delivered,
+        dispatchedVersions,
+        projection,
+        admitted,
+        newer,
+        removed,
+      )
+    ) {
+      // Settle the original binding via status without projecting over the cut.
+      refreshLegacyCut.current?.();
+      return;
+    }
+    if (!response.ok) {
+      return rejectSpatialReceipt({
+        definitive,
+        key,
+        ordered,
+        newer,
+        removed,
+        body,
+        delivered,
+        note,
+      });
+    }
+    return finalizeSpatialReceipt({
+      note,
+      submission,
+      body,
+      newer,
+      removed,
+      key,
+      ordered,
+      durable,
+      delivered,
+      replayOnly,
+      pending,
+      operationKind,
+      mobileBaseline,
+    });
+  };
+  const prepareSpatialSubmission = (
+    note: Sticky,
+    creating: boolean,
+    operationKind: SpatialOperationKind,
+    replayOnly: boolean,
+    mobileBaseline: string | undefined,
+    explicitRecovery: boolean,
+  ) => {
     lastSaveErrors.current.delete(note.id);
     const scope = spatialScope.current;
-    if (legacyCut.current !== "current" || !scope || scope.boardId !== boardId ||
-        note.version <= (tombstonedLegacyVersions.current.get(note.id) ?? -1) ||
-        (note.version === 0 && retiredDesktopBaselines.current.has(note.id)) ||
-        (!replayOnly && operationKind === "text" && mobileBaseline === undefined &&
-          note.version < (retiredDesktopBaselines.current.get(note.id) ?? 0))) return;
+    if (
+      legacyCut.current !== "current" ||
+      scope?.boardId !== boardId ||
+      !scope ||
+      note.version <= (tombstonedLegacyVersions.current.get(note.id) ?? -1) ||
+      (note.version === 0 && retiredDesktopBaselines.current.has(note.id)) ||
+      (!replayOnly &&
+        operationKind === "text" &&
+        mobileBaseline === undefined &&
+        note.version < (retiredDesktopBaselines.current.get(note.id) ?? 0))
+    )
+      return;
     const key = queueId(note.id);
     const durable = durableNotes.current.get(key);
     if (durable && note.id !== durable.id) {
-      note = { ...note, id: durable.id, version: Math.max(note.version, durable.version) };
+      note = {
+        ...note,
+        id: durable.id,
+        version: Math.max(note.version, durable.version),
+      };
       creating = false;
       if (operationKind === "create") operationKind = "text";
     }
     const pending = submittedSpatial.current.get(key);
     const ordered = orderedLegacyBoard.current === boardId;
-    if ((replayOnly && !pending) || (pending && (pending.boardId !== boardId ||
-        pending.note.version <= (tombstonedLegacyVersions.current.get(pending.note.id) ?? -1)))) return;
-    if (pending && orderedLegacyBoard.current === boardId &&
-        (!explicitRecovery || !observedLegacyAbsence.current.delete(key))) {
+    if (
+      (replayOnly && !pending) ||
+      (pending &&
+        (pending.boardId !== boardId ||
+          pending.note.version <=
+            (tombstonedLegacyVersions.current.get(pending.note.id) ?? -1)))
+    )
+      return;
+    if (
+      pending &&
+      orderedLegacyBoard.current === boardId &&
+      (!explicitRecovery || !observedLegacyAbsence.current.delete(key))
+    ) {
       setStatus("Check the original pending save before retrying.");
       return;
     }
@@ -1152,132 +1970,65 @@ function App() {
       creating,
       kind: operationKind,
       mobileBaseline,
-      path: creating ? `/api/boards/${boardId}/stickies` : `/api/boards/${boardId}/stickies/${note.id}`,
+      path: creating
+        ? `/api/boards/${boardId}/stickies`
+        : `/api/boards/${boardId}/stickies/${note.id}`,
       method: creating ? "POST" : "PATCH",
       body: JSON.stringify({
-        operationId: crypto.randomUUID(), operationKind, text: note.text,
-        x: note.x, y: note.y, color: note.color, expectedVersion: creating ? 0 : note.version,
+        operationId: crypto.randomUUID(),
+        operationKind,
+        text: note.text,
+        x: note.x,
+        y: note.y,
+        color: note.color,
+        expectedVersion: creating ? 0 : note.version,
       }),
     };
     submittedSpatial.current.set(key, submission);
     const dispatchedVersions = deliveredLegacyNotes.current;
+    return {
+      scope,
+      note,
+      creating,
+      operationKind,
+      key,
+      durable,
+      pending,
+      ordered,
+      submission,
+      dispatchedVersions,
+    };
+  };
+  const commitSpatial = async (
+    note: Sticky,
+    creating = false,
+    operationKind: SpatialOperationKind = creating ? "create" : "text",
+    replayOnly = false,
+    mobileBaseline?: string,
+    explicitRecovery = false,
+  ): Promise<Sticky | undefined> => {
+    const prepared = prepareSpatialSubmission(note, creating, operationKind, replayOnly, mobileBaseline, explicitRecovery);
+    if (!prepared) return;
+    const { scope, key, durable, pending, ordered, submission, dispatchedVersions } = prepared;
+    note = prepared.note;
+    operationKind = prepared.operationKind;
     let response: Response;
     let body: Sticky & { code?: string; canonical?: Sticky };
     try {
-      const send = (payload: string, signal?: AbortSignal) => {
-        if (spatialScope.current !== scope || legacyCut.current !== "current" ||
-            submission.note.version <= (tombstonedLegacyVersions.current.get(submission.note.id) ?? -1)) {
-          throw new LegacyLeaseUnavailable();
-        }
-        return request(submission.path, {
-          method: submission.method,
-          headers: { "x-csrf-token": csrf, origin: location.origin },
-          body: payload,
-          signal: signal ?? scope.abort.signal,
-        });
-      };
-      const needsLease = leasedLegacyBoard.current === boardId && submission.kind === "text" && !submission.creating;
-      const sendLeased = () => withLegacyTextLease(boardId, csrf, submission.note.id, scope.abort.signal,
-        (legacyLease, signal) => send(JSON.stringify({ ...JSON.parse(submission.body), legacyLease }), signal));
-      response = needsLease && !pending ? await sendLeased() : await send(submission.body);
-      body = await response.json();
-      if (needsLease && pending && !replayOnly && response.status === 403 && body.code === "connection_unavailable") {
-        response = await sendLeased();
-        body = await response.json();
-      }
+      ({ response, body } = await dispatchSpatialSubmission(submission, scope, pending, replayOnly));
     } catch (error) {
-      if (error instanceof LegacyLeaseAuthorityLost) {
-        if (spatialScope.current === scope) denyBoard();
-        return;
-      }
-      if (error instanceof LegacyLeaseUnavailable) {
-        if (spatialScope.current === scope) {
-          if (!pending) submittedSpatial.current.delete(key);
-          lastSaveErrors.current.set(note.id, "connection_unavailable");
-          setStatus("Editing lease unavailable. Your draft is preserved.");
-        }
-        return undefined;
-      }
-    if (spatialScope.current !== scope) return;
-      lastSaveErrors.current.set(note.id, "network_error");
-      setStatus("Save outcome is uncertain. Your draft is preserved for retry.");
-      return undefined;
+      return handleSpatialTransportFailure(error, scope, pending, key, note);
     }
-    if (spatialScope.current !== scope) return;
-    if (response.status === 401 || (response.status === 404 && body.code === "board_not_found")) {
-      denyBoard();
-      return;
-    }
-    if (submittedSpatial.current.get(key) !== submission || legacyCut.current !== "current") return;
-    const definitive = response.ok ||
-      (response.status < 500 && response.status !== 401 && response.status !== 403 && response.status !== 404) ||
-      (!replayOnly && response.status === 403 && body.code === "connection_unavailable");
-    if (submission.note.version <= (tombstonedLegacyVersions.current.get(submission.note.id) ?? -1)) {
-      // A definitive direct receipt settles this exact operation, even
-      // though the deleted incarnation must never receive its projection.
-      if (!ordered && definitive) submittedSpatial.current.delete(key);
-      return;
-    }
-    const projection = response.ok ? body : body.canonical;
-    const delivered = deliveredLegacyNotes.current;
-    const admitted = projection && delivered.get(projection.id);
-    const newer = projection && admitted && projection.version < admitted.version ? admitted : undefined;
-    const removed = projection && projection.version <= (tombstonedLegacyVersions.current.get(projection.id) ?? -1);
-    if (ordered) {
-      const missing = !submission.creating && !delivered.has(submission.note.id);
-      if (missing || newer || removed || (projection && !admitted && delivered !== dispatchedVersions)) {
-        // Settle the original binding via status without projecting over the cut.
-        refreshLegacyCut.current?.();
-        return;
-      }
-    }
-    if (!response.ok) {
-      if (definitive) submittedSpatial.current.delete(key);
-      if (!ordered && !newer && !removed && body.code === "version_conflict" && body.canonical)
-        delivered.set(body.canonical.id, body.canonical);
-      return handleSpatialFailure(note, body, !newer && !removed);
-    }
-    submittedSpatial.current.delete(key);
-    if (removed || (newer && submission.creating)) {
-      if (submission.creating) {
-        const id = submission.note.id;
-        const draft = latestDrafts.current.get(id);
-        retiredDesktopBaselines.current.set(id, body.version);
-        window.clearTimeout(autosaves.current.get(id));
-        autosaves.current.delete(id);
-        latestDrafts.current.delete(id);
-        fieldIntents.current.delete(id);
-        dirtyNotes.current.delete(id);
-        dirty.current = dirtyNotes.current.size > 0;
-        setStickies((current) => current.filter((item) => item.id !== id));
-        if (draft !== undefined && draft !== submission.note.text) {
-          const recovery = { id: nextRecoveryDraftId.current++, noteId: body.id, text: draft, kind: "direct" as const };
-          setRecoveredLegacyDrafts((old) => [...old, recovery]);
-        }
-        setMobileEditor((editor) => editor?.note.id !== id ? editor
-          : editor.draft === submission.note.text ? null
-          : { ...editor, removed: true, pending: false });
-      }
-      return;
-    }
-    if (submission.kind === "text" && body.version < (retiredDesktopBaselines.current.get(body.id) ?? 0)) return;
-    if (submission.kind === "text" && latestDrafts.current.get(body.id) === submission.note.text)
-      desktopDraftVersions.current.delete(body.id);
-    if (submission.creating || durable) {
-      logicalIds.current.set(body.id, key);
-      durableNotes.current.set(key, { id: body.id, version: body.version });
-    }
-    if (!ordered && !newer) delivered.set(body.id, body);
-    reconcileSpatialSuccess(submission.note, newer ?? body, submission.creating, submission.kind, submission.mobileBaseline, Boolean(newer));
-    if (newer) return;
-    if (!replayOnly && pending && (note.text !== pending.note.text || note.x !== pending.note.x ||
-        note.y !== pending.note.y || note.color !== pending.note.color || (operationKind !== pending.kind && pending.kind !== "create"))) {
-      return commitSpatial(
-        { ...note, id: body.id, version: body.version }, false,
-        operationKind === "create" ? "text" : operationKind, false, mobileBaseline,
-      );
-    }
-    return body;
+    return applySpatialReceipt({ scope, response, body, note, key, submission, ordered, replayOnly, dispatchedVersions, durable, pending, operationKind, mobileBaseline });
+  };
+  const discardPrivateLegacyDraft = (id: string) => {
+                    latestDrafts.current.delete(id);
+                    dirtyNotes.current.delete(id);
+                    fieldIntents.current.delete(id);
+                    setStickies((notes) => notes.filter((note) => note.id !== id || note.version > 0));
+  };
+  const discardRecoveredLegacyDraft = (id: number) => {
+    setRecoveredLegacyDrafts((old) => old.filter((draft) => draft.id !== id));
   };
   const enqueueSpatial = (
     note: Sticky,
@@ -1288,7 +2039,8 @@ function App() {
     explicitRecovery = false,
   ): Promise<Sticky | undefined> => {
     const scope = spatialScope.current;
-    if (legacyCut.current !== "current" || !scope || scope.boardId !== boardId) return Promise.resolve(undefined);
+    if (legacyCut.current !== "current" || !scope) return Promise.resolve(undefined);
+    if (scope.boardId !== boardId) return Promise.resolve(undefined);
     const key = queueId(note.id);
     if (!replayOnly && mobileBaseline === undefined) {
       const intents = fieldIntents.current.get(note.id) ?? {};
@@ -1310,7 +2062,7 @@ function App() {
       .then((acknowledged) => {
         if (!mounted.current || spatialScope.current !== scope) return undefined;
         if (replayOnly) return commitSpatial(note, creating, operationKind, true);
-        if (acknowledged && note.text === acknowledged.text &&
+        if (note.text === acknowledged?.text &&
             note.x === acknowledged.x && note.y === acknowledged.y && note.color === acknowledged.color)
           return acknowledged;
         const effectiveCreating = creating && !acknowledged;
@@ -1524,7 +2276,8 @@ function App() {
       return;
     }
     const active = drag.current;
-    if (!active || event.pointerId !== active.pointerId) return;
+    if (!active) return;
+    if (event.pointerId !== active.pointerId) return;
     const dx = event.clientX - active.clientX;
     const dy = event.clientY - active.clientY;
     if (!active.moved && Math.hypot(dx, dy) < 4) return;
@@ -1547,7 +2300,8 @@ function App() {
   const dragEnd = (event: React.PointerEvent<HTMLDivElement>) => {
     hand.current = null;
     const active = drag.current;
-    if (!active || event.pointerId !== active.pointerId) return;
+    if (!active) return;
+    if (event.pointerId !== active.pointerId) return;
     drag.current = null;
     if (active.capture.hasPointerCapture?.(active.pointerId))
       active.capture.releasePointerCapture(active.pointerId);
@@ -1673,7 +2427,7 @@ function App() {
   const composerInvitations = invitations.filter((row) =>
     composerInvitationIds.includes(row.id),
   );
-  const ownScreenOpen = narrowViewport && (mobileEditor !== null || inviteOpen);
+  const ownScreenOpen = isOwnScreenOpen(narrowViewport, mobileEditor, inviteOpen);
   const trapOwnScreenFocus = (event: React.KeyboardEvent<HTMLElement>) => {
     if (!narrowViewport || event.key !== "Tab") return;
     const focusable = Array.from(
@@ -1929,7 +2683,7 @@ function App() {
       )}
       {mode === "board" && (
         <section
-          className={`board-shell${ownScreenOpen ? " has-own-screen" : ""}${inviteOpen ? " has-invitation-drawer" : ""}`}
+          className={shellClassName(ownScreenOpen, inviteOpen)}
           aria-labelledby="board-title"
         >
           <output className="sr-only" aria-live="polite">
@@ -2338,7 +3092,7 @@ function App() {
             <aside className="legacy-recovery-controls" aria-label="Legacy board recovery" inert={ownScreenOpen}>
               {orderedLegacyBoard.current === boardId && legacyRecovery === "current" && submittedSpatial.current.size > 0 &&
                 <section aria-label="Pending legacy saves">
-                  <p role="status">Some save outcomes are unresolved.</p>
+                  <p><output>Some save outcomes are unresolved.</output></p>
                   <button type="button" onClick={() => refreshLegacyCut.current?.()}>Check pending saves</button>
                   {[...submittedSpatial.current].filter(([key]) => observedLegacyAbsence.current.has(key)).map(([key, pending]) =>
                     <button type="button" key={key} onClick={() => {
@@ -2346,16 +3100,13 @@ function App() {
                       void enqueueSpatial(pending.note, pending.creating, pending.kind, false, pending.mobileBaseline, true);
                     }}>Retry original {pending.kind} save</button>)}
                 </section>}
-              {legacyRecovery !== "current" && <p role="status">Editing paused until this legacy board can be safely reopened. Unsaved drafts and pending saves are retained in this page.</p>}
+              {legacyRecovery !== "current" && <p><output>Editing paused until this legacy board can be safely reopened. Unsaved drafts and pending saves are retained in this page.</output></p>}
               {legacyRecovery === "unconfirmed" && [...latestDrafts.current].filter(([id]) => id !== mobileEditor?.note.id)
                 .map(([id, text]) => <section key={id}>
                   <label>Private sticky draft<textarea value={text} readOnly /></label>
                   <button type="button" disabled={submittedSpatial.current.has(queueId(id))} onClick={() => {
                     if (submittedSpatial.current.has(queueId(id))) return;
-                    latestDrafts.current.delete(id);
-                    dirtyNotes.current.delete(id);
-                    fieldIntents.current.delete(id);
-                    setStickies((notes) => notes.filter((note) => note.id !== id || note.version > 0));
+                    discardPrivateLegacyDraft(id);
                   }}>Discard private draft</button>
                 </section>)}
               {recoveredLegacyDrafts.filter(({ kind }) =>
@@ -2374,7 +3125,7 @@ function App() {
                       void navigator.clipboard?.writeText(text).catch(() => undefined);
                     }}>{ordered ? "Copy private draft" : "Copy removed draft"}</button>
                     <button type="button" disabled={pending()} onClick={() => {
-                      if (!pending()) setRecoveredLegacyDrafts((old) => old.filter((draft) => draft.id !== id));
+                      if (!pending()) discardRecoveredLegacyDraft(id);
                     }}>{ordered ? "Discard private draft" : "Discard removed draft"}</button>
                   </section>;
                 })}
@@ -2481,24 +3232,19 @@ function App() {
                       if (saved && !canonicalConflicts.current.has(changed.id))
                         setMobileEditor((current) => current?.note.id === changed.id && current.pending ? null : current);
                       else
-                        setMobileEditor((current) =>
-                          current?.note.id === changed.id && current.pending
-                            ? current.removed ? current : {
-                                ...current,
-                                pending: false,
-                                error:
-                                  error ??
-                                  (canonicalConflicts.current.has(changed.id)
-                                    ? "version_conflict"
-                                    : "save_failed"),
-                                note: {
-                                  ...current.note,
-                                  version: leased ? current.note.version :
-                                    canonicalConflicts.current.get(changed.id)?.version ?? current.note.version,
-                                },
-                              }
-                            : current,
-                        );
+                        setMobileEditor((current) => {
+                          if (current?.note.id !== changed.id || !current.pending) return current;
+                          if (current.removed) return current;
+                          return {
+                            ...current,
+                            pending: false,
+                            error: error ?? (canonicalConflicts.current.has(changed.id) ? "version_conflict" : "save_failed"),
+                            note: {
+                              ...current.note,
+                              version: leased ? current.note.version : canonicalConflicts.current.get(changed.id)?.version ?? current.note.version,
+                            },
+                          };
+                        });
                     });
                   }}
                 >
@@ -2715,9 +3461,7 @@ function App() {
                     </div>
                     <footer className="composer-footer">
                       <p className="composer-transport-hint">
-                        {deliveryTransport === "smtp"
-                          ? "Sends Unsent or Failed only. Sent means mail-server accepted, not inbox delivery."
-                          : "Local capture only — no inbox email is sent. Copy a link to share it."}
+                        {invitationTransportHint(deliveryTransport)}
                       </p>
                       <button
                         type="button"
@@ -2729,7 +3473,7 @@ function App() {
                         }
                         onClick={() => void sendComposerInvitations()}
                       >
-                        {composerSending ? "Sending…" : "Send invitation"}
+                        {invitationSendLabel(composerSending)}
                       </button>
                       <p className="composer-enter-hint">
                         Enter in Email adds a recipient; it never sends.

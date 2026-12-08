@@ -37,14 +37,7 @@ function shapeAdvance(font: hb.Font, text: string) {
 
 type Cluster = { start: number; end: number; font: hb.Font | undefined };
 
-function wrapParagraph(paragraph: string, offset: number, widthQ: number, fonts: readonly hb.Font[]): Line[] {
-  if (!paragraph) return [{ text: "", start: offset, end: offset, widthQ: 0, fallbackCount: 0, fallbackRanges: [] }];
-  const clusters: Cluster[] = [...graphemeSegments(paragraph)].map(({ segment, index }) => ({
-    start: index, end: index + segment.length, font: fontFor(fonts, segment),
-  }));
-  const opportunities = new Map([...rules.breaks(paragraph)].map(({ position, required }) => [position, required]));
-  const lines: Line[] = [];
-  const measure = (first: number, after: number): Line => {
+function measureClusters(paragraph: string, offset: number, clusters: readonly Cluster[], first: number, after: number): Line {
     let advance = 0;
     const fallbackRanges: Line["fallbackRanges"] = [];
     for (let i = first; i < after;) {
@@ -63,7 +56,33 @@ function wrapParagraph(paragraph: string, offset: number, widthQ: number, fonts:
     const start = clusters[first]!.start, end = clusters[after - 1]!.end;
     return { text: paragraph.slice(start, end), start: offset + start, end: offset + end,
       widthQ: Math.round(advance / (subpixels / 4)), fallbackCount: fallbackRanges.length, fallbackRanges };
-  };
+  }
+
+type MeasuredBreak = { after: number; line: Line };
+function fittingBreak(breaks: readonly number[], first: number, widthQ: number, measure: (first: number, after: number) => Line): MeasuredBreak | undefined {
+  for (const after of breaks) {
+    const line = measure(first, after);
+    if (line.widthQ <= widthQ) return { after, line };
+  }
+  return undefined;
+}
+
+function fittingGrapheme(firstBreak: number, first: number, widthQ: number, measure: (first: number, after: number) => Line): MeasuredBreak | undefined {
+  for (let after = firstBreak - 1; after > first; after--) {
+    const line = measure(first, after);
+    if (line.widthQ <= widthQ) return { after, line };
+  }
+  return undefined;
+}
+
+function wrapParagraph(paragraph: string, offset: number, widthQ: number, fonts: readonly hb.Font[]): Line[] {
+  if (!paragraph) return [{ text: "", start: offset, end: offset, widthQ: 0, fallbackCount: 0, fallbackRanges: [] }];
+  const clusters: Cluster[] = [...graphemeSegments(paragraph)].map(({ segment, index }) => ({
+    start: index, end: index + segment.length, font: fontFor(fonts, segment),
+  }));
+  const opportunities = new Map([...rules.breaks(paragraph)].map(({ position, required }) => [position, required]));
+  const lines: Line[] = [];
+  const measure = (first: number, after: number) => measureClusters(paragraph, offset, clusters, first, after);
 
   for (let first = 0; first < clusters.length;) {
     const breaks: number[] = [];
@@ -72,25 +91,11 @@ function wrapParagraph(paragraph: string, offset: number, widthQ: number, fonts:
       if (required !== undefined || end === clusters.length - 1) breaks.push(end + 1);
       if (required) break;
     }
-    let selected: { after: number; line: Line } | undefined;
-    for (const after of breaks.reverse()) {
-      const line = measure(first, after);
-      if (line.widthQ <= widthQ) {
-        selected = { after, line };
-        break;
-      }
-    }
+    breaks.reverse();
+    let selected = fittingBreak(breaks, first, widthQ, measure);
     if (!selected) {
-      // No legal break fits: prefer the furthest fitting whole grapheme
-      // inside the first segment, with one cluster minimum for progress.
-      const firstBreak = breaks[breaks.length - 1]!;
-      for (let after = firstBreak - 1; after > first; after--) {
-        const line = measure(first, after);
-        if (line.widthQ <= widthQ) {
-          selected = { after, line };
-          break;
-        }
-      }
+      // Prefer the furthest fitting whole grapheme, retaining minimum progress.
+      selected = fittingGrapheme(breaks.at(-1)!, first, widthQ, measure);
     }
     selected ??= { after: first + 1, line: measure(first, first + 1) };
     lines.push(selected.line);

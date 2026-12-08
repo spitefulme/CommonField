@@ -27,7 +27,7 @@ const operatorSchema = z
   .strict();
 function canonicalBase64(value: string): Buffer | null {
   const decoded = Buffer.from(value, "base64");
-  return decoded.toString("base64").replace(/=+$/u, "") === value
+  return decoded.toString("base64").replaceAll("=", "") === value
     ? decoded
     : null;
 }
@@ -39,7 +39,7 @@ export function validateBootstrapOperatorRecord(
   const parsed = operatorSchema.safeParse(value);
   if (!parsed.success) throw recordFailure();
   const match =
-    /^\$argon2id\$v=19\$m=([1-9][0-9]*),t=([1-9][0-9]*),p=1\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/u.exec(
+    /^\$argon2id\$v=19\$m=([1-9]\d*),t=([1-9]\d*),p=1\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/u.exec(
       parsed.data.passwordHash,
     );
   if (!match) throw recordFailure();
@@ -54,17 +54,22 @@ export function validateBootstrapOperatorRecord(
     iterations < 3 ||
     !salt ||
     salt.length < 16 ||
-    !output ||
-    output.length !== 32
+    output?.length !== 32
   )
     throw recordFailure();
   return Object.freeze({ ...parsed.data });
 }
+function trimBootstrapWhitespace(value: string): string {
+  // White_Space is not String.trim's set: retain FEFF, trim NEL.
+  let start = 0;
+  let end = value.length;
+  const whitespace = /\p{White_Space}/u;
+  while (start < end && whitespace.test(value[start]!)) start++;
+  while (end > start && whitespace.test(value[end - 1]!)) end--;
+  return value.slice(start, end);
+}
 export function normalizeBootstrapTeamName(value: string): string | null {
-  const normalized = value
-    .replace(/\r\n?/gu, "\n")
-    .normalize("NFC")
-    .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  const normalized = trimBootstrapWhitespace(value.replace(/\r\n?/gu, "\n").normalize("NFC"));
   return [...normalized].length >= 1 &&
     [...normalized].length <= 100 &&
     !/[\p{Cc}\p{Cs}]/u.test(normalized)

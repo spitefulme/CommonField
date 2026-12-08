@@ -1131,7 +1131,7 @@ it.each([[80, "Reduce size", "Minimum", "ArrowDown"], [1600, "Increase size", "M
     vi.useFakeTimers();
     fireEvent.keyDown(target, { key: arrow, altKey: true });
     await act(async () => vi.advanceTimersByTime(500));
-    expect(screen.getByText(limit + " size reached", { selector: "[role=status]" })).toBeTruthy();
+    expect(screen.getByText(limit + " size reached", { selector: "output" })).toBeTruthy();
     expect(fetch.mock.calls.some(([path]) => path.endsWith("/commands"))).toBe(false);
   },
 );
@@ -1148,7 +1148,7 @@ it("cancels opposite group steps across focus loss and drops a new batch on disc
   await act(async () => vi.advanceTimersByTime(500));
   expect(fetch.mock.calls.some(([path]) => path.endsWith("/commands"))).toBe(false);
   fireEvent.keyDown(target, { key: "ArrowUp", altKey: true });
-  expect(document.querySelector(".teams-save-controls [role=status]")?.textContent).toBe("Saving…");
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saving…");
   await act(async () => sockets[0]!.onclose?.({ code: 1006 }));
   await act(async () => vi.advanceTimersByTime(500));
   expect(fetch.mock.calls.some(([path]) => path.endsWith("/commands"))).toBe(false);
@@ -1883,7 +1883,7 @@ it("applies contextual sticky colour only after an exact receipt and current can
   await waitFor(() => expect(originals).toHaveLength(1));
   expect(originals[0]).toMatchObject({ action: { kind: "set-sticky-colour", id: objectId, colour: "pink" }, preconditions: [{ ...position, field: "colour" }] });
   expect(screen.getByRole("button", { name: "Select sticky Current note" }).parentElement?.className).toContain("sticky-blue");
-  expect(document.querySelector(".teams-save-controls [role=status]")?.textContent).toBe("Saving…");
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saving…");
   expect(screen.queryByText("Saved")).toBeNull();
   release();
   await screen.findByText("Saved");
@@ -2051,7 +2051,7 @@ it("keeps newer original-board text across a held acknowledgement and flushes it
   expect(writes).toHaveLength(1);
   expect(writes[0]!.action.text).toBe("First draft");
   expect(input.readOnly).toBe(false);
-  expect(document.querySelector(".teams-save-controls [role=status]")?.textContent).toBe("Saving…");
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saving…");
   fireEvent.change(input, { target: { value: "A newer multiline draft\nnext line" } });
   fireEvent.keyDown(input, { key: "Escape" });
   await act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -2286,7 +2286,7 @@ it.each(["composing", "pending", "unknown"] as const)("separates discard from a 
   if (phase === "unknown") {
     await act(async () => reply(new Response(null, { status: 503 })));
     expect(receipts).toEqual([writes[0]!.operationId]);
-    expect(document.querySelector(".teams-save-controls [role=status]")?.getAttribute("title")).toBe("Awaiting confirmation");
+    expect(document.querySelector(".teams-save-controls output")?.getAttribute("title")).toBe("Awaiting confirmation");
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Discard" }).disabled).toBe(true);
     expect(screen.getByRole("button", { name: "Copy draft" })).toBeTruthy();
     expect(writes).toHaveLength(1);
@@ -2628,7 +2628,7 @@ it.each(["unsent", "unknown receipt", "committed"] as const)(
         await act(async () => { vi.advanceTimersByTime(1); });
         expect(writes).toHaveLength(0);
         expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull();
-        expect(screen.getByText(original.text)).toBeTruthy();
+        expect(within(screen.getByRole("button", { name: "Select text object" })).getByText(original.text)).toBeTruthy();
         expect(leaseActions).toEqual(["acquire", "release"]);
         return;
       }
@@ -2663,7 +2663,7 @@ it.each(["unsent", "unknown receipt", "committed"] as const)(
       expect(afterCommit.disabled).toBe(false);
       await act(async () => { fireEvent.click(afterCommit); });
       expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull();
-      expect(screen.getByText(updated.text)).toBeTruthy();
+      expect(within(screen.getByRole("button", { name: "Select text object" })).getByText(updated.text)).toBeTruthy();
       expect(screen.queryByText(original.text)).toBeNull();
       expect(writes).toHaveLength(1);
       expect(leaseActions).toEqual(["acquire", "release"]);
@@ -2740,10 +2740,10 @@ it.each([false, true])("DRAFT-RECOVERY-REFRESH-%s preserves a post-ack readback 
   committed = true;
   await act(async () => acknowledge(Response.json({ status: "committed", operationId: writes.at(-1)!.operationId,
     eventCursor: "1", affectedIds: [objectId], historyActionId: committedHead })));
-  expect(document.querySelector(".teams-save-controls [role=status]")?.textContent).not.toBe("Saved");
+  expect(document.querySelector(".teams-save-controls output")?.textContent).not.toBe("Saved");
   await act(async () => olderRead(snapshot(false)));
   await waitFor(() => expect(readsAfterAck, "acknowledgement must schedule a later canonical read, not vanish into the older read").toBe(1));
-  await waitFor(() => expect(document.querySelector(".teams-save-controls [role=status]")?.textContent).toBe("Saved"));
+  await waitFor(() => expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saved"));
   expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull();
   expect(writes).toHaveLength(reconnect ? 2 : 1);
   fireEvent.click(screen.getByRole("button", { name: "History" }));
@@ -2824,7 +2824,7 @@ it("UAT45 mobile editing has one neutral status in the actions row and no global
   fireEvent.doubleClick(screen.getByRole("button", { name: "Select sticky Current note" }));
   const dialog = screen.getByRole("dialog", { name: "Mobile sticky editor" });
   await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Done editing" }).disabled).toBe(false));
-  expect(dialog.querySelector(".mobile-sticky-actions [role=status]")).not.toBeNull();
+  expect(dialog.querySelector(".mobile-sticky-actions output")).not.toBeNull();
   expect(dialog.querySelector(".board-editing-chip")).toBeNull();
   expect(document.querySelector(".teams-save-controls")).toBeNull();
   expect(dialog.querySelector(".mobile-editor-error")).toBeNull();
@@ -2854,5 +2854,47 @@ it.each([422, 503, "network"] as const)("UAT45 mobile failure stays actionable a
   expect(within(dialog).queryByText("Saved")).toBeNull();
   expect(dialog.querySelector(".mobile-editor-error")?.textContent).toMatch(/rejected|unknown|not saved/i);
   expect(within(dialog).getByRole("button", { name: "Discard draft" })).toBeTruthy();
+  expect(document.querySelector(".teams-save-controls")).toBeNull();
+});
+
+
+it.each(["desktop textarea", "desktop discard", "mobile textarea", "mobile done", "mobile discard"] as const)(
+  "transport native-control Escape preserves completion from %s", async (entry) => {
+    vi.stubGlobal("innerWidth", entry.startsWith("mobile") ? 390 : 1280);
+    const actions: string[] = [];
+    const fetch = fixture([note], (path, init) => {
+      if (!path.endsWith("/leases")) return;
+      const { action } = JSON.parse(String(init?.body));
+      actions.push(action);
+      return action === "acquire" ? Response.json(leaseGrant) : new Response(null, { status: 204 });
+    }, [], true);
+    await openPanel();
+    fireEvent.doubleClick(screen.getByRole("button", { name: "Select sticky Current note" }));
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+    await waitFor(() => expect(input.readOnly).toBe(false));
+    let control: HTMLElement = input;
+    if (entry.endsWith("done")) control = screen.getByRole("button", { name: "Done editing" });
+    else if (entry.endsWith("discard")) control = screen.getByRole("button", { name: entry.startsWith("mobile") ? "Discard draft" : "Discard" });
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    fireEvent.keyDown(control, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull());
+    expect(actions).toEqual(["acquire", "release"]);
+    expect(fetch.mock.calls.filter(([path]) => path.endsWith("/commands"))).toHaveLength(0);
+  },
+);
+
+it("transport native mobile status preserves the single left-of-actions output", async () => {
+  vi.stubGlobal("innerWidth", 390);
+  fixture([note], path => path.endsWith("/leases") ? Response.json(leaseGrant) : undefined, [], true);
+  await openPanel();
+  fireEvent.doubleClick(screen.getByRole("button", { name: "Select sticky Current note" }));
+  const dialog = screen.getByRole("dialog", { name: "Mobile sticky editor" });
+  await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Done editing" }).disabled).toBe(false));
+  const status = within(dialog).getByRole("status");
+  expect(status.tagName).toBe("OUTPUT");
+  expect(status.className).toBe("mobile-save-status");
+  expect(status.nextElementSibling).toBe(within(dialog).getByRole("button", { name: "Discard draft" }));
+  expect(status.nextElementSibling?.nextElementSibling).toBe(within(dialog).getByRole("button", { name: "Done editing" }));
   expect(document.querySelector(".teams-save-controls")).toBeNull();
 });

@@ -2,9 +2,7 @@ import React from "react";
 
 // Lucide 0.468.0, ISC and inherited Feather license in lucide-LICENSE.txt.
 const icons = {
-  "select": <>
-    <path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z" />
-  </>,
+  "select": <path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z" />,
   "hand": <>
     <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
     <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
@@ -25,9 +23,7 @@ const icons = {
     <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15" />
     <circle cx="18" cy="5" r="3" />
   </>,
-  "zoom-out": <>
-    <path d="M5 12h14" />
-  </>,
+  "zoom-out": <path d="M5 12h14" />,
   "zoom-in": <>
     <path d="M5 12h14" />
     <path d="M12 5v14" />
@@ -63,9 +59,7 @@ const icons = {
     <path d="M3 3v5h5" />
     <path d="M12 7v5l4 2" />
   </>,
-  "check": <>
-    <path d="M20 6 9 17l-5-5" />
-  </>,
+  "check": <path d="M20 6 9 17l-5-5" />,
   "close": <>
     <path d="M18 6 6 18" />
     <path d="m6 6 12 12" />

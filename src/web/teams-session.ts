@@ -30,6 +30,15 @@ function coherent(snapshot: TeamsSnapshot, scope: Scope) {
   return snapshot.connectors.every((item) => projectConnector(item, geometry) !== null);
 }
 
+type LiveSessionObject = TeamsSnapshot["objects"][number] | TeamsSnapshot["connectors"][number];
+function sessionObjectKind(item: LiveSessionObject) {
+  return "kind" in item ? item.kind : "connector";
+}
+function rejectUpsert(item: LiveSessionObject, previous: LiveSessionObject | undefined, deleted: boolean) {
+  return deleted || (previous !== undefined && (BigInt(item.version) <= BigInt(previous.version) ||
+    sessionObjectKind(previous) !== sessionObjectKind(item)));
+}
+
 function applyEvent(snapshot: TeamsSnapshot, event: TeamsBoardEvent, scope: Scope): TeamsSnapshot | null {
   const objects = new Map(snapshot.objects.map((item) => [item.id, item]));
   const connectors = new Map(snapshot.connectors.map((item) => [item.id, item]));
@@ -41,16 +50,13 @@ function applyEvent(snapshot: TeamsSnapshot, event: TeamsBoardEvent, scope: Scop
   }
   for (const item of event.upserts) {
     const previous = objects.get(item.id) ?? connectors.get(item.id);
-    if (deleted.has(item.id) || (previous &&
-        (BigInt(item.version) <= BigInt(previous.version) ||
-          ("kind" in previous ? previous.kind : "connector") !== ("kind" in item ? item.kind : "connector"))))
-      return null;
+    if (rejectUpsert(item, previous, deleted.has(item.id))) return null;
     if ("kind" in item) objects.set(item.id, item);
     else connectors.set(item.id, item);
   }
   for (const item of event.deletions) {
     const target = objects.get(item.id) ?? connectors.get(item.id);
-    if (!target || ("kind" in target ? target.kind : "connector") !== item.kind) return null;
+    if (!target || sessionObjectKind(target) !== item.kind) return null;
     objects.delete(item.id);
     connectors.delete(item.id);
     deleted.set(item.id, item);
@@ -96,6 +102,25 @@ export function createTeamsSession(scope: Scope, rawGrant: unknown) {
     status = "resnapshot";
     return "resnapshot" as const;
   }
+  function receiveBoardEvent(connection: symbol, event: TeamsBoardEvent) {
+      if (event.boardId !== scope.boardId) return resnapshot();
+      const cursor = BigInt(event.eventCursor);
+      if (snapshot && cursor <= BigInt(snapshot.eventCursor)) return "ignored" as const;
+      const boardDeletion = event.deletions.find((item) => item.kind === "board");
+      if (boardDeletion) {
+        if (boardDeletion.id !== scope.boardId || boardDeletion.boardId !== scope.boardId)
+          return resnapshot(event.eventCursor);
+        invalidate(connection);
+        return "invalidated" as const;
+      }
+      if (status !== "ready" || !snapshot) return resnapshot(event.eventCursor);
+      if (cursor !== BigInt(snapshot.eventCursor) + 1n) return resnapshot(event.eventCursor);
+      const next = applyEvent(snapshot, event, scope);
+      if (!next) return resnapshot(event.eventCursor);
+      snapshot = next;
+      minimumCursor = cursor;
+      return "accepted" as const;
+  }
   return {
     open(profile: string): symbol | null {
       if (handle !== null) close(handle);
@@ -136,24 +161,7 @@ export function createTeamsSession(scope: Scope, rawGrant: unknown) {
       if (!frame) return resnapshot();
       if (frame.type === "resync.required") return resnapshot(frame.eventCursor);
       if (frame.type !== "board.committed") return "ignored" as const;
-      const event = frame.event;
-      if (event.boardId !== scope.boardId) return resnapshot();
-      const cursor = BigInt(event.eventCursor);
-      if (snapshot && cursor <= BigInt(snapshot.eventCursor)) return "ignored" as const;
-      const boardDeletion = event.deletions.find((item) => item.kind === "board");
-      if (boardDeletion) {
-        if (boardDeletion.id !== scope.boardId || boardDeletion.boardId !== scope.boardId)
-          return resnapshot(event.eventCursor);
-        invalidate(connection);
-        return "invalidated" as const;
-      }
-      if (status !== "ready" || !snapshot) return resnapshot(event.eventCursor);
-      if (cursor !== BigInt(snapshot.eventCursor) + 1n) return resnapshot(event.eventCursor);
-      const next = applyEvent(snapshot, event, scope);
-      if (!next) return resnapshot(event.eventCursor);
-      snapshot = next;
-      minimumCursor = cursor;
-      return "accepted" as const;
+      return receiveBoardEvent(connection, frame.event);
     },
     installSnapshot(connection: symbol, input: unknown, layoutCompatible: boolean) {
       if (handle !== connection || !ready) return false;

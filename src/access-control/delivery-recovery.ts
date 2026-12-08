@@ -8,14 +8,12 @@ export async function expireInvitations(
     | { tokenDigest: Buffer }
     | null = null,
 ): Promise<void> {
-  const predicate =
-    scope === null
-      ? ""
-      : "teamId" in scope
-        ? "AND team_id=$1"
-        : "invitationId" in scope
-          ? "AND id=$1"
-          : "AND token_digest=$1";
+  let predicate = "";
+  if (scope !== null) {
+    if ("teamId" in scope) predicate = "AND team_id=$1";
+    else if ("invitationId" in scope) predicate = "AND id=$1";
+    else predicate = "AND token_digest=$1";
+  }
   const values = scope === null ? [] : Object.values(scope);
   await client.query(
     `WITH due AS (

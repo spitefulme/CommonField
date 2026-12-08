@@ -1,9 +1,9 @@
-import { compareConnectorOrder } from "./connector-geometry.js";
+import { compareConnectorOrder, type ConnectorSceneOrder } from "./connector-geometry.js";
 
 type Point = Readonly<{ x: number; y: number }>;
 export type RoutedConnector = Readonly<{
-  id: string; zOrderKey: string; points: readonly Point[]; lineJumps?: boolean; sceneRank?: string | undefined;
-}>;
+  id: string; zOrderKey: string; points: readonly Point[]; lineJumps?: boolean;
+} & ConnectorSceneOrder>;
 type Jump = { id: string; segment: number; point: Point; width: 20; height: 10 };
 type LocatedJump = Jump & { fraction: number };
 
@@ -22,6 +22,21 @@ function crossing(a: Point, b: Point, c: Point, d: Point) {
   return { fraction: t, point: { x: a.x + t * primary.x, y: a.y + t * primary.y } };
 }
 
+function routeHits(route: RoutedConnector, lowerRoutes: readonly RoutedConnector[]) {
+    const hits = new Map<string, LocatedJump>();
+    for (const lower of lowerRoutes) {
+      for (let i = 0; i < route.points.length - 1; i++) {
+        for (let k = 0; k < lower.points.length - 1; k++) {
+          const hit = crossing(route.points[i]!, route.points[i + 1]!, lower.points[k]!, lower.points[k + 1]!);
+          if (hit) hits.set(`${i}:${hit.fraction}`, {
+            id: route.id, segment: i, ...hit, width: 20, height: 10,
+          });
+        }
+      }
+    }
+  return hits;
+}
+
 // This renderer-facing result is derived from immutable route vertices.
 // It never emits attachment targets or storage mutations.
 export function deriveConnectorJumps(routes: readonly RoutedConnector[]): Jump[] | null {
@@ -38,17 +53,7 @@ export function deriveConnectorJumps(routes: readonly RoutedConnector[]): Jump[]
   const jumps: Jump[] = [];
   for (const [index, route] of ordered.entries()) {
     if (route.lineJumps === false) continue;
-    const hits = new Map<string, LocatedJump>();
-    for (const lower of ordered.slice(0, index)) {
-      for (let i = 0; i < route.points.length - 1; i++) {
-        for (let k = 0; k < lower.points.length - 1; k++) {
-          const hit = crossing(route.points[i]!, route.points[i + 1]!, lower.points[k]!, lower.points[k + 1]!);
-          if (hit) hits.set(`${i}:${hit.fraction}`, {
-            id: route.id, segment: i, ...hit, width: 20, height: 10,
-          });
-        }
-      }
-    }
+    const hits = routeHits(route, ordered.slice(0, index));
     for (const { id, segment, point, width, height } of [...hits.values()].sort(
       (a, b) => a.segment - b.segment || a.fraction - b.fraction,
     )) jumps.push({ id, segment, point, width, height });

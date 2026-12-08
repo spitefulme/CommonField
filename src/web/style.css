@@ -492,6 +492,9 @@ kbd {
   }
 }
 .teams-object-menu {
+  unicode-bidi: isolate;
+  margin: 0;
+  inset: auto;
   position: fixed;
   z-index: 25;
   display: grid;
@@ -687,8 +690,11 @@ button.teams-board-quiet:focus-visible { outline: 2px solid #1d4ed8; outline-off
 .teams-drawer li { display: grid; gap: 4px; padding: 8px; border-radius: 8px; }
 .teams-drawer li:has([aria-pressed="true"]) { background: #eaf1ff; outline: 1px solid #70a1fc; }
 .teams-drawer li small { color: #5b6474; }
+.teams-line-choice-list { margin: 0; padding: 0; border: 0; min-inline-size: auto; unicode-bidi: isolate; }
 .teams-line-choice-row {
+  unicode-bidi: isolate;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-width: 0;
@@ -696,7 +702,6 @@ button.teams-board-quiet:focus-visible { outline: 2px solid #1d4ed8; outline-off
   padding: 0;
   border: 0;
 }
-.teams-line-choice-row { flex-wrap: wrap; }
 .teams-line-choice-row > :first-child { flex: 0 0 100%; color: #4e5666; font-size: 12px; }
 .teams-object-menu .teams-line-choice {
   position: relative;
@@ -1029,7 +1034,8 @@ button.teams-board-quiet:focus-visible { outline: 2px solid #1d4ed8; outline-off
 .zoom-controls button {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 6px;
+  justify-content: center;
   width: 44px;
   height: 44px;
   padding: 0 8px;
@@ -1037,7 +1043,6 @@ button.teams-board-quiet:focus-visible { outline: 2px solid #1d4ed8; outline-off
   background: transparent;
   flex: none;
 }
-.zoom-controls button { justify-content: center; }
 .legacy-sticky-form {
   position: fixed;
   left: -10000px;
@@ -1142,10 +1147,6 @@ button.teams-board-quiet:focus-visible { outline: 2px solid #1d4ed8; outline-off
 }
 .mobile-sticky-editor:not([open]) {
   display: none;
-}
-.mobile-sticky-actions button {
-  width: 56px;
-  height: 56px;
 }
 .mobile-editor-error {
   position: absolute;
@@ -2130,7 +2131,6 @@ textarea:focus-visible {
 }
 
 
-.zoom-controls button { gap: 6px; padding: 0 8px; }
 .zoom-controls button[aria-label="Fit to content"] { width: auto; min-width: 44px; }
 .zoom-controls .zoom-readout { min-width: 44px; text-align: center; border-inline-end: 1px solid var(--border); }
 @media (max-width: 390px) {

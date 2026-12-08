@@ -5,24 +5,52 @@ function narrowScreen() {
   return innerWidth <= 599 || (innerWidth <= 900 && innerHeight <= 500);
 }
 
+type MenuNavigation = {
+  key: string; ctrlKey: boolean; altKey: boolean; metaKey: boolean; shiftKey: boolean;
+};
+
+function verticalMenuTarget(key: string, all: HTMLElement[], row: HTMLElement[], index: number) {
+  const step = key === "ArrowDown" ? 1 : -1;
+  const rowEdge = step === 1 ? row.length - 1 : 0;
+  const edge = row.length ? all.indexOf(row[rowEdge]!) : index;
+  return all[(edge + step + all.length) % all.length];
+}
+
+function menuNavigationTarget(event: MenuNavigation, all: HTMLElement[], row: HTMLElement[], index: number,
+  rowIndex: number, section: boolean, sections: boolean, sheet: boolean) {
+  if (row.length && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    return row[(rowIndex + (event.key === "ArrowLeft" ? -1 : 1) + row.length) % row.length];
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") return verticalMenuTarget(event.key, all, row, index);
+  if (event.key === "Home") return all[0];
+  if (event.key === "End") return all.at(-1);
+  if (sections && !section && /^[a-z]$/i.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey)
+    return all.find((button) => button.textContent?.trim().toLowerCase().startsWith(event.key.toLowerCase()));
+  if (sheet && event.key === "Tab" && (event.shiftKey ? index === 0 : index === all.length - 1))
+    return event.shiftKey ? all.at(-1) : all[0];
+  return undefined;
+}
+
 export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose, children, sections,
   compact }: {
   anchor: SVGElement | HTMLElement;
   label: string;
-  subtitle?: string | undefined;
   positionKey: string;
   onClose: (restore: boolean) => void;
   children: React.ReactNode;
-  sections?: readonly { name: string; value?: string; content: React.ReactNode; before?: React.ReactNode }[] | undefined;
-  compact?: boolean | undefined;
-}) {
-  const menu = useRef<HTMLDivElement>(null);
+} & Partial<{
+  subtitle: string | undefined;
+  sections: readonly { name: string; value?: string; content: React.ReactNode; before?: React.ReactNode }[] | undefined;
+  compact: boolean | undefined;
+}>) {
+  const menu = useRef<HTMLElement | null>(null);
   const submenu = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const close = useRef(onClose);
   close.current = onClose;
   const [narrow, setNarrow] = useState(narrowScreen);
   const sheet = narrow && !compact;
+  const MenuSurface = sheet ? "dialog" : "div";
   const [position, setPosition] = useState({ left: 8, top: 8 });
   const [submenuPosition, setSubmenuPosition] = useState({ left: 8, top: 8 });
   const [activeSection, setActiveSection] = useState<string>();
@@ -114,7 +142,7 @@ export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose,
     };
   }, [anchor, section]);
   const goBack = () => { focusBack.current = true; setActiveSection(undefined); };
-  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+  const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
         event.stopPropagation();
         if (event.nativeEvent.isComposing) return;
         if (event.key === "Escape" || (!sheet && event.key === "Tab")) {
@@ -133,19 +161,7 @@ export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose,
           goBack();
           return;
         }
-        let next: HTMLElement | undefined;
-        if (row.length && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-          next = row[(rowIndex + (event.key === "ArrowLeft" ? -1 : 1) + row.length) % row.length];
-        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          const step = event.key === "ArrowDown" ? 1 : -1;
-          const edge = row.length ? all.indexOf(row[step === 1 ? row.length - 1 : 0]!) : index;
-          next = all[(edge + step + all.length) % all.length];
-        } else if (event.key === "Home") next = all[0];
-        else if (event.key === "End") next = all.at(-1);
-        else if (sections && !section && /^[a-z]$/i.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey)
-          next = all.find((button) => button.textContent?.trim().toLowerCase().startsWith(event.key.toLowerCase()));
-        else if (sheet && event.key === "Tab" && (event.shiftKey ? index === 0 : index === all.length - 1))
-          next = event.shiftKey ? all.at(-1) : all[0];
+        const next = menuNavigationTarget(event, all, row, index, rowIndex, Boolean(section), Boolean(sections), sheet);
         if (next) { event.preventDefault(); next.focus(); }
   };
   const rootItems = <>
@@ -171,7 +187,8 @@ export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose,
   }
   return createPortal(<div ref={setPortal} className="teams-menu-portal">
     {sheet && <div className="teams-menu-scrim" aria-hidden="true" onClick={() => dismiss(true)} />}
-    <div ref={menu} role={sheet ? "dialog" : "menu"} aria-modal={sheet || undefined} aria-label={label}
+    <MenuSurface ref={(node: HTMLDivElement | HTMLDialogElement | null) => { menu.current = node; }} open={sheet || undefined}
+      role={sheet ? undefined : "menu"} tabIndex={-1} aria-modal={sheet || undefined} aria-label={label}
       aria-description={sections ? subtitle : undefined}
       aria-hidden={!sheet && Boolean(section) || undefined} inert={!sheet && Boolean(section)}
       data-sheet={sheet || undefined} data-line-options={sections ? true : undefined}
@@ -197,16 +214,16 @@ export function BoardActionMenu({ anchor, label, subtitle, positionKey, onClose,
         {sheet && <strong>{label}</strong>}
         {subtitle && <span>{subtitle}</span>}
       </div>}
-      {sheet ? <div role="menu" aria-label={section?.name ?? label} className="teams-sheet-menu">
+      {sheet ? <div role="menu" tabIndex={-1} aria-label={section?.name ?? label} className="teams-sheet-menu">
         {section ? <><div className="teams-line-sheet-heading">
           <button role="menuitem" type="button" aria-label="Back" onClick={goBack}>‹</button>
           <strong>{section.name}</strong>
         </div>{section.content}</> : rootItems}
       </div> : rootItems}
       {sheet && !sections && <button type="button" className="teams-menu-close" onClick={() => dismiss(true)}>Close</button>}
-    </div>
+    </MenuSurface>
     {!sheet && section && <div ref={submenu} className="teams-object-menu teams-line-submenu" data-compact
-      data-section-name={section.name} role="menu" aria-label={section.name} style={submenuPosition}
+      data-section-name={section.name} role="menu" tabIndex={-1} aria-label={section.name} style={submenuPosition}
       onKeyDown={onKeyDown}>{section.content}</div>}
   </div>, document.querySelector("main") ?? document.body);
 }
@@ -218,10 +235,8 @@ export function LineChoice<T extends string | number>({ title, values, value, na
   name: (value: T) => string;
   sample: (value: T) => React.ReactNode;
   onChange: (value: T) => void;
-  disabled?: boolean | undefined;
-  list?: boolean | undefined;
-}) {
-  return <div role="group" aria-label={title} data-choice-row={!list || undefined}
+} & Partial<{ disabled: boolean | undefined; list: boolean | undefined }>) {
+  return <fieldset aria-label={title} data-choice-row={!list || undefined}
     className={list ? "teams-line-choice-list" : "teams-line-choice-row"}>
     {!list && <span aria-hidden="true">{title}</span>}
     {values.map((choice) => <button type="button" role="menuitemradio" aria-label={name(choice)} key={choice}
@@ -229,5 +244,5 @@ export function LineChoice<T extends string | number>({ title, values, value, na
       onClick={() => { if (!disabled && choice !== value) onChange(choice); }}>
       {sample(choice)}{value === choice && <i aria-hidden="true">✓</i>}
     </button>)}
-  </div>;
+  </fieldset>;
 }

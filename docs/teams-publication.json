@@ -243,7 +243,7 @@
     {
       "path": "docs/testing.md",
       "deployed_sha256": "e6ff9bd3163a728353d75e8cdba6cbc7609735ecee70eb2fbced0e8c60024ffa",
-      "public_sha256": "6ce7527173da00b7e6cf8997974fa3f891505192b0412cf30f64b77ff53dd985",
+      "public_sha256": "386fc569d82cf08bf8d888935e2734fcd9f1c66420f90a4281a4828285ff0eaa",
       "status": "public-packaging-delta",
       "reason": "Public-safe documentation, licensing or memory-only test observer"
     },
@@ -495,9 +495,9 @@
     {
       "path": "src/access-control/delivery-recovery.ts",
       "deployed_sha256": "90c5d17087b424a7660de478f22b961aebea01ebf2840410fbd248b12dee92a6",
-      "public_sha256": "90c5d17087b424a7660de478f22b961aebea01ebf2840410fbd248b12dee92a6",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "212d0892363586074b3b0c71671036b1329a95bb54fe13c1db722da1dc0a8588",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/access-control/email-delivery.ts",
@@ -551,23 +551,23 @@
     {
       "path": "src/board-content/connector-appearance.ts",
       "deployed_sha256": "4c9e2728c60c6aa093caaf559eaf1fd28943d35d363b17166fec3d0f5caffb38",
-      "public_sha256": "4c9e2728c60c6aa093caaf559eaf1fd28943d35d363b17166fec3d0f5caffb38",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "b60aee07b1710a95470248a251c138fa50ccbb5c84e968516e9fa4bf432b91d8",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/board-content/connector-crossings.ts",
       "deployed_sha256": "c5d13f48501c1c7af970c74d901b6a7834fb2996d53c913eb5dbe357cec2064e",
-      "public_sha256": "c5d13f48501c1c7af970c74d901b6a7834fb2996d53c913eb5dbe357cec2064e",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "422dcb1fe07bc7c87f05e02a924d6d46cbeaf73d13bb88800171d49575061d32",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/board-content/connector-geometry.ts",
       "deployed_sha256": "6b7f294dea734434f07de3e6388c7f0fd6f3af9f0c7a7444ef210ef057f5a4fa",
-      "public_sha256": "6b7f294dea734434f07de3e6388c7f0fd6f3af9f0c7a7444ef210ef057f5a4fa",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "417bba3dbbce21127a0c5be2f73f61dbd7f3d309287f7a12a78be252d9bb9453",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/board-content/connector-head.ts",
@@ -600,23 +600,23 @@
     {
       "path": "src/board-content/text-layout-v1.ts",
       "deployed_sha256": "575a90539d5d8b596f60242c1072d64d7364a978e9033704d6f1b3ac6265f23b",
-      "public_sha256": "575a90539d5d8b596f60242c1072d64d7364a978e9033704d6f1b3ac6265f23b",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "3a1114f179e4d50563bd8d039a1ed083cb9a36113312581b7d7d14418f652e16",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/collaboration/canvas-group-copies.ts",
       "deployed_sha256": "aceccdbde94498ca61bc65126c1c9d44aaa4938305dfd523826cf81965815e97",
-      "public_sha256": "aceccdbde94498ca61bc65126c1c9d44aaa4938305dfd523826cf81965815e97",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "c2ebe64d40084e3114301139862514a9003716464e7dd0726e077e0b0aebff7f",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/collaboration/canvas-mutation-repository.ts",
       "deployed_sha256": "cb34db0ca6bf69174ee906ce1b404d06a4275169a7f507253be0117f8e8e24de",
-      "public_sha256": "cb34db0ca6bf69174ee906ce1b404d06a4275169a7f507253be0117f8e8e24de",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "7c2a794c921ee8fd594d6d82e38f39c512c04f64204034e9d1f15187e54e996f",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/collaboration/canvas-sticky-state.ts",
@@ -656,23 +656,23 @@
     {
       "path": "src/collaboration/teams-protocol.ts",
       "deployed_sha256": "d53aaaed80e33c4dbf284156d4bbbbdf041b108674c75970d022fc14c1fce0fc",
-      "public_sha256": "d53aaaed80e33c4dbf284156d4bbbbdf041b108674c75970d022fc14c1fce0fc",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "96c71126f192ee0cb303f6ea4e04ae4cd7d721f3679b41f27e3346232a58fa1c",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/collaboration/undo-plan.ts",
       "deployed_sha256": "ded56333d8615437af24bee2afc7f42aa45cebc0e303689b53d94f299085f0ab",
-      "public_sha256": "ded56333d8615437af24bee2afc7f42aa45cebc0e303689b53d94f299085f0ab",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "43c7155c23074dde310cdcea23da0edef50b503522fe1e3706eb6f777f59fd20",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/app.ts",
       "deployed_sha256": "7288f97fe899844b9e14bff2c0c062843d7fb4c770bec09b17bfbb820c1ed975",
-      "public_sha256": "7288f97fe899844b9e14bff2c0c062843d7fb4c770bec09b17bfbb820c1ed975",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "d0ce7e395d79b9b5b47a495532d4e3358db558eac60f59870e804cc615bc9acc",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/index.ts",
@@ -698,37 +698,37 @@
     {
       "path": "src/server/runtime-config.ts",
       "deployed_sha256": "de5d5eaeabc3ad2d75ad28294e2a76fac537d7bf7074d898355435340d64b40c",
-      "public_sha256": "de5d5eaeabc3ad2d75ad28294e2a76fac537d7bf7074d898355435340d64b40c",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "42f39cff94b76500990b794c9f7f127fd3cfdeb84cf481f5a9bb38e535ea3015",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/teams-board-command.ts",
       "deployed_sha256": "42d6b271fe937492483d56f4404b9164e826017949d8625b1a75848a433bd9ee",
-      "public_sha256": "42d6b271fe937492483d56f4404b9164e826017949d8625b1a75848a433bd9ee",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "3851516e7a3e53f9885fa3f7ff186d95425a7e3957433376e648d3d68b99d6ff",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/teams-board-state.ts",
       "deployed_sha256": "5c326a516d1397da1fc83322ad0fe10dee4e9736514b6a6845b6bc1cacc12113",
-      "public_sha256": "5c326a516d1397da1fc83322ad0fe10dee4e9736514b6a6845b6bc1cacc12113",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "23cbefcd901e6f239f460b397ac7a8247c56ac00aad5395c1bb5e1638efce6a2",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/teams-position-authority.ts",
       "deployed_sha256": "0decf942099ca820aee7010c2ba46356cd5bcfcd845fe425f3b65c2713181d30",
-      "public_sha256": "0decf942099ca820aee7010c2ba46356cd5bcfcd845fe425f3b65c2713181d30",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "ad4b5957ebcb20424a5f73a3fa4bd45fcb03600e03e497f36e28a80b8816c140",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/server/teams-tab-lease.ts",
       "deployed_sha256": "1e66e880546545ce2d34a717d3872595ddf1b26a33ad680f1e3d4eacc5b400e6",
-      "public_sha256": "1e66e880546545ce2d34a717d3872595ddf1b26a33ad680f1e3d4eacc5b400e6",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "a3c1b8fc4ec784d7a9527abc7a850d6abd14bababd8558a96dcd357579d2c204",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/shared/result-evidence.ts",
@@ -747,9 +747,9 @@
     {
       "path": "src/web/board-tool-icon.tsx",
       "deployed_sha256": "84a6c834b0ebdba318ce568ebcbb0ae37d344290476273c9b554f40fddc605a3",
-      "public_sha256": "84a6c834b0ebdba318ce568ebcbb0ae37d344290476273c9b554f40fddc605a3",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "5066dfdb93a52dba431fd48362fcaf9061e2c2993aaf096b7009325e22f8ba8c",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/canvas-selection-keyboard.ts",
@@ -775,9 +775,9 @@
     {
       "path": "src/web/legacy-text-lease.ts",
       "deployed_sha256": "54d78087f259ec473fb1630388b6acb0e6abf9ea7a889695fc5ec9751a3a811c",
-      "public_sha256": "54d78087f259ec473fb1630388b6acb0e6abf9ea7a889695fc5ec9751a3a811c",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "c698f968e9e0143551c8b2259c2d285f4b6bf8d55706015fb9c916520623b4c9",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/lucide-LICENSE.txt",
@@ -789,9 +789,9 @@
     {
       "path": "src/web/main.tsx",
       "deployed_sha256": "8ec7ca73310f2dc649a18cd1f95d1bd870d1df2202634f59f8fe3e7a7940ff38",
-      "public_sha256": "8ec7ca73310f2dc649a18cd1f95d1bd870d1df2202634f59f8fe3e7a7940ff38",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "95e2aa3e76633fe7beaf77dcb0aa8112c657552482bed336e09502ffd9596448",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/navigation-policy.ts",
@@ -817,9 +817,9 @@
     {
       "path": "src/web/style.css",
       "deployed_sha256": "1be3b4f708d19bde6b5b978ebc28cf37c418ce77db0a3f12ef6caf4f17811993",
-      "public_sha256": "1be3b4f708d19bde6b5b978ebc28cf37c418ce77db0a3f12ef6caf4f17811993",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "ac580d6fba64623175565e7954c1c847bfb330bd929468f05527d0e2a6f2c411",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/team-access-panel.tsx",
@@ -831,23 +831,23 @@
     {
       "path": "src/web/teams-board-menu.tsx",
       "deployed_sha256": "926b5fb60db154bfbc3145a28d5897ac78e230808f7988de0254ef431275447d",
-      "public_sha256": "926b5fb60db154bfbc3145a28d5897ac78e230808f7988de0254ef431275447d",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "bbc81b4c2613ef525945282b1d38cca44d988682e8d61fd7453082e0923bebdf",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/teams-canvas.tsx",
       "deployed_sha256": "1a3c5ffee69b7baf6c14f92096fe87a03635913dcbfe4fea90b76c60b70cf65a",
-      "public_sha256": "1a3c5ffee69b7baf6c14f92096fe87a03635913dcbfe4fea90b76c60b70cf65a",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "bd43572b3c7bde9cdabd3662fdc3f3fd49477f0ad1fd4e0a1cd223e362399fd0",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/teams-session.ts",
       "deployed_sha256": "3b9fd256bd0712c79566ec4fc90f280f1c6d6f840e7aee6b800eeb6efdfa1a15",
-      "public_sha256": "3b9fd256bd0712c79566ec4fc90f280f1c6d6f840e7aee6b800eeb6efdfa1a15",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "e014bf19e79ed1b8d92b15538f4bd6ac6d22bec033802817e55335c9ca1cbcf7",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/teams-sticky-fit.tsx",
@@ -859,23 +859,23 @@
     {
       "path": "src/web/teams-transport.tsx",
       "deployed_sha256": "bbf7847694747bb02603b10b3b03e39bd54deceab5cb4d5a9d62ceee3912b66a",
-      "public_sha256": "bbf7847694747bb02603b10b3b03e39bd54deceab5cb4d5a9d62ceee3912b66a",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "0bee913a1bed849c7296d40b949c70ed6fa3f3dcf171fc5b632e144d7cc80baf",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/web/text-layout-v1-entry.ts",
       "deployed_sha256": "93a681ff1bf5a23855e6910075361e6bb1c8c4f1a0962ae082cb29a4f3b58b03",
-      "public_sha256": "93a681ff1bf5a23855e6910075361e6bb1c8c4f1a0962ae082cb29a4f3b58b03",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "747f75b60a6a25ee23c8f9e16c2d10d6292305005a7649e46f40fed1f5b6760a",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/writer-authority/postgres-writer-authority.ts",
       "deployed_sha256": "eb70c5bc4fa2b98754783b3f06ea048a4a4b319b564e0e95b06872b1b27cd590",
-      "public_sha256": "eb70c5bc4fa2b98754783b3f06ea048a4a4b319b564e0e95b06872b1b27cd590",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "5a912ade2a414f8849f526651071024e580356157be7a8b4fc8c90d63a62fd8b",
+      "status": "quality-cleanup-delta",
+      "reason": "Separately owner-approved application-quality refactor; public source differs from the deployed snapshot."
     },
     {
       "path": "src/writer-authority/writer-authority.ts",
@@ -1356,9 +1356,9 @@
     {
       "path": "tests/unit/u2/teams-transport.test.tsx",
       "deployed_sha256": "892dfefad335064bd947864a4471b2e17b1c4f8d2fa6c8d1eb87598c2d586141",
-      "public_sha256": "892dfefad335064bd947864a4471b2e17b1c4f8d2fa6c8d1eb87598c2d586141",
-      "status": "identical",
-      "reason": "Accepted deployed bytes"
+      "public_sha256": "7ae8d105f4432f894fee5a3502052eca0606c081490aeb7e1985ae8c5e5ca133",
+      "status": "quality-cleanup-delta",
+      "reason": "Owner-approved characterization or quality-test delta; not inherited native qualification."
     },
     {
       "path": "tests/unit/u2/text-layout-v1.test.ts",
@@ -1412,19 +1412,289 @@
   ],
   "public_only_additions": [
     {
+      "path": "docs/teams-publication.md",
+      "public_sha256": "18727e7eb3557006d13d172fa2e36f2ab08177b032316a87e48480eec2863ef3",
+      "reason": "Public source/verification boundaries and packaging deltas."
+    },
+    {
+      "path": "src/web/transport-quality-helpers.ts",
+      "public_sha256": "cf6208a763f2e49a78fe8267388ac57a238e1b34749770d0ad7060dafa3f600a",
+      "reason": "New typed transport implementation helpers for the separately approved cleanup; not part of deployed source."
+    },
+    {
       "path": "tests/licensing-assets.test.ts",
       "public_sha256": "505a591e9ec6a25634d7355ba362184743598d34fa956b429917d38b8e55ad57",
       "reason": "Focused actual-build notice packaging regression (RED absent artifact, GREEN exact bytes/hash); asserts existing Docker runtime dist copy."
     },
     {
-      "path": "docs/teams-publication.md",
-      "public_sha256": "dba984555d6e25edf68267d26ed598870cd11b13f18164447c24bc3c669b7e5a",
-      "reason": "Public source/verification boundaries and packaging deltas."
-    },
-    {
       "path": "tests/unit/u1/phase-probe.test.ts",
       "public_sha256": "000e674553fbf4cd54245fa2827529ab7c1fef0add1dd8216074b9d7618c7874",
       "reason": "Portable memory-only observer regression."
+    },
+    {
+      "path": "tests/unit/u1/pr5-route-security-failures.coverage.test.ts",
+      "public_sha256": "532ca8a1d968b6d0f5d719f8235d4fdec29692391412b5beb3edb5a5507fadee",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u1/pr5-route-security-fixture.ts",
+      "public_sha256": "7c8f4051752e1a69d18680a361202f677c80ee5b2ea4af7e7310787948b5e1ab",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u1/server-app-quality-promises.test.ts",
+      "public_sha256": "c55b80fd7837888dc1fb364b7742d9ab357dbf811e79ac830014fa98a20b6076",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u1/server-runtime-quality-boundaries.test.ts",
+      "public_sha256": "a4e003a38918b66259ff796aed8c11c951391db9acc4e1f6a082702d74aa011d",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/canvas-quality-characterization.test.tsx",
+      "public_sha256": "b2acd88eab458218b2081b6af51bf99247762e749bf4460b46e79b7704da88fb",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/domain-refactor-characterization.test.ts",
+      "public_sha256": "13aa2d25fa5a5736fc208880124a2f74452cf1b6d24de2095444457fe3a68954",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/domain-refactor-probes.ts",
+      "public_sha256": "2039d78520d9f9c2a2ad9adb27a88785397c3d7477d3d8f5bbfe084cee2f02f7",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/domain-transaction-characterization.test.ts",
+      "public_sha256": "7bf559df01e9dc09d1d0574ca05457574b5b6bc40c9a4c898482afd87846ae2d",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/other15-boundaries.test.ts",
+      "public_sha256": "7db117340fc5e1278b0d284cc39dc678479e6183fb78ca247d5f7d9fdccfa725",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/other15-source-probes.ts",
+      "public_sha256": "4882a189e5b34146e1b2224ed0135b648eebe99812217db04768a091beaa7ebe",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/other15-transaction-settlement.test.ts",
+      "public_sha256": "9d8086e6014e4ecb676f8a7466d05e13ca84cf5e21d17165e1346f33f422eec1",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/pr5-command-actions.coverage.test.ts",
+      "public_sha256": "3e24c8ac2286c5749ea8b1538417b38101ccb0dd499b70e700b438d452235c5c",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/pr5-command-fixture.ts",
+      "public_sha256": "592bed8d2d155a023bb8a5920e334082a25594beb501770344a4609772dca5e8",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/pr5-command-history.coverage.test.ts",
+      "public_sha256": "e11030e4b4602e2dc5d41d625572bb2028865ff3f104999a3024443d9911e496",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/pr5-teams-read-lease-failures.coverage.test.ts",
+      "public_sha256": "5a02198eab55c3bd8c63004a08bceba396a12b666124b0c2e082858f5c3a9b78",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/pr5-transport-disposal-regression.test.tsx",
+      "public_sha256": "13ad6aa5c591038d6299273e92e1691944ac0d81b04e5d4ec35becc8c41919ae",
+      "reason": "Portable lifecycle regression covering actual transport owner cancellation and live-start resource retirement; no private proof or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/server-command-quality-authorities.test.ts",
+      "public_sha256": "6a7d8e07175826efa7c58f0265bdbd7c980bfe2e6f94cf5e41b0b3fcc413f177",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/server-command-quality-order.test.ts",
+      "public_sha256": "f21fc9ddd15edef21e45dee2b6d6979e6689ca7fa7eb00e7f5834bdbe871a9ef",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/shell-layout-entry-characterization.test.ts",
+      "public_sha256": "c893f344c1f1325f1cc38ebe66370e20d9131e19ee2e8d4c0117d3a700cf69dc",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/shell-menu-characterization.test.tsx",
+      "public_sha256": "2897e5e2d8e65be997ed0e3d2298e386a5321fc4f6e3d69a6128203bb5b42b0e",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/shell-save-dom-characterization.test.tsx",
+      "public_sha256": "78f27fc1447ae419425087047ebb14e3fc3aa53655654ad4b42188b95ae91d95",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/transport-optional-contract.test.ts",
+      "public_sha256": "87271940ac8aa49250c025e90c0d9e9c7f08ed2b65fae20838b8c51aa7c847bb",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/transport-quality-helpers.test.ts",
+      "public_sha256": "99de5ac3b97de83108193011a7a4c56093a682a01ce1da95be9178eeb106a8cc",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
+    },
+    {
+      "path": "tests/unit/u2/transport-renewal-characterization.test.ts",
+      "public_sha256": "47f2e400153737b841162a9a965410db06c3e27385af482c7fdf9842aaa2fab1",
+      "reason": "New owner-approved characterization, real-handler/executor boundary, or test-support coverage source; no private proofs or runtime credentials."
     }
-  ]
+  ],
+  "other_inherited_public_files": [
+    {
+      "path": ".env.example",
+      "public_sha256": "4c06d3dd5cf3831b00e2f23efa1223949a184100a2efda47e69970faf0ccb892",
+      "public_base_sha256": "4c06d3dd5cf3831b00e2f23efa1223949a184100a2efda47e69970faf0ccb892",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": ".github/workflows/pr-quality.yml",
+      "public_sha256": "b730a25e8c84b52aaf070165c48230aea8b04ad1aff6acb2c2ae64c5fa63da37",
+      "public_base_sha256": "b730a25e8c84b52aaf070165c48230aea8b04ad1aff6acb2c2ae64c5fa63da37",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": ".github/workflows/sonarqube-scan.yml",
+      "public_sha256": "35091a99d2e582c8f9a57998536dff05d437db102a97b292d7b7445372ee8d97",
+      "public_base_sha256": "35091a99d2e582c8f9a57998536dff05d437db102a97b292d7b7445372ee8d97",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": ".gitignore",
+      "public_sha256": "1e5f0c1f561f381dfd44ec3b221788cee33dd657e1d632428c27aaa6ac4bf78e",
+      "public_base_sha256": "a53c246941a6d110373ca0280a6654c69134028fed24ad5f80d5df87c726aeb8",
+      "status": "inherited-publication-delta",
+      "reason": "Pre-existing public publication safety/tooling delta; unchanged from the packaging-only predecessor commit."
+    },
+    {
+      "path": "LICENSE",
+      "public_sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef",
+      "public_base_sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "NOTICE",
+      "public_sha256": "6b8918565d2f5021ccaf33abdd4024166fdbace1869a548577e805d28c617ef8",
+      "public_base_sha256": "6b8918565d2f5021ccaf33abdd4024166fdbace1869a548577e805d28c617ef8",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "docs/reviews/canvas-accessibility-review.json",
+      "public_sha256": "e15c7709d8c43ac530b37b4aafb2fa3f3fad3270775bef5ed36904d18d4df588",
+      "public_base_sha256": "e15c7709d8c43ac530b37b4aafb2fa3f3fad3270775bef5ed36904d18d4df588",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tests/licensing.test.ts",
+      "public_sha256": "7b7c01dd7b673e55512a5b9c7d19cd6e8c67453a17ff984ccb5d4ae8c8b9a5b6",
+      "public_base_sha256": "7b7c01dd7b673e55512a5b9c7d19cd6e8c67453a17ff984ccb5d4ae8c8b9a5b6",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/.dockerignore",
+      "public_sha256": "a97d5e7c816cd04e9d4bcb80271f02e29cd61800470242a85858c98014d3b3e4",
+      "public_base_sha256": "a97d5e7c816cd04e9d4bcb80271f02e29cd61800470242a85858c98014d3b3e4",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/.gitignore",
+      "public_sha256": "862263fa1f46c20f0d1e4dac5ffcc75abd55c08211b2c3864c5f8764b9d87793",
+      "public_base_sha256": "862263fa1f46c20f0d1e4dac5ffcc75abd55c08211b2c3864c5f8764b9d87793",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/Dockerfile",
+      "public_sha256": "76e984838a58ab25702ddee1d8c5294d2b57a77d5c62f81ae17935460dad3e1e",
+      "public_base_sha256": "76e984838a58ab25702ddee1d8c5294d2b57a77d5c62f81ae17935460dad3e1e",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/OPERATIONS.md",
+      "public_sha256": "7417c039b54f161ddc366841223cf77330584865b6eeff9c3dd995659503965f",
+      "public_base_sha256": "7417c039b54f161ddc366841223cf77330584865b6eeff9c3dd995659503965f",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/actions_scan.py",
+      "public_sha256": "5a93a765a5f658b9e1c22691bbd2241192b23ca1e2f8c62f02972d9940d24882",
+      "public_base_sha256": "5a93a765a5f658b9e1c22691bbd2241192b23ca1e2f8c62f02972d9940d24882",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/gate.py",
+      "public_sha256": "f029eb74e542b63b556710c3f6a08715efe76f4367526159f30438f920ac2fde",
+      "public_base_sha256": "f029eb74e542b63b556710c3f6a08715efe76f4367526159f30438f920ac2fde",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/scanner.mjs",
+      "public_sha256": "8c18dc4b866d4009e15bf08ba0ed0c6032dbb2b30accb3acbd2ff0158dca0db6",
+      "public_base_sha256": "8c18dc4b866d4009e15bf08ba0ed0c6032dbb2b30accb3acbd2ff0158dca0db6",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/test_gate.py",
+      "public_sha256": "4940f913559875ba66428c98615f1842bd8cd1c45406f6a38bf9c3bdfbfee332",
+      "public_base_sha256": "4940f913559875ba66428c98615f1842bd8cd1c45406f6a38bf9c3bdfbfee332",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    },
+    {
+      "path": "tools/pr_gate/test_stable_sonar.py",
+      "public_sha256": "03861a7955722a18feeb8d1f6b3bcfae1e4be49c415b23da92b385043dd89dcb",
+      "public_base_sha256": "03861a7955722a18feeb8d1f6b3bcfae1e4be49c415b23da92b385043dd89dcb",
+      "status": "retained-public-base",
+      "reason": "Unchanged public-main file."
+    }
+  ],
+  "lineage": {
+    "published_deployed_source_commit": "c156abf1d5bdd8721e48c0945bc88c0e06d8e325",
+    "packaging_only_predecessor": "1ec570ac1bc99d85222af67a0b6dc8720590822c",
+    "cleanup_scope": "Separate owner-approved application-source and test cleanup; no byte-parity claim for changed source.",
+    "native_qualification_inherited_for_cleanup": false,
+    "deployment_performed_by_cleanup": false,
+    "quality_gate_waivers_authorized": false
+  },
+  "inventory_self_reference": {
+    "path": "docs/teams-publication.json",
+    "reason": "Self-describing generated inventory; does not embed its own hash."
+  },
+  "counts": {
+    "accepted_snapshot_rows": 201,
+    "by_snapshot_status": {
+      "public-packaging-delta": 9,
+      "identical": 160,
+      "quality-cleanup-delta": 26,
+      "omitted": 6
+    },
+    "public_only_additions": 28,
+    "other_inherited_public_files": 17,
+    "enumerated_public_tracked_files_including_inventory": 241
+  }
 }

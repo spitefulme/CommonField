@@ -38,7 +38,7 @@ export function planConnectorAppearance(
     const value: unknown = (changes as Record<string, unknown>)[field];
     const head = expected[field];
     if (!validValue(field, value) || !Object.hasOwn(expected, field) ||
-        !head || !head.head || typeof head.revision !== "bigint" || head.revision < 1n)
+        !head?.head || typeof head.revision !== "bigint" || head.revision < 1n)
       return null;
     writes.push({ field, before: current[field], after: value, expected: { ...head } });
   }

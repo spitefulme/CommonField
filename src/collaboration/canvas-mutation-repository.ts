@@ -48,7 +48,7 @@ type PositionState = { id: string; x: number; y: number; revision: string; logic
 const digestVersion = 1;
 const operationKind = "transform-selection";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const revisionPattern = /^(?:0|[1-9][0-9]{0,18})$/;
+const revisionPattern = /^(?:0|[1-9]\d{0,18})$/;
 
 function validCoordinate(value: number) {
   return Math.abs(value) <= 1_000_000 && Number.isInteger(value * 4);
@@ -88,6 +88,37 @@ function databaseCode(error: unknown) {
     : undefined;
 }
 
+async function replayPositionReceipt<C extends Connection>(db: C, authority: PositionMutationAuthority<C>, prior: Receipt, digest: Buffer): Promise<Result> {
+      if (!(await authority.checkAuthority(db)) ||
+          prior.actor_id !== authority.actorId || prior.team_id !== authority.teamId ||
+          prior.board_id !== authority.boardId)
+        return { status: "denied" };
+      if (prior.operation_kind !== operationKind || prior.digest_version !== digestVersion ||
+          prior.keyed_digest.length !== digest.length || !timingSafeEqual(prior.keyed_digest, digest))
+        return { status: "conflict" };
+      return {
+        status: "replayed", eventCursor: prior.event_cursor, boardRevision: prior.board_revision,
+      };
+}
+
+function positionHeadsMatch(writes: readonly PositionWrite[], before: ReadonlyMap<string, PositionState>) {
+  for (const write of writes) {
+    const state = before.get(write.stickyId);
+    if (state?.revision !== write.expectedRevision || state.logical_head !== write.expectedHead) return false;
+  }
+  return true;
+}
+
+async function settlePositionFailure(db: Connection, error: unknown, committing: boolean): Promise<Result> {
+  try {
+    await db.query("ROLLBACK");
+  } catch (rollbackError) {
+    throw new AggregateError([error, rollbackError], "canvas_transaction_settlement_unproved");
+  }
+  if (!committing && databaseCode(error) === "23514") return { status: "conflict" };
+  throw error;
+}
+
 // Requires an exclusively checked-out connection with no open transaction.
 // The caller owns connection disposal and must treat COMMIT errors as uncertain.
 export async function commitPositionGroup<C extends Connection>(
@@ -101,8 +132,11 @@ export async function commitPositionGroup<C extends Connection>(
   if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 30)
     throw new Error("canvas_history_retention_invalid");
 
-  const writes = command.writes.map((write) => ({ ...write }))
-    .sort((a, b) => a.stickyId < b.stickyId ? -1 : a.stickyId === b.stickyId ? 0 : 1);
+  const writes = command.writes.map((write) => ({ ...write }));
+  writes.sort((a, b) => {
+    if (a.stickyId < b.stickyId) return -1;
+    return a.stickyId === b.stickyId ? 0 : 1;
+  });
   const { operationId, expectedBoardRevision } = command;
   const digest = binding(authority, { operationId, expectedBoardRevision, writes }, writes);
   const scope = [authority.boardId, authority.teamId];
@@ -134,16 +168,7 @@ export async function commitPositionGroup<C extends Connection>(
        FROM public.canvas_operation_receipts WHERE operation_id=$1`, [operationId],
     )).rows[0];
     if (prior) {
-      if (!(await authority.checkAuthority(db)) ||
-          prior.actor_id !== authority.actorId || prior.team_id !== authority.teamId ||
-          prior.board_id !== authority.boardId)
-        return await finish({ status: "denied" });
-      if (prior.operation_kind !== operationKind || prior.digest_version !== digestVersion ||
-          prior.keyed_digest.length !== digest.length || !timingSafeEqual(prior.keyed_digest, digest))
-        return await finish({ status: "conflict" });
-      return await finish({
-        status: "replayed", eventCursor: prior.event_cursor, boardRevision: prior.board_revision,
-      });
+      return await finish(await replayPositionReceipt(db, authority, prior, digest));
     }
     if (admitted.boardRevision !== expectedBoardRevision)
       return await finish({ status: "conflict" });
@@ -156,11 +181,7 @@ export async function commitPositionGroup<C extends Connection>(
       [authority.boardId, targets],
     );
     const before = new Map(current.map((state) => [state.id, state]));
-    for (const write of writes) {
-      const state = before.get(write.stickyId);
-      if (state?.revision !== write.expectedRevision || state.logical_head !== write.expectedHead)
-        return await finish({ status: "conflict" });
-    }
+    if (!positionHeadsMatch(writes, before)) return await finish({ status: "conflict" });
 
     const action = randomUUID();
     for (const write of writes) {
@@ -218,12 +239,6 @@ export async function commitPositionGroup<C extends Connection>(
     await db.query("COMMIT");
     return { status: "committed", eventCursor, boardRevision: expectedBoardRevision };
   } catch (error) {
-    try {
-      await db.query("ROLLBACK");
-    } catch (rollbackError) {
-      throw new AggregateError([error, rollbackError], "canvas_transaction_settlement_unproved");
-    }
-    if (!committing && databaseCode(error) === "23514") return { status: "conflict" };
-    throw error;
+    return await settlePositionFailure(db, error, committing);
   }
 }

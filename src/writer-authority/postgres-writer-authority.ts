@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { randomUUID } from "node:crypto";
-const probeTimeout = Symbol("writer-probe-timeout");
+const probeTimeout = new Error("writer-probe-timeout");
 
 export type WriterLoss = "probe-timeout" | "probe-query-rejected" | "client-error";
 

@@ -88,7 +88,7 @@ export function readAuthorizedTeamsSnapshot(
 ) {
   return withBoardCut(db, origin, async (cut) => {
     const connectors = await readCanvasConnectors(db, origin.boardId);
-    if (connectors.some((connector) => connector === null)) return null;
+    if (connectors.includes(null)) return null;
     const text = await readCanvasText(db, origin.boardId, layout);
     if (!text) return null;
     const retained = await db.query(
@@ -147,7 +147,7 @@ export async function readCanvasText(
 }
 
 export function readAuthorizedBoardEvents(db: Connection, origin: TeamsBoardOrigin, afterCursor: string) {
-  if (!/^(0|[1-9][0-9]{0,18})$/.test(afterCursor)) return Promise.resolve(null);
+  if (!/^(0|[1-9]\d{0,18})$/.test(afterCursor)) return Promise.resolve(null);
   return withBoardCut(db, origin, (cut) => readEventRange(db, origin.boardId, afterCursor, cut.canvas_event_cursor));
 }
 

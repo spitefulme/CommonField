@@ -1,19 +1,21 @@
 import type { Client, PoolClient } from "pg";
-import type { ConnectorGeometry } from "../board-content/connector-geometry.js";
+import type { ConnectorGeometry, ConnectorSceneOrder } from "../board-content/connector-geometry.js";
 type Db = Client | PoolClient;
 type Geometry = { id: string; x: number; y: number; width: number; height: number; text: string };
 type EndpointKind = "sticky" | "text" | "free";
 type Link = Omit<ConnectorGeometry, "boardId"> & { startKind: EndpointKind; endKind: EndpointKind;
-  look: Record<string, unknown>; route: string; bends: { x: number; y: number }[]; zOrderKey: string; sceneRank?: string | undefined; strictRoute?: true };
+  look: Record<string, unknown>; route: string; bends: { x: number; y: number }[]; zOrderKey: string; strictRoute?: true } & ConnectorSceneOrder;
 export type CopyMember = (Geometry & ({ kind: "sticky"; colour: string } | { kind: "text" })) |
   (Link & { kind: "connector" });
 export type CopyGroup = { head: string; members: CopyMember[]; originalHeads?: Record<string, Record<string, string>> };
 export type RetainedVersion = {
   object_id: string; kind: CopyMember["kind"]; revision: string; field_revisions: Record<string, string>;
 };
-export const copyFields = (kind: CopyMember["kind"]) => kind === "connector" ?
-  ["endpoints", "route", "bends", "width", "style", "startTip", "endTip", "lineJumps", "zOrderKey", "lifecycle"] :
-  kind === "sticky" ? ["position", "size", "text", "colour", "lifecycle"] : ["position", "size", "text", "lifecycle"];
+export function copyFields(kind: CopyMember["kind"]) {
+  if (kind === "connector")
+    return ["endpoints", "route", "bends", "width", "style", "startTip", "endTip", "lineJumps", "zOrderKey", "lifecycle"];
+  return kind === "sticky" ? ["position", "size", "text", "colour", "lifecycle"] : ["position", "size", "text", "lifecycle"];
+}
 
 const surfaces = { sticky: "stickies", text: "canvas_text_objects", connector: "canvas_connectors" } as const;
 
@@ -36,12 +38,7 @@ export async function reservedForLegacySticky(db: Db, boardId: string, id: strin
   return Boolean(result.rowCount);
 }
 
-export async function insertGroupCopies(
-  db: Db, boardId: string, group: CopyGroup, retained = new Map<string, RetainedVersion>(),
-) {
-  for (const item of group.members) {
-    const tombstone = retained.get(item.id);
-    const version = tombstone ? (BigInt(tombstone.revision) + 1n).toString() : "1";
+async function insertCopyMember(db: Db, boardId: string, item: CopyMember, version: string) {
     if (item.kind === "sticky") {
       await db.query(
         "INSERT INTO public.stickies(id,board_id,text,version,x,y,width_q,height_q,color) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -61,6 +58,9 @@ export async function insertGroupCopies(
           item.look, item.route, JSON.stringify(item.bends), item.zOrderKey, version, item.sceneRank && item.sceneRank !== "0" ? item.sceneRank : null],
       );
     }
+}
+
+async function insertCopyHeads(db: Db, boardId: string, group: CopyGroup, item: CopyMember, tombstone: RetainedVersion | undefined) {
     const original = group.originalHeads?.[item.id];
     for (const field of original ? Object.keys(original) : copyFields(item.kind)) {
       const prior = tombstone?.field_revisions[field];
@@ -70,6 +70,16 @@ export async function insertGroupCopies(
         [boardId, item.kind, item.id, field, revision, original?.[field] ?? group.head],
       );
     }
+}
+
+export async function insertGroupCopies(
+  db: Db, boardId: string, group: CopyGroup, retained = new Map<string, RetainedVersion>(),
+) {
+  for (const item of group.members) {
+    const tombstone = retained.get(item.id);
+    const version = tombstone ? (BigInt(tombstone.revision) + 1n).toString() : "1";
+    await insertCopyMember(db, boardId, item, version);
+    await insertCopyHeads(db, boardId, group, item, tombstone);
   }
   if (retained.size) await db.query("DELETE FROM public.canvas_retained_group_ids WHERE board_id=$1 AND creation_id=$2",
     [boardId, group.head]);

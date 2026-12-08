@@ -50,7 +50,7 @@ export type TeamsOriginDenial = "request_protection_failed" | "writer_ownership_
 
 export async function checkTeamsOrigin(client: Connection, origin: TeamsBoardOrigin, renewSession = false): Promise<{ boardRevision: string } | { denied: TeamsOriginDenial }> {
   const { actorId, teamId, boardId, writerNonce, isOriginCurrent, sessionDigest } = origin;
-  if (!/^[1-9][0-9]*$/.test(origin.writerGeneration) || !writerNonce ||
+  if (!/^[1-9]\d*$/.test(origin.writerGeneration) || !writerNonce ||
       sessionDigest.length !== 32) return { denied: "request_protection_failed" };
   const generation = BigInt(origin.writerGeneration);
   if (!(await lockWriterGeneration(client, generation, writerNonce))) return { denied: "writer_ownership_lost" };

@@ -8,6 +8,8 @@ import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import argon2 from "argon2";
 import type { Pool, PoolClient } from "pg";
+import type WebSocket from "ws";
+import type { RawData } from "ws";
 import { lockWriterGeneration, type TeamsOriginDenial } from "./teams-position-authority.js";
 import { notifyAuthorizedBoardCut, readAuthorizedTeamsReceipt, readAuthorizedTeamsSnapshot, readRecentDeletionMarkers } from "./teams-board-state.js";
 import { canPersistOrderedStickyPosition, executeTeamsBoardCommand, teamsCommand } from "./teams-board-command.js";
@@ -36,8 +38,7 @@ import {
 } from "../access-control/delivery-policy.js";
 import { buildInvitationUrl } from "../access-control/invitation-url.js";
 import type { StructuredLogger } from "../shared/structured-logger.js";
-import type { readinessResponse } from "./runtime-config.js";
-import { validateBootstrapOperatorRecord, normalizeBootstrapTeamName, type BootstrapOperatorRecord } from "./runtime-config.js";
+import { validateBootstrapOperatorRecord, normalizeBootstrapTeamName, type BootstrapOperatorRecord, type readinessResponse } from "./runtime-config.js";
 import {
   GenerationDeliveryRegistry,
   type GenerationSubscription,
@@ -58,7 +59,7 @@ const legacyLeaseSchema = z.strictObject({
   tabProof: z.string().min(1).max(128),
   proof: z.strictObject({
     leaseId: z.uuid(), token: z.string().min(1).max(128),
-    connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/),
+    connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^[1-9]\d{0,18}$/),
   }),
 });
 const MUTATION = z.object({
@@ -93,6 +94,10 @@ const ACCEPT = z.object({
   displayName: z.string().min(1).max(100).optional(),
   password: z.string().optional(),
 });
+
+function isWriterOwnershipError(error: unknown) {
+  return error instanceof Error && "code" in error && error.code === "writer_ownership_lost";
+}
 
 function accessFailureStatus(code: string): 401 | 404 {
   return code === "authentication_required" ? 401 : 404;
@@ -194,6 +199,24 @@ type ManagedSocket = {
   send(data: string): void;
   close(code?: number, reason?: string): void;
 };
+function teamsSocketCloseCode(reason: string) {
+  switch (reason) {
+    case "session_invalid": return 4401;
+    case "board_not_found": return 1008;
+    case "request_protection_failed":
+    case "membership_revoked": return 4403;
+    default: return 1013;
+  }
+}
+
+// Match ws RawData's existing default string conversion, not a new frame codec.
+// In particular, ArrayBuffer stays non-JSON and Buffer[] stays comma-separated.
+function socketMessageText(data: RawData): string {
+  if (Buffer.isBuffer(data)) return data.toString("utf8");
+  if (Array.isArray(data)) return data.join(",");
+  return Object.prototype.toString.call(data);
+}
+
 export function createApp(
   pool: Pool,
   options: {
@@ -274,6 +297,10 @@ export function createApp(
     committed.add(client);
     if (!ownsPermit(permit)) throw ownershipFailure();
   }
+  async function rollbackUncommitted(client: PoolClient) {
+    if (!committed.has(client)) await client.query("ROLLBACK");
+  }
+
   app.addHook("onRequest", async (request) => {
     if (request.url.startsWith("/api/") && request.url.split("?")[0] !== "/api/ready")
       httpPermits.set(request, capturePermit());
@@ -311,29 +338,22 @@ export function createApp(
     return fenced;
   };
   const deliverySettlements = new Map<string, { invitationId: string; permit: Permit; recover: boolean }>();
-  if (options.isWriterReady) {
-    let timer: ReturnType<typeof setInterval>;
-    let sweep: Promise<void> | undefined;
-    app.addHook("onReady", async () => {
-      timer = setInterval(() => {
-        if (sweep || !options.isWriterReady?.()) return;
-        const permit = { generation: options.writerGeneration?.(), nonce: options.writerNonce?.() };
-        sweep = (async () => {
-          const client = await pool.connect();
-          let discard = false;
-          try {
-            if (!(await beginAuthorityTransaction(client, permit))) return;
-            await expireInvitations(client);
-            const reconciled: string[] = [];
-            for (const [attempt, pending] of deliverySettlements) {
-              if (!pending.recover) continue;
-              if (pending.permit.generation !== permit.generation || pending.permit.nonce !== permit.nonce) {
-                // The new writer's startup recovery owns older attempts.
-                deliverySettlements.delete(attempt);
-                continue;
-              }
-              await client.query(
-                `WITH changed AS (
+  async function sweepInvitations(permit: Permit) {
+    const client = await pool.connect();
+    let discard = false;
+    try {
+      if (!(await beginAuthorityTransaction(client, permit))) return;
+      await expireInvitations(client);
+      const reconciled: string[] = [];
+      for (const [attempt, pending] of deliverySettlements) {
+        if (!pending.recover) continue;
+        if (pending.permit.generation !== permit.generation || pending.permit.nonce !== permit.nonce) {
+          // The new writer's startup recovery owns older attempts.
+          deliverySettlements.delete(attempt);
+          continue;
+        }
+        await client.query(
+          `WITH changed AS (
                    UPDATE invitations SET delivery_status='uncertain'
                    WHERE id=$1 AND status='pending' AND delivery_status='queued' AND current_delivery_attempt_id=$2
                      AND EXISTS (SELECT 1 FROM invitation_delivery_attempts WHERE id=$2 AND invitation_id=$1 AND status='sending')
@@ -341,19 +361,28 @@ export function createApp(
                  )
                  UPDATE invitation_delivery_attempts a SET status='uncertain',outcome_code='completion_uncertain',completed_at=clock_timestamp()
                  FROM changed WHERE a.id=$2 AND a.invitation_id=changed.id AND a.status='sending'`,
-                [pending.invitationId, attempt],
-              );
-              reconciled.push(attempt);
-              if (reconciled.length === 8) break;
-            }
-            await commitOwned(client);
-            for (const attempt of reconciled) deliverySettlements.delete(attempt);
-          } catch {
-            if (!committed.has(client)) await client.query("ROLLBACK").catch(() => { discard = true; });
-          } finally {
-            client.release(discard);
-          }
-        })().catch(() => {}).finally(() => { sweep = undefined; });
+          [pending.invitationId, attempt],
+        );
+        reconciled.push(attempt);
+        if (reconciled.length === 8) break;
+      }
+      await commitOwned(client);
+      for (const attempt of reconciled) deliverySettlements.delete(attempt);
+    } catch {
+      if (!committed.has(client)) await client.query("ROLLBACK").catch(() => { discard = true; });
+    } finally {
+      client.release(discard);
+    }
+  }
+  if (options.isWriterReady) {
+    let timer: ReturnType<typeof setInterval>;
+    let sweep: Promise<void> | undefined;
+    app.addHook("onReady", async () => {
+      timer = setInterval(() => {
+        if (sweep !== undefined || !options.isWriterReady?.()) return;
+        const permit = capturePermit();
+        sweep = sweepInvitations(permit)
+          .catch(() => {}).finally(() => { sweep = undefined; });
       }, 30_000);
       timer.unref();
     });
@@ -467,6 +496,64 @@ export function createApp(
   };
   const auditLookup = (client: PoolClient, actor: string, team: string | null, outcome: "allowed" | "denied" | "throttled") =>
     client.query("INSERT INTO invitation_lookup_audit (actor_id,team_id,outcome) VALUES ($1,$2,$3)", [actor, team, outcome]);
+  async function readLookupDecision(client: PoolClient, auth: Auth, teamId: string) {
+    const { rows: [clock] } = await client.query<{ watermark_ms: string }>(
+      "SELECT watermark_ms FROM invitation_lookup_clock WHERE singleton=true FOR UPDATE",
+    );
+    if (!clock) throw new Error("invitation_lookup_clock_missing");
+    const { rows: [prior] } = await client.query<{ last_trusted_ms: string; charged_ms: string[] }>(
+      "SELECT last_trusted_ms,charged_ms FROM invitation_lookup_quota WHERE actor_id=$1 AND team_id=$2 FOR UPDATE",
+      [auth.userId, teamId],
+    );
+    const { rows: [time] } = await client.query<{ now_ms: string }>(
+      "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms",
+    );
+    const decision = decideLookupQuota({
+      eligible: true,
+      trustedNowMs: Number(time?.now_ms),
+      globalWatermarkMs: Number(clock.watermark_ms),
+      lastTrustedTimeMs: Number(prior?.last_trusted_ms ?? 0),
+      chargedAtMs: prior ? prior.charged_ms.map(Number) : [],
+    });
+    return decision;
+  }
+  async function chargeLookup(
+    client: PoolClient,
+    auth: Auth,
+    teamId: string,
+    decision: Extract<ReturnType<typeof decideLookupQuota>, { kind: "allowed" | "throttled" }>,
+  ) {
+    const state = decision.proposal;
+    await client.query("UPDATE invitation_lookup_clock SET watermark_ms=$1 WHERE singleton=true", [state.globalWatermarkMs]);
+    await client.query(
+      "INSERT INTO invitation_lookup_quota (actor_id,team_id,last_trusted_ms,charged_ms) VALUES ($1,$2,$3,$4) ON CONFLICT (actor_id,team_id) DO UPDATE SET last_trusted_ms=EXCLUDED.last_trusted_ms,charged_ms=EXCLUDED.charged_ms",
+      [auth.userId, teamId, state.lastTrustedTimeMs, state.chargedAtMs],
+    );
+    await auditLookup(client, auth.userId, teamId, decision.kind);
+  }
+  async function discloseChargedInvitations(client: PoolClient, auth: Auth, teamId: string, reply: FastifyReply, permit: Permit) {
+    // A completed charge survives a failed redisclosure. Lock and read again
+    // so revocation or expiration between the two transactions can deny it.
+    if (!(await beginAuthorityTransaction(client, permit))) {
+      reply.code(503).send({ code: "writer_ownership_lost" });
+      return null;
+    }
+    if (!(await lockLookupAdmin(client, auth, teamId))) {
+      await auditLookup(client, auth.userId, null, "denied");
+      await commitOwned(client);
+      reply.code(404).send({ code: "team_not_found" });
+      return null;
+    }
+    await expireInvitations(client, { teamId });
+    const fresh = await readInvitationInventory(client, teamId);
+    const response = fresh.rows.map((row) => invitationDto(row, true));
+    if (!(await commitActivity(client, auth, reply))) return null;
+    if (permit.generation !== options.writerGeneration?.() || permit.nonce !== options.writerNonce?.()) {
+      reply.code(503).send({ code: "writer_ownership_lost" });
+      return null;
+    }
+    return response;
+  }
   const lookupInvitations = async (auth: Auth, teamId: string, reply: FastifyReply, permit: Permit) => {
     reply.headers(lookupHeaders);
     const client = await pool.connect().catch(() => null);
@@ -489,63 +576,26 @@ export function createApp(
         if (!(await commitActivity(client, auth, reply))) return reply;
         return inventory.rows.map((row) => invitationDto(row, false));
       }
-      const { rows: [clock] } = await client.query<{ watermark_ms: string }>(
-        "SELECT watermark_ms FROM invitation_lookup_clock WHERE singleton=true FOR UPDATE",
-      );
-      if (!clock) throw new Error("invitation_lookup_clock_missing");
-      const { rows: [prior] } = await client.query<{ last_trusted_ms: string; charged_ms: string[] }>(
-        "SELECT last_trusted_ms,charged_ms FROM invitation_lookup_quota WHERE actor_id=$1 AND team_id=$2 FOR UPDATE",
-        [auth.userId, teamId],
-      );
-      const { rows: [time] } = await client.query<{ now_ms: string }>(
-        "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms",
-      );
-      const decision = decideLookupQuota({
-        eligible: true,
-        trustedNowMs: Number(time?.now_ms),
-        globalWatermarkMs: Number(clock.watermark_ms),
-        lastTrustedTimeMs: Number(prior?.last_trusted_ms ?? 0),
-        chargedAtMs: prior ? prior.charged_ms.map(Number) : [],
-      });
+      const decision = await readLookupDecision(client, auth, teamId);
       if (decision.kind !== "allowed" && decision.kind !== "throttled") {
         await auditLookup(client, auth.userId, teamId, "denied");
         await commitOwned(client);
         return reply.code(503).send({ code: "invitation_lookup_unavailable" });
       }
-      const state = decision.proposal;
-      await client.query("UPDATE invitation_lookup_clock SET watermark_ms=$1 WHERE singleton=true", [state.globalWatermarkMs]);
-      await client.query(
-        "INSERT INTO invitation_lookup_quota (actor_id,team_id,last_trusted_ms,charged_ms) VALUES ($1,$2,$3,$4) ON CONFLICT (actor_id,team_id) DO UPDATE SET last_trusted_ms=EXCLUDED.last_trusted_ms,charged_ms=EXCLUDED.charged_ms",
-        [auth.userId, teamId, state.lastTrustedTimeMs, state.chargedAtMs],
-      );
-      await auditLookup(client, auth.userId, teamId, decision.kind);
+      await chargeLookup(client, auth, teamId, decision);
       await commitOwned(client);
       if (decision.kind === "throttled")
         return reply.header("retry-after", String(decision.retryAfterSeconds)).code(429).send({ code: "lookup_rate_limited" });
 
-      // A completed charge survives a failed redisclosure. Lock and read again
-      // so revocation or expiration between the two transactions can deny it.
-      if (!(await beginAuthorityTransaction(client, permit)))
-        return reply.code(503).send({ code: "writer_ownership_lost" });
-      if (!(await lockLookupAdmin(client, auth, teamId))) {
-        await auditLookup(client, auth.userId, null, "denied");
-        await commitOwned(client);
-        return reply.code(404).send({ code: "team_not_found" });
-      }
-      await expireInvitations(client, { teamId });
-      const fresh = await readInvitationInventory(client, teamId);
-      const response = fresh.rows.map((row) => invitationDto(row, true));
-      if (!(await commitActivity(client, auth, reply))) return reply;
-      if (permit.generation !== options.writerGeneration?.() || permit.nonce !== options.writerNonce?.())
-        return reply.code(503).send({ code: "writer_ownership_lost" });
-      return response;
+      const disclosed = await discloseChargedInvitations(client, auth, teamId, reply, permit);
+      return disclosed ?? reply;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+      if (isWriterOwnershipError(error)) {
+        await rollbackUncommitted(client);
         throw error;
       }
       try {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
       } catch {
         discard = true;
         return reply.code(503).send({ code: "invitation_lookup_unavailable" });
@@ -639,34 +689,33 @@ export function createApp(
   const subscriptions = new Map<string, Set<Subscription>>();
   const pendingTerminations = new Set<Subscription>();
   const deliveries = new GenerationDeliveryRegistry();
-  async function terminateMembershipSocket(subscription: Subscription) {
-    if (subscription.termination) return subscription.termination;
-    const socket = subscription.socket;
-    const attempt = async () => {
-      if (socket.readyState === 3) return;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let force: ReturnType<typeof setTimeout> | undefined;
-      let closed!: () => void;
-      const terminal = new Promise<void>((resolve, reject) => {
-        closed = resolve;
-        socket.once("close", closed);
-        timer = setTimeout(() => reject(new Error("termination pending")), 1_500);
+  async function requestMembershipSocketClose(socket: Subscription["socket"]) {
+    if (socket.readyState === 3) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let force: ReturnType<typeof setTimeout> | undefined;
+    let closed!: () => void;
+    const terminal = new Promise<void>((resolve, reject) => {
+      closed = resolve;
+      socket.once("close", closed);
+      timer = setTimeout(() => reject(new Error("termination pending")), 1_500);
+    });
+    try {
+      const requested = Promise.resolve().then(async () => {
+        if (options.terminateSubscription) await options.terminateSubscription(socket);
+        else socket.close(4403, "membership_revoked");
+        if (socket.readyState === 3) closed();
+        else force = setTimeout(() => socket.terminate?.(), 250);
       });
-      try {
-        const requested = Promise.resolve().then(async () => {
-          if (options.terminateSubscription) await options.terminateSubscription(socket);
-          else socket.close(4403, "membership_revoked");
-          if (socket.readyState === 3) closed();
-          else force = setTimeout(() => socket.terminate?.(), 250);
-        });
-        await Promise.race([terminal, requested.then(() => terminal)]);
-      } finally {
-        clearTimeout(timer);
-        clearTimeout(force);
-        socket.off("close", closed);
-      }
-    };
-    subscription.termination = attempt();
+      await Promise.race([terminal, requested.then(() => terminal)]);
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(force);
+      socket.off("close", closed);
+    }
+  }
+  async function terminateMembershipSocket(subscription: Subscription) {
+    if (subscription.termination !== undefined) return subscription.termination;
+    subscription.termination = requestMembershipSocketClose(subscription.socket);
     try {
       await subscription.termination;
       pendingTerminations.delete(subscription);
@@ -706,6 +755,42 @@ export function createApp(
       ? reply.code(503).send({ ready: false, code: "writer_ownership_lost" })
       : { ready: true };
   });
+  async function writeBootstrapBoard(client: PoolClient, record: BootstrapOperatorRecord, teamName: string) {
+    const userId = randomUUID(),
+      teamId = randomUUID(),
+      boardId = randomUUID();
+    await client.query(
+      "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
+      [userId, record.normalizedEmail, record.displayName, record.passwordHash],
+    );
+    await client.query("INSERT INTO teams(id,name) VALUES($1,$2)", [
+      teamId,
+      teamName,
+    ]);
+    await client.query(
+      "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,'administrator')",
+      [randomUUID(), teamId, userId],
+    );
+    await client.query(
+      "INSERT INTO boards(id,team_id,name) VALUES($1,$2,$3)",
+      [boardId, teamId, "Team board"],
+    );
+    return { boardId, teamId };
+  }
+  async function bootstrapEpochCurrent(client: PoolClient, permit: Permit, permitCurrent: () => boolean) {
+    const epoch = await client.query<{generation:string;owner_nonce:string|null}>(
+      "SELECT generation,owner_nonce FROM public.commonfield_bootstrap_epoch_fence()",
+    );
+    return Boolean(epoch.rows[0]) && BigInt(epoch.rows[0]!.generation) === permit.generation &&
+      epoch.rows[0]!.owner_nonce === permit.nonce && permitCurrent();
+  }
+  function bootstrapWriterCurrent(permit: Permit) {
+    return typeof permit.generation === "bigint" &&
+      typeof permit.nonce === "string" && permit.nonce.length > 0 &&
+      options.writerGeneration?.() === permit.generation && options.writerNonce?.() === permit.nonce &&
+      (!options.isWriterReady || options.isWriterReady());
+  }
+
   app.post("/api/bootstrap", async (request, reply) => {
     if (!isRequestOriginAllowed(request.headers.origin, publicOrigin))
       return reply.code(403).send({ code: "request_protection_failed" });
@@ -715,10 +800,7 @@ export function createApp(
     if (!bootstrapRecord)
       return reply.code(503).send({ code: "configuration_invalid" });
     const permit = httpPermits.get(request)!;
-    const permitCurrent = () => typeof permit.generation === "bigint" &&
-      typeof permit.nonce === "string" && permit.nonce.length > 0 &&
-      options.writerGeneration?.() === permit.generation && options.writerNonce?.() === permit.nonce &&
-      (!options.isWriterReady || options.isWriterReady());
+    const permitCurrent = () => bootstrapWriterCurrent(permit);
     if (!permitCurrent()) return reply.code(503).send({ code: "writer_ownership_lost" });
     const client = await pool.connect();
     let discardClient = false;
@@ -726,57 +808,35 @@ export function createApp(
       if (!(await beginAuthorityTransaction(client, permit)))
         return reply.code(503).send({ code: "writer_ownership_lost" });
       // Hold the epoch row through COMMIT in addition to the rotation barrier.
-      const epoch = await client.query<{generation:string;owner_nonce:string|null}>(
-        "SELECT generation,owner_nonce FROM public.commonfield_bootstrap_epoch_fence()",
-      );
-      if (!epoch.rows[0] || BigInt(epoch.rows[0].generation) !== permit.generation ||
-          epoch.rows[0].owner_nonce !== permit.nonce || !permitCurrent()) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+      if (!(await bootstrapEpochCurrent(client, permit, permitCurrent))) {
+        await rollbackUncommitted(client);
         return reply.code(503).send({ code: "writer_ownership_lost" });
       }
       const state = await client.query(
         "INSERT INTO bootstrap_state(singleton) VALUES(true) ON CONFLICT DO NOTHING RETURNING singleton",
       );
       if (!state.rowCount) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         return reply.code(409).send({ code: "bootstrap_unavailable" });
       }
-      const userId = randomUUID(),
-        teamId = randomUUID(),
-        boardId = randomUUID();
-      await client.query(
-        "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
-        [userId, bootstrapRecord.normalizedEmail, bootstrapRecord.displayName, bootstrapRecord.passwordHash],
-      );
-      await client.query("INSERT INTO teams(id,name) VALUES($1,$2)", [
-        teamId,
-        parsed.data.teamName,
-      ]);
-      await client.query(
-        "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,'administrator')",
-        [randomUUID(), teamId, userId],
-      );
-      await client.query(
-        "INSERT INTO boards(id,team_id,name) VALUES($1,$2,$3)",
-        [boardId, teamId, "Team board"],
-      );
+      const { boardId, teamId } = await writeBootstrapBoard(client, bootstrapRecord, parsed.data.teamName);
       await options.beforeMutationCommit?.();
       if (!permitCurrent()) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         return reply.code(503).send({ code: "writer_ownership_lost" });
       }
       await commitOwned(client);
       options.logger?.event("bootstrap.completed", { result: "created" });
       return reply.code(201).send({ boardId, teamId });
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+      if (isWriterOwnershipError(error)) {
+        await rollbackUncommitted(client);
         throw error;
       }
       // A failed or uncertain transaction must not leak SQL/credential detail
       // or return a potentially poisoned client to the reusable pool.
       discardClient = true;
-      try { if (!committed.has(client)) await client.query("ROLLBACK"); } catch { /* retain failure */ }
+      await rollbackUncommitted(client).catch(() => { /* retain failure */ });
       throw new Error("bootstrap_persistence_failed");
     } finally {
       if (discardClient) client.release(true);
@@ -845,6 +905,22 @@ export function createApp(
       role: board.rows[0]?.role,
     };
   });
+  function invalidateSessionSubscriptions(auth: Auth) {
+    for (const set of subscriptions.values())
+      for (const sub of set)
+        if (sub.sessionDigest === auth.sessionDigest.toString("hex")) sub.invalidated = true;
+  }
+  function closeSessionSubscriptions(auth: Auth) {
+    for (const set of subscriptions.values())
+      for (const subscription of set)
+        if (subscription.sessionDigest === auth.sessionDigest.toString("hex")) {
+          subscription.invalidated = true;
+          set.delete(subscription);
+          if (subscription.generationSubscription)
+            deliveries.unsubscribe(subscription.generationSubscription);
+          subscription.socket.close(4401, "session_invalid");
+        }
+  }
   app.post("/api/logout", async (request, reply) => {
     const auth = await authenticate(request, pool);
     if (!auth) return reply.code(401).send({ code: "authentication_required" });
@@ -862,9 +938,7 @@ export function createApp(
         "UPDATE sessions SET revoked_at=now(),deadline_version=deadline_version+1 WHERE id_digest=$1",
         [auth.sessionDigest],
       );
-      for (const set of subscriptions.values())
-        for (const sub of set)
-          if (sub.sessionDigest === auth.sessionDigest.toString("hex")) sub.invalidated = true;
+      invalidateSessionSubscriptions(auth);
       await commitOwned(client);
     } catch (error) {
       if (!committed.has(client)) await client.query("ROLLBACK");
@@ -872,15 +946,7 @@ export function createApp(
     } finally {
       client.release();
     }
-    for (const set of subscriptions.values())
-      for (const subscription of set)
-        if (subscription.sessionDigest === auth.sessionDigest.toString("hex")) {
-          subscription.invalidated = true;
-          set.delete(subscription);
-          if (subscription.generationSubscription)
-            deliveries.unsubscribe(subscription.generationSubscription);
-          subscription.socket.close(4401, "session_invalid");
-        }
+    closeSessionSubscriptions(auth);
     closeTeams(({ origin }) => origin.sessionDigest.equals(auth.sessionDigest), "session_invalid");
     reply.clearCookie("commonfield_session", { path: "/" });
     return reply.code(204).send();
@@ -1113,6 +1179,164 @@ export function createApp(
     },
   );
 
+  type ReviewedAttempt = { id: string; generation: number };
+  type DeliveryInvitation = InvitationRecord & { team_name: string; inviter_name: string };
+  type DeliverySettlement = { recover: boolean };
+
+  function deliveryAttemptChanged(
+    current: Pick<InvitationRecord, "delivery_status" | "current_delivery_attempt_id" | "current_attempt_generation">,
+    deliveryRow: DeliveryInvitation,
+    reference: ReviewedAttempt | undefined,
+  ) {
+    if (current.delivery_status !== deliveryRow.delivery_status) return true;
+    if (current.delivery_status !== "uncertain") return Boolean(reference);
+    return !reference || reference.id !== current.current_delivery_attempt_id ||
+      reference.generation !== current.current_attempt_generation;
+  }
+
+  async function claimInvitationDelivery(
+    deliveryRow: DeliveryInvitation,
+    auth: Auth,
+    deliveryPermit: Permit,
+    attemptId: string,
+    reference: ReviewedAttempt | undefined,
+    settlement: DeliverySettlement,
+    reply: FastifyReply,
+  ) {
+    const claimClient = await pool.connect();
+    let claimCommitStarted = false;
+    try {
+      if (!(await beginAuthorityTransaction(claimClient, deliveryPermit))) {
+        reply.code(503).send({ code: "writer_ownership_lost" });
+        return null;
+      }
+      if (!(await lockLookupAdmin(claimClient, auth, deliveryRow.team_id))) {
+        await rollbackUncommitted(claimClient);
+        reply.code(404).send({ code: "team_not_found" });
+        return null;
+      }
+      await expireInvitations(claimClient, { invitationId: deliveryRow.id });
+      const checkedAt = performance.now();
+      const eligible = await claimClient.query<{ delay_ms: string; delivery_status: InvitationRecord["delivery_status"]; delivery_attempts: number; current_delivery_attempt_id: string | null; current_attempt_generation: number | null }> (
+        "SELECT id, delivery_status, delivery_attempts, current_delivery_attempt_id, (SELECT generation FROM invitation_delivery_attempts WHERE id=invitations.current_delivery_attempt_id) AS current_attempt_generation, GREATEST(0,floor(EXTRACT(EPOCH FROM (expires_at-clock_timestamp()))*1000))::bigint AS delay_ms FROM invitations WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() FOR UPDATE",
+        [deliveryRow.id],
+      );
+      if (!eligible.rowCount) {
+        await commitOwned(claimClient);
+        reply.code(409).send({ code: "delivery_not_eligible" });
+        return null;
+      }
+      const current = eligible.rows[0]!;
+      if (deliveryAttemptChanged(current, deliveryRow, reference)) {
+        await rollbackUncommitted(claimClient);
+        reply.code(409).send({ code: "delivery_attempt_changed" });
+        return null;
+      }
+      const attemptGeneration = current.delivery_attempts + 1;
+      const sendDeadline = checkedAt + Number(eligible.rows[0]?.delay_ms ?? Number.POSITIVE_INFINITY);
+      let invitationUrl: string;
+      try {
+        invitationUrl = buildInvitationUrl(
+          publicOrigin,
+          openRetainedInvitationSecret(deliveryRow),
+        );
+      } catch {
+        await rollbackUncommitted(claimClient);
+        reply.code(409).send({ code: "invitation_secret_unavailable" });
+        return null;
+      }
+      const message = buildInvitationMessage({
+        teamName: deliveryRow.team_name,
+        inviterName: deliveryRow.inviter_name,
+        role: deliveryRow.role,
+        expiresAt: new Date(deliveryRow.expires_at).toISOString(),
+        invitationUrl,
+      });
+      await claimClient.query(
+        "INSERT INTO invitation_delivery_attempts(id,invitation_id,generation,status,recipient_email,selected_role,transport) VALUES($1,$2,$3,'sending',$4,$5,$6)",
+        [
+          attemptId,
+          deliveryRow.id,
+          attemptGeneration,
+          deliveryRow.email,
+          deliveryRow.role,
+          options.deliveryTransport ?? "local_capture",
+        ],
+      );
+      const claimed = await claimClient.query(
+        "UPDATE invitations SET delivery_status='queued',delivery_attempts=$3,current_delivery_attempt_id=$4 WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND delivery_status=$2 RETURNING id",
+        [
+          deliveryRow.id,
+          deliveryRow.delivery_status,
+          attemptGeneration,
+          attemptId,
+        ],
+      );
+      if (!claimed.rowCount) {
+        await rollbackUncommitted(claimClient);
+        reply.code(409).send({ code: "delivery_not_eligible" });
+        return null;
+      }
+      claimCommitStarted = true;
+      await commitOwned(claimClient);
+      return { message, sendDeadline, attemptGeneration };
+    } catch (error) {
+      // A lost claim acknowledgement may have committed without any send.
+      settlement.recover = claimCommitStarted;
+      if (!committed.has(claimClient)) {
+        await claimClient.query("ROLLBACK").catch(() => { settlement.recover ||= claimCommitStarted; });
+      }
+      if (isWriterOwnershipError(error)) throw error;
+      deliveryClaimFailure(error, reply);
+      return null;
+    } finally {
+      claimClient.release(settlement.recover);
+    }
+  }
+
+  async function completeInvitationDelivery(
+    deliveryRow: DeliveryInvitation,
+    auth: Auth,
+    deliveryPermit: Permit,
+    attemptId: string,
+    outcome: Awaited<ReturnType<typeof sendInvitation>>,
+    settlement: DeliverySettlement,
+    reply: FastifyReply,
+  ) {
+    let completionClient: PoolClient | undefined;
+    let completed;
+    let completionRenewal: SessionRenewal | undefined;
+    try {
+      completionClient = await pool.connect();
+      if (!(await beginAuthorityTransaction(completionClient, deliveryPermit))) {
+        reply.code(503).send({ code: "writer_ownership_lost" });
+        return null;
+      }
+      const currentAdmin = await lockLookupAdmin(completionClient, auth, deliveryRow.team_id);
+      await expireInvitations(completionClient, { invitationId: deliveryRow.id });
+      completed = await completionClient.query(
+        "UPDATE invitations SET delivery_status=$3,last_delivery_at=now() WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND current_delivery_attempt_id=$2 RETURNING id",
+        [deliveryRow.id, attemptId, outcome],
+      );
+      if (!completed.rowCount)
+        await expireInvitations(completionClient, { invitationId: deliveryRow.id });
+      await completionClient.query(
+        "UPDATE invitation_delivery_attempts SET status=$2,outcome_code=$2,completed_at=now() WHERE id=$1 AND status='sending'",
+        [attemptId, completed.rowCount ? outcome : "uncertain"],
+      );
+      if (completed.rowCount && currentAdmin)
+        completionRenewal = await renewSession(completionClient, auth.sessionDigest);
+      await commitOwned(completionClient);
+      return { completed, completionRenewal };
+    } catch (error) {
+      settlement.recover = true;
+      if (completionClient && !committed.has(completionClient)) await completionClient.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      completionClient?.release(settlement.recover);
+    }
+  }
+
   app.post<{ Params: { invitationId: string } }>(
     "/api/invitations/:invitationId/delivery-attempts",
     async (request, reply) => {
@@ -1144,134 +1368,24 @@ export function createApp(
       );
       if (conflict) return reply.code(409).send({ code: conflict });
       const deliveryRow = row!;
-      let message: ReturnType<typeof buildInvitationMessage>;
-      let sendDeadline = Number.POSITIVE_INFINITY;
       const attemptId = randomUUID();
-      let attemptGeneration: number;
       const deliveryPermit = httpPermits.get(request)!;
       if (deliverySettlements.size >= 64)
         return reply.code(503).send({ code: "delivery_reconciliation_busy" });
       const settlement = { invitationId: deliveryRow.id, permit: deliveryPermit, recover: false };
       deliverySettlements.set(attemptId, settlement);
       try {
-        const claimClient = await pool.connect();
-        let claimCommitStarted = false;
-        try {
-          if (!(await beginAuthorityTransaction(claimClient, deliveryPermit)))
-            return reply.code(503).send({ code: "writer_ownership_lost" });
-          if (!(await lockLookupAdmin(claimClient, auth, deliveryRow.team_id))) {
-            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
-            return reply.code(404).send({ code: "team_not_found" });
-          }
-          await expireInvitations(claimClient, { invitationId: deliveryRow.id });
-          const checkedAt = performance.now();
-          const eligible = await claimClient.query<{ delay_ms: string; delivery_status: InvitationRecord["delivery_status"]; delivery_attempts: number; current_delivery_attempt_id: string | null; current_attempt_generation: number | null }> (
-            "SELECT id, delivery_status, delivery_attempts, current_delivery_attempt_id, (SELECT generation FROM invitation_delivery_attempts WHERE id=invitations.current_delivery_attempt_id) AS current_attempt_generation, GREATEST(0,floor(EXTRACT(EPOCH FROM (expires_at-clock_timestamp()))*1000))::bigint AS delay_ms FROM invitations WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() FOR UPDATE",
-            [deliveryRow.id],
-          );
-          if (!eligible.rowCount) {
-            await commitOwned(claimClient);
-            return reply.code(409).send({ code: "delivery_not_eligible" });
-          }
-          const current = eligible.rows[0]!;
-          const reference = confirmed.data.confirmAttempt;
-          if (current.delivery_status !== deliveryRow.delivery_status ||
-              (current.delivery_status === "uncertain" && (!reference ||
-                reference.id !== current.current_delivery_attempt_id || reference.generation !== current.current_attempt_generation)) ||
-              (current.delivery_status !== "uncertain" && reference)) {
-            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
-            return reply.code(409).send({ code: "delivery_attempt_changed" });
-          }
-          attemptGeneration = current.delivery_attempts + 1;
-          sendDeadline = checkedAt + Number(eligible.rows[0]?.delay_ms ?? Number.POSITIVE_INFINITY);
-          let invitationUrl: string;
-          try {
-            invitationUrl = buildInvitationUrl(
-              publicOrigin,
-              openRetainedInvitationSecret(deliveryRow),
-            );
-          } catch {
-            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
-            return reply.code(409).send({ code: "invitation_secret_unavailable" });
-          }
-          message = buildInvitationMessage({
-            teamName: deliveryRow.team_name,
-            inviterName: deliveryRow.inviter_name,
-            role: deliveryRow.role,
-            expiresAt: new Date(deliveryRow.expires_at).toISOString(),
-            invitationUrl,
-          });
-          await claimClient.query(
-            "INSERT INTO invitation_delivery_attempts(id,invitation_id,generation,status,recipient_email,selected_role,transport) VALUES($1,$2,$3,'sending',$4,$5,$6)",
-            [
-              attemptId,
-              deliveryRow.id,
-              attemptGeneration,
-              deliveryRow.email,
-              deliveryRow.role,
-              options.deliveryTransport ?? "local_capture",
-            ],
-          );
-          const claimed = await claimClient.query(
-            "UPDATE invitations SET delivery_status='queued',delivery_attempts=$3,current_delivery_attempt_id=$4 WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND delivery_status=$2 RETURNING id",
-            [
-              deliveryRow.id,
-              deliveryRow.delivery_status,
-              attemptGeneration,
-              attemptId,
-            ],
-          );
-          if (!claimed.rowCount) {
-            if (!committed.has(claimClient)) await claimClient.query("ROLLBACK");
-            return reply.code(409).send({ code: "delivery_not_eligible" });
-          }
-          claimCommitStarted = true;
-          await commitOwned(claimClient);
-        } catch (error) {
-          // A lost claim acknowledgement may have committed without any send.
-          settlement.recover = claimCommitStarted;
-          if (!committed.has(claimClient)) {
-            await claimClient.query("ROLLBACK").catch(() => { settlement.recover ||= claimCommitStarted; });
-          }
-          if (error instanceof Error && "code" in error && error.code === "writer_ownership_lost") throw error;
-          return deliveryClaimFailure(error, reply);
-        } finally {
-          claimClient.release(settlement.recover);
-        }
+        const claim = await claimInvitationDelivery(deliveryRow, auth, deliveryPermit, attemptId, confirmed.data.confirmAttempt, settlement, reply);
+        if (!claim) return reply;
+        const { message, sendDeadline, attemptGeneration } = claim;
         if (deliveryPermit.generation !== options.writerGeneration?.() || deliveryPermit.nonce !== options.writerNonce?.())
           return reply.code(503).send({ code: "writer_ownership_lost" });
         const outcome = performance.now() >= sendDeadline
           ? "uncertain"
           : await sendInvitation({ messageId: attemptId, to: deliveryRow.email, ...message });
-        let completionClient: PoolClient | undefined;
-        let completed;
-        let completionRenewal: SessionRenewal | undefined;
-        try {
-          completionClient = await pool.connect();
-          if (!(await beginAuthorityTransaction(completionClient, deliveryPermit)))
-            return reply.code(503).send({ code: "writer_ownership_lost" });
-          const currentAdmin = await lockLookupAdmin(completionClient, auth, deliveryRow.team_id);
-          await expireInvitations(completionClient, { invitationId: deliveryRow.id });
-          completed = await completionClient.query(
-            "UPDATE invitations SET delivery_status=$3,last_delivery_at=now() WHERE id=$1 AND status='pending' AND expires_at>clock_timestamp() AND current_delivery_attempt_id=$2 RETURNING id",
-            [deliveryRow.id, attemptId, outcome],
-          );
-          if (!completed.rowCount)
-            await expireInvitations(completionClient, { invitationId: deliveryRow.id });
-          await completionClient.query(
-            "UPDATE invitation_delivery_attempts SET status=$2,outcome_code=$2,completed_at=now() WHERE id=$1 AND status='sending'",
-            [attemptId, completed.rowCount ? outcome : "uncertain"],
-          );
-          if (completed.rowCount && currentAdmin)
-            completionRenewal = await renewSession(completionClient, auth.sessionDigest);
-          await commitOwned(completionClient);
-        } catch (error) {
-          settlement.recover = true;
-          if (completionClient && !committed.has(completionClient)) await completionClient.query("ROLLBACK").catch(() => {});
-          throw error;
-        } finally {
-          completionClient?.release(settlement.recover);
-        }
+        const completion = await completeInvitationDelivery(deliveryRow, auth, deliveryPermit, attemptId, outcome, settlement, reply);
+        if (!completion) return reply;
+        const { completed, completionRenewal } = completion;
         if (!completed.rowCount)
           return reply.code(409).send({ code: "invitation_terminal" });
         if (!completionRenewal?.allowed)
@@ -1283,6 +1397,92 @@ export function createApp(
       }
     },
   );
+  type AcceptedInvitation = { id: string; team_id: string; email: string; role: string };
+
+  async function acceptExistingInvitation(
+    client: PoolClient, row: AcceptedInvitation, userId: string, authenticated: Auth | null, reply: FastifyReply,
+  ) {
+    if (authenticated?.userId !== userId) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply
+        .code(401)
+        .send({ code: "existing_identity_login_required" });
+      return;
+    }
+    await client.query(
+      "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4) ON CONFLICT(team_id,user_id) WHERE status='active' DO NOTHING",
+      [randomUUID(), row.team_id, authenticated.userId, row.role],
+    );
+    const accepted = await client.query(
+      "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
+      [row.id],
+    );
+    if (!accepted.rowCount) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(409).send({ code: "invitation_invalid" });
+      return;
+    }
+    await settleTerminalInvitationDelivery(client, [row.id]);
+    if (!(await commitActivity(client, authenticated, reply))) return;
+    reply.code(200).send({ userId: authenticated.userId });
+  }
+
+  async function acceptNewInvitation(
+    client: PoolClient, row: AcceptedInvitation, data: z.output<typeof ACCEPT>, reply: FastifyReply,
+  ) {
+    if (
+      !data.displayName ||
+      !data.password ||
+      !validatePassword(data.password).ok
+    ) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(422).send({ code: "invitation_invalid" });
+      return;
+    }
+    const userId = randomUUID();
+    const { raw: session, digest: sessionDigest } = await uniqueSecret(
+      "sessions",
+      client,
+    );
+    const csrf = sessionCsrf(session);
+    await client.query(
+      "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
+      [
+        userId,
+        row.email,
+        data.displayName,
+        await hashPassword(data.password),
+      ],
+    );
+    await client.query(
+      "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4)",
+      [randomUUID(), row.team_id, userId, row.role],
+    );
+    const accepted = await client.query(
+      "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
+      [row.id],
+    );
+    if (!accepted.rowCount) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(409).send({ code: "invitation_invalid" });
+      return;
+    }
+    await settleTerminalInvitationDelivery(client, [row.id]);
+    await client.query(
+      "INSERT INTO sessions(id_digest,user_id,csrf_digest,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,now()+interval '12 hours',now()+interval '30 minutes')",
+      [sessionDigest, userId, digest(csrf)],
+    );
+    await commitOwned(client);
+    reply.setCookie("commonfield_session", session, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: options.secureCookies ?? false,
+      path: "/",
+      maxAge: 12 * 60 * 60,
+    });
+    reply.code(201).send({ userId, csrf });
+  }
+
   app.post("/api/invitations/accept", async (request, reply) => {
     const parsed = ACCEPT.safeParse(request.body);
     if (!parsed.success)
@@ -1298,17 +1498,12 @@ export function createApp(
           [authenticated.sessionDigest],
         );
         if (!active.rowCount) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(401).send({ code: "authentication_required" });
         }
       }
       await expireInvitations(client, { tokenDigest: digest(parsed.data.token) });
-      const invitation = await client.query<{
-        id: string;
-        team_id: string;
-        email: string;
-        role: string;
-      }>(
+      const invitation = await client.query<AcceptedInvitation>(
         "SELECT id,team_id,email,role FROM invitations WHERE token_digest=$1 AND status='pending' AND expires_at>clock_timestamp() FOR UPDATE",
         [digest(parsed.data.token)],
       );
@@ -1318,7 +1513,7 @@ export function createApp(
         return reply.code(409).send({ code: "invitation_invalid" });
       }
       if (row.email !== normalizeEmail(parsed.data.email)) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         return reply.code(409).send({ code: "invitation_invalid" });
       }
       const existing = await client.query<{ id: string }>(
@@ -1326,84 +1521,36 @@ export function createApp(
         [row.email],
       );
       if (existing.rowCount) {
-        if (authenticated?.userId !== existing.rows[0]!.id) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
-          return reply
-            .code(401)
-            .send({ code: "existing_identity_login_required" });
-        }
-        await client.query(
-          "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4) ON CONFLICT(team_id,user_id) WHERE status='active' DO NOTHING",
-          [randomUUID(), row.team_id, authenticated.userId, row.role],
-        );
-        const accepted = await client.query(
-          "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
-          [row.id],
-        );
-        if (!accepted.rowCount) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
-          return reply.code(409).send({ code: "invitation_invalid" });
-        }
-        await settleTerminalInvitationDelivery(client, [row.id]);
-        if (!(await commitActivity(client, authenticated, reply))) return reply;
-        return reply.code(200).send({ userId: authenticated.userId });
+        await acceptExistingInvitation(client, row, existing.rows[0]!.id, authenticated, reply);
+        return reply;
       }
-      if (
-        !parsed.data.displayName ||
-        !parsed.data.password ||
-        !validatePassword(parsed.data.password).ok
-      ) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(422).send({ code: "invitation_invalid" });
-      }
-      const userId = randomUUID();
-      const { raw: session, digest: sessionDigest } = await uniqueSecret(
-        "sessions",
-        client,
-      );
-      const csrf = sessionCsrf(session);
-      await client.query(
-        "INSERT INTO users(id,email,display_name,password_hash) VALUES($1,$2,$3,$4)",
-        [
-          userId,
-          row.email,
-          parsed.data.displayName,
-          await hashPassword(parsed.data.password),
-        ],
-      );
-      await client.query(
-        "INSERT INTO memberships(id,team_id,user_id,role) VALUES($1,$2,$3,$4)",
-        [randomUUID(), row.team_id, userId, row.role],
-      );
-      const accepted = await client.query(
-        "UPDATE invitations SET status='accepted',accepted_at=now(),secret_envelope=NULL,delivery_status=CASE WHEN delivery_status='queued' THEN 'uncertain' ELSE delivery_status END WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id",
-        [row.id],
-      );
-      if (!accepted.rowCount) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "invitation_invalid" });
-      }
-      await settleTerminalInvitationDelivery(client, [row.id]);
-      await client.query(
-        "INSERT INTO sessions(id_digest,user_id,csrf_digest,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,now()+interval '12 hours',now()+interval '30 minutes')",
-        [sessionDigest, userId, digest(csrf)],
-      );
-      await commitOwned(client);
-      reply.setCookie("commonfield_session", session, {
-        httpOnly: true,
-        sameSite: "lax",
-        secure: options.secureCookies ?? false,
-        path: "/",
-        maxAge: 12 * 60 * 60,
-      });
-      return reply.code(201).send({ userId, csrf });
+      await acceptNewInvitation(client, row, parsed.data, reply);
+      return reply;
     } catch (error) {
-      if (!committed.has(client)) await client.query("ROLLBACK");
+      await rollbackUncommitted(client);
       throw error;
     } finally {
       client.release();
     }
   });
+  async function closeRevokedSubscriptions(subscriptionsToClose: Subscription[], userId: string, teamId: string) {
+    for (const subscription of subscriptionsToClose) pendingTerminations.add(subscription);
+    const affected = [...pendingTerminations].filter(
+      (sub) => sub.userId === userId && sub.teamId === teamId,
+    );
+    for (const set of subscriptions.values())
+      for (const subscription of affected) {
+        set.delete(subscription);
+        if (subscription.generationSubscription) deliveries.unsubscribe(subscription.generationSubscription);
+      }
+    try {
+      await Promise.all(affected.map(terminateMembershipSocket));
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
   app.delete<{ Params: { teamId: string; userId: string } }>(
     "/api/teams/:teamId/members/:userId",
     async (request, reply) => {
@@ -1438,7 +1585,7 @@ export function createApp(
             row.status === "active",
         );
         if (!admin) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(404).send({ code: "team_not_found" });
         }
         // Lock active administrators in the same order as the target so two
@@ -1446,7 +1593,7 @@ export function createApp(
         const activeAdmins = memberships.rows.filter(({ role, status }) =>
           role === "administrator" && status === "active");
         if (activeAdmins.length === 1 && activeAdmins[0]?.user_id === request.params.userId) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(409).send({ code: "last_administrator" });
         }
         await client.query(
@@ -1455,14 +1602,14 @@ export function createApp(
         );
         const renewed = await renewSession(client, auth.sessionDigest);
         if (!renewed.allowed) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(401).send({ code: "authentication_required" });
         }
         for (const sub of affectedSubscriptions()) sub.invalidated = true;
         await commitOwned(client);
         publishDeadline(auth.sessionDigest, renewed);
       } catch (error) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         throw error;
       } finally {
         client.release();
@@ -1475,20 +1622,8 @@ export function createApp(
       });
       closeTeams(({ origin }) => origin.actorId === request.params.userId &&
         origin.teamId === request.params.teamId, "membership_revoked");
-      for (const subscription of affectedSubscriptions()) pendingTerminations.add(subscription);
-      const affected = [...pendingTerminations].filter(
-        (sub) => sub.userId === request.params.userId && sub.teamId === request.params.teamId,
-      );
-      for (const set of subscriptions.values())
-        for (const subscription of affected) {
-          set.delete(subscription);
-          if (subscription.generationSubscription) deliveries.unsubscribe(subscription.generationSubscription);
-        }
-      try {
-        await Promise.all(affected.map(terminateMembershipSocket));
-      } catch {
+      if (!await closeRevokedSubscriptions(affectedSubscriptions(), request.params.userId, request.params.teamId))
         return reply.code(503).send({ code: "revocation_termination_pending", retryable: true });
-      }
       return reply.code(204).send();
     },
   );
@@ -1570,7 +1705,7 @@ export function createApp(
           [auth.sessionDigest],
         );
         if (!session.rowCount) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(401).send({ code: "authentication_required" });
         }
         const result = await client.query(
@@ -1578,7 +1713,7 @@ export function createApp(
           [request.params.boardId, auth.userId],
         );
         if (!result.rows[0]) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
+          await rollbackUncommitted(client);
           return reply.code(404).send({ code: "board_not_found" });
         }
         const row = result.rows[0];
@@ -1610,7 +1745,7 @@ export function createApp(
           sticky: stickies[0] ?? null,
         };
       } catch (error) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         throw error;
       } finally {
         client.release();
@@ -1663,6 +1798,35 @@ export function createApp(
     return { auth, data: parsed.data, text: valid.value, permitGeneration, permitNonce, checkLease: checkLease(auth) };
   }
 
+  async function classifySpatialStatus(
+    client: PoolClient,
+    prior: Awaited<ReturnType<typeof readSpatialReceipt>>,
+    auth: Auth,
+    teamId: string,
+    boardId: string,
+    data: z.output<typeof SPATIAL_MUTATION>,
+    text: string,
+  ): Promise<"committed" | "retired" | "conflict" | "not-recorded" | null> {
+    if (prior) {
+      const target = data.stickyId ?? prior.sticky_id;
+      const binding = Buffer.from(spatialBinding(auth.userId, teamId, boardId, target,
+        data, text, data.operationKind!), "hex");
+      if (prior.operation_kind !== data.operationKind || prior.request_digest.length !== binding.length ||
+          !timingSafeEqual(prior.request_digest, binding))
+        return null;
+      return "committed";
+    }
+    if (data.operationKind === "create") return "not-recorded";
+    const stored = await client.query<{ version: string | null; retired: boolean }>(`
+          SELECT (SELECT version FROM public.stickies WHERE board_id=$1 AND id=$2) AS version,
+                 EXISTS(SELECT 1 FROM public.canvas_retained_group_ids WHERE board_id=$1 AND object_id=$2 AND kind='sticky') AS retired`,
+      [boardId, data.stickyId]);
+    const row = stored.rows[0];
+    if (row?.version != null) return BigInt(row.version) > BigInt(data.expectedVersion) ? "conflict" : "not-recorded";
+    if (row?.retired || (await readRecentDeletionMarkers(client, boardId)).some((item) =>
+      item.id === data.stickyId && item.kind === "sticky")) return "retired";
+    return null;
+  }
   app.post<{ Params: { boardId: string } }>("/api/boards/:boardId/operation-status", async (request, reply) => {
     if (!receiptDigestKey) return reply.code(404).send({ code: "board_not_found" });
     const prepared = await prepareSpatialMutation(request, reply);
@@ -1682,28 +1846,8 @@ export function createApp(
       await lockLegacyCanvasWrite(client, boardId, data.operationId);
       if (!permit || !ownsPermit(permit)) throw ownershipFailure();
       const prior = await readSpatialReceipt(client, data.operationId);
-      let state: "committed" | "retired" | "conflict" | "not-recorded";
-      if (prior) {
-        const target = data.stickyId ?? prior.sticky_id;
-        const binding = Buffer.from(spatialBinding(auth.userId, access.teamId!, boardId, target,
-          data, text, data.operationKind), "hex");
-        if (prior.operation_kind !== data.operationKind || prior.request_digest.length !== binding.length ||
-            !timingSafeEqual(prior.request_digest, binding))
-          return reply.code(404).send({ code: "board_not_found" });
-        state = "committed";
-      } else if (data.operationKind === "create") {
-        state = "not-recorded";
-      } else {
-        const stored = await client.query<{ version: string | null; retired: boolean }>(`
-          SELECT (SELECT version FROM public.stickies WHERE board_id=$1 AND id=$2) AS version,
-                 EXISTS(SELECT 1 FROM public.canvas_retained_group_ids WHERE board_id=$1 AND object_id=$2 AND kind='sticky') AS retired`,
-          [boardId, data.stickyId]);
-        const row = stored.rows[0];
-        if (row?.version != null) state = BigInt(row.version) > BigInt(data.expectedVersion) ? "conflict" : "not-recorded";
-        else if (row?.retired || (await readRecentDeletionMarkers(client, boardId)).some((item) =>
-          item.id === data.stickyId && item.kind === "sticky")) state = "retired";
-        else return reply.code(404).send({ code: "board_not_found" });
-      }
+      const state = await classifySpatialStatus(client, prior, auth, access.teamId!, boardId, data, text);
+      if (!state) return reply.code(404).send({ code: "board_not_found" });
       const alive = await spatialAccess(client, auth, boardId);
       if (alive.code) return reply.code(accessFailureStatus(alive.code)).send({ code: alive.code });
       if (!ownsPermit(permit)) throw ownershipFailure();
@@ -1720,6 +1864,216 @@ export function createApp(
     }
   });
 
+  type PreparedSpatialMutation = NonNullable<Awaited<ReturnType<typeof prepareSpatialMutation>>>;
+  type SpatialReplay = Extract<ReturnType<typeof spatialReceipt>, { state: "replay" }>["outcome"];
+
+  async function acknowledgeSpatialReplay(
+    client: PoolClient, prepared: PreparedSpatialMutation, outcome: SpatialReplay, reply: FastifyReply,
+  ) {
+    const { auth, permitGeneration, permitNonce } = prepared;
+    await options.beforeMutationCommit?.();
+    const renewed = await renewSession(client, auth.sessionDigest);
+    if (!renewed.allowed) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(401).send({ code: "authentication_required" });
+      return null;
+    }
+    await commitOwned(client);
+    publishDeadline(auth.sessionDigest, renewed);
+    if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
+        permitNonce !== options.writerNonce?.()) {
+      reply.code(503).send({ code: "writer_ownership_lost" });
+      return null;
+    }
+    return outcome;
+  }
+
+  function spatialFieldsChanged(
+    kind: NonNullable<z.output<typeof SPATIAL_MUTATION>["operationKind"]>,
+    { data, text }: PreparedSpatialMutation,
+    prior: { text: string; x: number; y: number; color: string },
+  ) {
+    return (kind !== "text" && text !== prior.text) ||
+      (kind !== "position" && (data.x !== prior.x || data.y !== prior.y)) ||
+      (kind !== "color" && data.color !== prior.color);
+  }
+
+  async function checkSpatialTarget(
+    client: PoolClient,
+    prepared: PreparedSpatialMutation,
+    boardId: string,
+    id: string,
+    creating: boolean,
+    operationKind: NonNullable<z.output<typeof SPATIAL_MUTATION>["operationKind"]>,
+    reply: FastifyReply,
+  ) {
+    const { data, checkLease } = prepared;
+    const current = await client.query<{
+      text: string;
+      x: number;
+      y: number;
+      color: string;
+      version: string;
+    }>(
+      "SELECT text,x,y,color,version FROM stickies WHERE id=$1 AND board_id=$2 FOR UPDATE",
+      [id, boardId],
+    );
+    const version = current.rows[0] ? Number(current.rows[0].version) : 0;
+    if (receiptDigestKey && !creating && operationKind === "text" && current.rows[0] && !await checkLease(client, id)) {
+      await client.query("ROLLBACK");
+      reply.code(403).send({ code: "connection_unavailable" });
+      return null;
+    }
+    const conflict = spatialVersionConflict(
+      current.rows[0],
+      creating,
+      data.expectedVersion,
+      id,
+    );
+    if (conflict !== undefined) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(409).send({
+        code: "version_conflict",
+        canonical: conflict,
+      });
+      return null;
+    }
+    const prior = current.rows[0];
+    if (receiptDigestKey && prior && spatialFieldsChanged(operationKind, prepared, prior)) {
+      await client.query("ROLLBACK");
+      reply.code(409).send({ code: "version_conflict", canonical: { ...prior, id, version } });
+      return null;
+    }
+    if (receiptDigestKey && prior && operationKind === "position" &&
+        !await canPersistOrderedStickyPosition(client, {
+          boardId, textLayout: await loadTextLayout(),
+        }, id, data.x, data.y)) {
+      await client.query("ROLLBACK");
+      reply.code(409).send({ code: "operation_conflict" });
+      return null;
+    }
+    return { version, prior };
+  }
+  async function writeSpatialOutcome(
+    client: PoolClient,
+    prepared: PreparedSpatialMutation,
+    boardId: string,
+    teamId: string,
+    id: string,
+    creating: boolean,
+    operationKind: NonNullable<z.output<typeof SPATIAL_MUTATION>["operationKind"]>,
+    next: number,
+    binding: string,
+  ) {
+    const { data, text, auth } = prepared;
+    await persistSpatialSticky(client, creating, {
+      id,
+      boardId,
+      text,
+      x: data.x,
+      y: data.y,
+      color: data.color,
+      version: next,
+    });
+    if (receiptDigestKey) {
+      const fields = creating ? createdStickyFields : [operationKind === "color" ? "colour" : operationKind];
+      await publishLegacyCanvasWrite(client, boardId, data.operationId, id, fields);
+    }
+    await client.query(
+      "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text,committed_x,committed_y,committed_color,operation_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+      [
+        data.operationId,
+        auth.userId,
+        teamId,
+        boardId,
+        id,
+        Buffer.from(binding, "hex"),
+        next,
+        text,
+        data.x,
+        data.y,
+        data.color,
+        operationKind,
+      ],
+    );
+  }
+  async function commitSpatialOutcome(
+    client: PoolClient, prepared: PreparedSpatialMutation, id: string,
+    hasPrior: boolean, operationKind: string, boardId: string, version: number, reply: FastifyReply,
+  ) {
+    const { auth, checkLease, permitGeneration, permitNonce, data, text } = prepared;
+    await options.beforeMutationCommit?.();
+    const renewed = await renewSession(client, auth.sessionDigest);
+    if (!renewed.allowed) {
+      if (!committed.has(client)) await client.query("ROLLBACK");
+      reply.code(401).send({ code: "authentication_required" });
+      return null;
+    }
+    if (receiptDigestKey && hasPrior && operationKind === "text" && !await checkLease(client, id)) {
+      await client.query("ROLLBACK");
+      reply.code(403).send({ code: "connection_unavailable" });
+      return null;
+    }
+    await commitOwned(client);
+    publishDeadline(auth.sessionDigest, renewed);
+    const outcome = {
+      id,
+      text,
+      x: data.x,
+      y: data.y,
+      color: data.color,
+      version,
+    };
+    if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
+        permitNonce !== options.writerNonce?.()) {
+      reply.code(503).send({ code: "writer_ownership_lost" });
+      return null;
+    }
+    deliverCommittedSticky(boardId, permitGeneration, outcome, data.operationId);
+    return outcome;
+  }
+  async function prepareSpatialTarget(
+    client: PoolClient,
+    request: FastifyRequest<{ Params: { boardId: string; stickyId?: string } }>,
+    { auth, data, text }: PreparedSpatialMutation,
+    creating: boolean,
+    reply: FastifyReply,
+  ) {
+    const access = await spatialAccess(client, auth, request.params.boardId);
+    if (access.code) {
+      await rollbackUncommitted(client);
+      reply
+        .code(accessFailureStatus(access.code))
+        .send({ code: access.code });
+      return null;
+    }
+    const operationKind =
+      data.operationKind ?? (creating ? "create" : "text");
+    if (!validOperationKind(creating, operationKind)) {
+      await rollbackUncommitted(client);
+      reply.code(409).send({ code: "operation_conflict" });
+      return null;
+    }
+    if (receiptDigestKey) await lockLegacyCanvasWrite(client, request.params.boardId, data.operationId);
+    const receiptRow = await readSpatialReceipt(client, data.operationId);
+    const id = creating
+      ? (data.stickyId ?? receiptRow?.sticky_id ?? randomUUID())
+      : request.params.stickyId!;
+    const binding = spatialBinding(auth.userId, access.teamId!, request.params.boardId, id, data, text, operationKind);
+    const receipt = spatialReceipt(receiptRow, binding, operationKind);
+    if (receipt.state === "conflict") {
+      await rollbackUncommitted(client);
+      reply.code(409).send({ code: "operation_conflict" });
+      return null;
+    }
+    if (receipt.state !== "replay" && receiptDigestKey && creating && await reservedForLegacySticky(client, request.params.boardId, id)) {
+      await client.query("ROLLBACK");
+      reply.code(409).send({ code: "operation_conflict" });
+      return null;
+    }
+    return { operationKind, id, binding, teamId: access.teamId!, receipt };
+  }
+
   async function spatialMutation(
     request: FastifyRequest<{ Params: { boardId: string; stickyId?: string } }>,
     reply: FastifyReply,
@@ -1727,158 +2081,29 @@ export function createApp(
   ) {
     const prepared = await prepareSpatialMutation(request, reply);
     if (!prepared) return;
-    const { auth, data, text, permitGeneration, permitNonce, checkLease } = prepared;
+    const { permitGeneration, permitNonce } = prepared;
     const client = await pool.connect();
     try {
       if (!(await beginAuthorityTransaction(client, { generation: permitGeneration, nonce: permitNonce }))) {
         return reply.code(503).send({ code: "writer_ownership_lost" });
       }
-      const access = await spatialAccess(client, auth, request.params.boardId);
-      if (access.code) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply
-          .code(accessFailureStatus(access.code))
-          .send({ code: access.code });
+      const target = await prepareSpatialTarget(client, request, prepared, creating, reply);
+      if (!target) return reply;
+      if (target.receipt.state === "replay") {
+        const outcome = await acknowledgeSpatialReplay(client, prepared, target.receipt.outcome, reply);
+        return outcome ?? reply;
       }
-      const operationKind =
-        data.operationKind ?? (creating ? "create" : "text");
-      if (!validOperationKind(creating, operationKind)) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      if (receiptDigestKey) await lockLegacyCanvasWrite(client, request.params.boardId, data.operationId);
-      const receiptRow = await readSpatialReceipt(client, data.operationId);
-      const id = creating
-        ? (data.stickyId ?? receiptRow?.sticky_id ?? randomUUID())
-        : request.params.stickyId!;
-      const binding = spatialBinding(auth.userId, access.teamId!, request.params.boardId, id, data, text, operationKind);
-      const receipt = spatialReceipt(receiptRow, binding, operationKind);
-      if (receipt.state === "conflict") {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      if (receipt.state === "replay") {
-        await options.beforeMutationCommit?.();
-        const renewed = await renewSession(client, auth.sessionDigest);
-        if (!renewed.allowed) {
-          if (!committed.has(client)) await client.query("ROLLBACK");
-          return reply.code(401).send({ code: "authentication_required" });
-        }
-        await commitOwned(client);
-        publishDeadline(auth.sessionDigest, renewed);
-        if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
-            permitNonce !== options.writerNonce?.())
-          return reply.code(503).send({ code: "writer_ownership_lost" });
-        return receipt.outcome;
-      }
-      if (receiptDigestKey && creating && await reservedForLegacySticky(client, request.params.boardId, id)) {
-        await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      const current = await client.query<{
-        text: string;
-        x: number;
-        y: number;
-        color: string;
-        version: string;
-      }>(
-        "SELECT text,x,y,color,version FROM stickies WHERE id=$1 AND board_id=$2 FOR UPDATE",
-        [id, request.params.boardId],
-      );
-      const version = current.rows[0] ? Number(current.rows[0].version) : 0;
-      if (receiptDigestKey && !creating && operationKind === "text" && current.rows[0] && !await checkLease(client, id)) {
-        await client.query("ROLLBACK");
-        return reply.code(403).send({ code: "connection_unavailable" });
-      }
-      const conflict = spatialVersionConflict(
-        current.rows[0],
-        creating,
-        data.expectedVersion,
-        id,
-      );
-      if (conflict !== undefined) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(409).send({
-          code: "version_conflict",
-          canonical: conflict,
-        });
-      }
-      const prior = current.rows[0];
-      if (receiptDigestKey && prior) {
-        if ((operationKind !== "text" && text !== prior.text) ||
-            (operationKind !== "position" && (data.x !== prior.x || data.y !== prior.y)) ||
-            (operationKind !== "color" && data.color !== prior.color)) {
-          await client.query("ROLLBACK");
-          return reply.code(409).send({ code: "version_conflict",
-            canonical: { ...prior, id, version } });
-        }
-
-      }
-      if (receiptDigestKey && prior && operationKind === "position" &&
-          !await canPersistOrderedStickyPosition(client, {
-            boardId: request.params.boardId, textLayout: await loadTextLayout(),
-          }, id, data.x, data.y)) {
-        await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
+      const { operationKind, id, binding, teamId } = target;
+      const current = await checkSpatialTarget(client, prepared, request.params.boardId, id, creating, operationKind, reply);
+      if (!current) return reply;
+      const { version, prior } = current;
       const next = version + 1;
-      await persistSpatialSticky(client, creating, {
-        id,
-        boardId: request.params.boardId,
-        text,
-        x: data.x,
-        y: data.y,
-        color: data.color,
-        version: next,
-      });
-      if (receiptDigestKey) {
-        const fields = creating ? createdStickyFields : [operationKind === "color" ? "colour" : operationKind];
-        await publishLegacyCanvasWrite(client, request.params.boardId, data.operationId, id, fields);
-      }
-      await client.query(
-        "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text,committed_x,committed_y,committed_color,operation_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        [
-          data.operationId,
-          auth.userId,
-          access.teamId!,
-          request.params.boardId,
-          id,
-          Buffer.from(binding, "hex"),
-          next,
-          text,
-          data.x,
-          data.y,
-          data.color,
-          operationKind,
-        ],
-      );
-      await options.beforeMutationCommit?.();
-      const renewed = await renewSession(client, auth.sessionDigest);
-      if (!renewed.allowed) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
-        return reply.code(401).send({ code: "authentication_required" });
-      }
-      if (receiptDigestKey && prior && operationKind === "text" && !await checkLease(client, id)) {
-        await client.query("ROLLBACK");
-        return reply.code(403).send({ code: "connection_unavailable" });
-      }
-      await commitOwned(client);
-      publishDeadline(auth.sessionDigest, renewed);
-      const outcome = {
-        id,
-        text,
-        x: data.x,
-        y: data.y,
-        color: data.color,
-        version: next,
-      };
-      if (writerPermitExpired(permitGeneration, options.writerGeneration?.()) ||
-          permitNonce !== options.writerNonce?.())
-        return reply.code(503).send({ code: "writer_ownership_lost" });
-      deliverCommittedSticky(request.params.boardId, permitGeneration, outcome, data.operationId);
+      await writeSpatialOutcome(client, prepared, request.params.boardId, teamId, id, creating, operationKind, next, binding);
+      const outcome = await commitSpatialOutcome(client, prepared, id, Boolean(prior), operationKind, request.params.boardId, next, reply);
+      if (!outcome) return reply;
       return reply.code(creating ? 201 : 200).send(outcome);
     } catch (error) {
-      if (!committed.has(client)) await client.query("ROLLBACK");
+      await rollbackUncommitted(client);
       throw error;
     } finally {
       client.release();
@@ -2064,7 +2289,7 @@ export function createApp(
         [current.sessionDigest],
       );
       if (!session.rowCount) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         socket.close(4401, "session_invalid");
         return;
       }
@@ -2073,20 +2298,20 @@ export function createApp(
         [request.params.boardId, current.userId],
       );
       if (!membership.rowCount) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         socket.close(4403, "membership_revoked");
         return;
       }
       const renewed = await renewSession(client, current.sessionDigest);
       if (!renewed.allowed) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         socket.close(4401, "session_invalid");
         return;
       }
       await commitOwned(client);
       publishDeadline(current.sessionDigest, renewed);
     } catch (error) {
-      if (!committed.has(client)) await client.query("ROLLBACK");
+      await rollbackUncommitted(client);
       throw error;
     } finally {
       client.release();
@@ -2136,6 +2361,19 @@ export function createApp(
     return { version: BigInt(rows[0]?.deadline_version ?? 0), at: started + Number(rows[0]?.delay_ms ?? 0) };
   }
 
+  function sendTeamsReadResult(
+    reply: FastifyReply, permit: Permit, action: "snapshot" | "tab" | "receipt",
+    result: unknown, denial: TeamsOriginDenial | undefined, diagnostic: (category: string) => void,
+  ) {
+    diagnostic(result ? "cut-result" : "cut-empty");
+    if (!ownsPermit(permit) || denial === "writer_ownership_lost") throw ownershipFailure();
+    if (denial === "session_invalid") return reply.code(401).send({ code: "authentication_required" });
+    if (action === "snapshot" && !result && !denial)
+      return reply.code(503).send({ code: "database_unavailable" });
+    if (!result) return reply.code(404).send({ code: "board_not_found" });
+    return reply.header("Cache-Control", "no-store").code(action === "tab" ? 201 : 200).send(result);
+  }
+
   async function teamsBoardRead(
     request: FastifyRequest<{ Params: { boardId: string; operationId?: string } }>,
     reply: FastifyReply,
@@ -2146,49 +2384,48 @@ export function createApp(
     };
     diagnostic("handler-enter");
     try {
-    const permit = httpPermits.get(request);
-    if (!permit?.generation || !permit.nonce || !ownsPermit(permit)) throw ownershipFailure();
-    diagnostic("auth-start");
-    const auth = await authenticate(request, pool);
-    diagnostic(auth ? "auth-ok" : "auth-denied");
-    if (!auth) return reply.code(401).send({ code: "authentication_required" });
-    if (action === "tab" && !protectedMutation(request, auth, publicOrigin))
-      return reply.code(403).send({ code: "request_protection_failed" });
-    const boardId = z.uuid().safeParse(request.params.boardId);
-    if (!boardId.success) return reply.code(404).send({ code: "board_not_found" });
-    diagnostic("pool-wait");
-    const client = await pool.connect();
-    diagnostic("pool-acquired");
-    try {
-      const { rows: [board] } = await client.query<{ team_id: string }>(
-        `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
+      const permit = httpPermits.get(request);
+      if (!permit?.generation || !permit.nonce || !ownsPermit(permit)) throw ownershipFailure();
+      diagnostic("auth-start");
+      const auth = await authenticate(request, pool);
+      diagnostic(auth ? "auth-ok" : "auth-denied");
+      if (!auth) return reply.code(401).send({ code: "authentication_required" });
+      if (action === "tab" && !protectedMutation(request, auth, publicOrigin))
+        return reply.code(403).send({ code: "request_protection_failed" });
+      const boardId = z.uuid().safeParse(request.params.boardId);
+      if (!boardId.success) return reply.code(404).send({ code: "board_not_found" });
+      diagnostic("pool-wait");
+      const client = await pool.connect();
+      diagnostic("pool-acquired");
+      try {
+        const { rows: [board] } = await client.query<{ team_id: string }>(
+          `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
          WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
-      );
-      if (!board) return reply.code(404).send({ code: "board_not_found" });
-      const origin = {
-        actorId: auth.userId, teamId: board.team_id, boardId: boardId.data,
-        sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation), writerNonce: permit.nonce,
-        isOriginCurrent: () => ownsPermit(permit),
-      };
-      const operationId = z.uuid().safeParse(request.params.operationId);
-      let denial: TeamsOriginDenial | undefined;
-      const recordDenial = (reason: TeamsOriginDenial) => { denial = reason; };
-      if (action === "snapshot") diagnostic("layout-start");
-      const layout = action === "snapshot" ? await loadTextLayout() : undefined;
-      if (action === "snapshot") diagnostic(layout ? "cut-start" : "cut-start-no-layout");
-      const result = action === "snapshot" ? await readAuthorizedTeamsSnapshot(client, origin, layout, recordDenial) :
-        action === "tab" ? await issueTeamsTabGrant(client, origin) :
-          operationId.success && await readAuthorizedTeamsReceipt(client, origin, operationId.data, recordDenial);
-      diagnostic(result ? "cut-result" : "cut-empty");
-      if (!ownsPermit(permit) || denial === "writer_ownership_lost") throw ownershipFailure();
-      if (denial === "session_invalid") return reply.code(401).send({ code: "authentication_required" });
-      if (action === "snapshot" && !result && !denial)
-        return reply.code(503).send({ code: "database_unavailable" });
-      if (!result) return reply.code(404).send({ code: "board_not_found" });
-      return reply.header("Cache-Control", "no-store").code(action === "tab" ? 201 : 200).send(result);
-    } finally {
-      client.release();
-    }
+        );
+        if (!board) return reply.code(404).send({ code: "board_not_found" });
+        const origin = {
+          actorId: auth.userId, teamId: board.team_id, boardId: boardId.data,
+          sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation), writerNonce: permit.nonce,
+          isOriginCurrent: () => ownsPermit(permit),
+        };
+        const operationId = z.uuid().safeParse(request.params.operationId);
+        let denial: TeamsOriginDenial | undefined;
+        const recordDenial = (reason: TeamsOriginDenial) => { denial = reason; };
+        let result;
+        if (action === "snapshot") {
+          diagnostic("layout-start");
+          const layout = await loadTextLayout();
+          diagnostic(layout ? "cut-start" : "cut-start-no-layout");
+          result = await readAuthorizedTeamsSnapshot(client, origin, layout, recordDenial);
+        } else if (action === "tab") {
+          result = await issueTeamsTabGrant(client, origin);
+        } else {
+          result = operationId.success && await readAuthorizedTeamsReceipt(client, origin, operationId.data, recordDenial);
+        }
+        return sendTeamsReadResult(reply, permit, action, result, denial, diagnostic);
+      } finally {
+        client.release();
+      }
     } finally { diagnostic("handler-exit"); }
   }
 
@@ -2201,17 +2438,17 @@ export function createApp(
   const leaseRequest = z.strictObject({
     action: z.enum(["acquire", "renew", "release"]), objectId: z.uuid(), tabProof: z.string().min(1).max(128),
     proof: z.strictObject({ leaseId: z.uuid(), token: z.string().min(1).max(128),
-      connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^(0|[1-9][0-9]{0,18})$/) }).optional(),
+      connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^(0|[1-9]\d{0,18})$/) }).optional(),
   }).refine(({ action, proof }) => action === "acquire" || proof !== undefined);
   const legacyTeamsProjection = z.object({
     id: z.uuid(), kind: z.literal("sticky"), text: z.string(), x: z.number(), y: z.number(),
-    colour: SPATIAL_MUTATION.shape.color, version: z.string().regex(/^[0-9]+$/),
+    colour: SPATIAL_MUTATION.shape.color, version: z.string().regex(/^\d+$/),
   });
   function captureLegacyLease(request: FastifyRequest<{ Params: { boardId: string } }>, permit: ReturnType<typeof capturePermit>) {
     const parsed = z.object({ legacyLease: legacyLeaseSchema }).safeParse(request.body);
     const key = parsed.success ? digest(parsed.data.legacyLease.tabProof).toString("hex") : "";
     const captured = teamsConnections.get(key);
-    return (auth: Auth) => async (client: PoolClient, objectId: string) => {
+    async function check(auth: Auth, client: PoolClient, objectId: string) {
       if (!parsed.success || !captured) return false;
       const { tabProof, proof } = parsed.data.legacyLease;
       const origin = captured.origin;
@@ -2225,7 +2462,8 @@ export function createApp(
       legacyLeaseResponses.add(request);
       httpConnectionChecks.set(request, current);
       return true;
-    };
+    }
+    return (auth: Auth) => check.bind(undefined, auth);
   }
 
   async function protectTeamsMutation<T extends { tabProof: string }>(
@@ -2321,432 +2559,483 @@ export function createApp(
     }
   });
 
-  app.after(() => {
-    app.get<{ Params: { boardId: string } }>("/ws/teams/v1/boards/:boardId", { websocket: true }, (socket, request) => {
-      const permit = capturePermit();
-      if (socket.protocol !== dualProofProfile) {
-        socket.close(4403, "request_protection_failed");
-        return;
-      }
-      if (!permit.generation || !permit.nonce || !ownsPermit(permit)) {
-        socket.close(1013, "writer_ownership_lost");
-        return;
-      }
-      const generation = String(permit.generation);
-      const nonce = permit.nonce;
-      let closed = false;
-      let busy = false;
-      let pongRequested = false;
-      let ready: TeamsConnection | undefined;
-      let connectionKey: string | undefined;
-      let cursor = "0";
-      let dropped = false;
-      const dropConnection = () => {
-        if (dropped || !connectionKey || !ready) return;
-        dropped = true;
-        const closedConnection = ready;
-        closeTeamsConnections.delete(connectionKey);
-        cursors.delete(closedConnection.ready.connectionId);
-        teamsConnections.delete(connectionKey);
-        if (teamTabs.get(ready.origin.tabId) === connectionKey) teamTabs.delete(ready.origin.tabId);
-        // Cleanup is best effort with bounded concurrent work. Expiry remains
-        // the fallback for process death, overload or a failed database call.
-        if (leaseCleanups >= 16 || !ownsPermit(permit)) return;
-        leaseCleanups++;
-        void pool.connect().then(async (client) => {
-          let discard = false;
-          try {
-            await retireTeamsConnectionLeases(client, closedConnection.origin, closedConnection.ready.connectionId);
-          } catch { discard = true; }
-          finally { client.release(discard); }
-        }).catch(() => {}).finally(() => { leaseCleanups--; });
-      };
-      const finish = (reason: TeamsDeliveryFailure | "database_unavailable" | "board_not_found") => {
-        if (closed) return;
-        closed = true;
-        dropConnection();
-        clearTimeout(firstFrame);
-        clearInterval(poll);
-        const code = reason === "session_invalid" ? 4401 : reason === "board_not_found" ? 1008 :
-          reason === "request_protection_failed" || reason === "membership_revoked" ? 4403 : 1013;
-        socket.close(code, reason);
-      };
-      const close = () => finish("request_protection_failed");
-      const unavailable = () => finish("database_unavailable");
-      const firstFrame = setTimeout(() => busy ? unavailable() : finish("backpressure_resync"), 2_000);
-      const current = () => !closed && socket.readyState === 1 && ownsPermit(permit);
-      const send = (message: unknown): TeamsDeliveryFailure | null => {
-        if (!ownsPermit(permit)) return "writer_ownership_lost";
-        if (!current()) return "backpressure_resync";
-        const serialized = JSON.stringify(message);
-        if (socket.bufferedAmount + Buffer.byteLength(serialized) > 128 * 1024) return "backpressure_resync";
-        socket.send(serialized);
-        return null;
-      };
-      let presenceFingerprint = "[]";
-      const reportedLeases = new Map<string, string>();
-      let cursorPublished = -Infinity;
-      async function deliver(pong = false) {
-        if (pong) pongRequested = true;
-        if (!ready || busy || !current()) return;
-        busy = true;
-        const { origin, ready: proof } = ready;
-        const client = await pool.connect();
-        try {
-          const peers = [];
-          for (const peer of teamsConnections.values()) {
-            if (peer.origin.boardId !== origin.boardId || peer.origin.teamId !== origin.teamId ||
-                peer.origin.writerGeneration !== origin.writerGeneration || !peer.origin.isOriginCurrent()) continue;
-            peers.push(peer.ready.connectionId);
-            if (peers.length > 64) return finish("backpressure_resync");
-          }
-          const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof,
-            cursor, (range, collaboration) => {
-              if (!range) return "request_protection_failed";
-              if (range.status === "gap")
-                return send({ type: "resync.required", reason: "gap", eventCursor: range.eventCursor }) ?? "backpressure_resync";
-              for (const event of range.events) {
-                const failure = send({ type: "board.committed", event });
-                if (failure) return failure;
-              }
-              cursor = range.eventCursor;
-              if (collaboration) {
-                const participants = new Map<string, { actorId: string; connectionId: string; displayName: string;
-                  cursor?: { x: number; y: number }; editingObjectId?: string }>();
-                const leases = new Map<string, string>();
-                for (const row of collaboration) {
-                  const point = cursors.get(row.connection_id);
-                  if (!participants.has(row.connection_id)) participants.set(row.connection_id, {
-                    actorId: row.actor_id, connectionId: row.connection_id, displayName: row.display_name,
-                    ...(point && performance.now() - point.at < 5_000 ? { cursor: point.point } : {}),
-                    ...(row.object_id ? { editingObjectId: row.object_id } : {}),
-                  });
-                  if (!row.object_id || !row.expires_at) continue;
-                  const frame = { type: "lease.changed", objectId: row.object_id, ownerConnectionId: row.connection_id,
-                    ownerDisplayName: row.display_name, expiresAt: row.expires_at.toISOString() };
-                  const fingerprint = JSON.stringify(frame);
-                  leases.set(row.object_id, fingerprint);
-                  if (reportedLeases.get(row.object_id) !== fingerprint) {
-                    const denied = send(frame);
-                    if (denied) return denied;
-                  }
-                }
-                for (const objectId of reportedLeases.keys()) {
-                  if (!leases.has(objectId)) {
-                    const denied = send({ type: "lease.changed", objectId, ownerConnectionId: null });
-                    if (denied) return denied;
-                  }
-                }
-                reportedLeases.clear();
-                for (const [objectId, fingerprint] of leases) reportedLeases.set(objectId, fingerprint);
-                const roster = [...participants.values()];
-                const fingerprint = JSON.stringify(roster);
-                if (fingerprint !== presenceFingerprint) {
-                  const denied = send({ type: "presence.changed", participants: roster });
-                  if (denied) return denied;
-                  presenceFingerprint = fingerprint;
-                }
-              }
-              if (!pongRequested) return null;
-              // The same authorized delivery services a ping received while
-              // it was waiting; no parallel or unfenced pong is sent.
-              pongRequested = false;
-              return send({ type: "session.pong" });
-            }, peers);
-          if (failure) finish(failure);
-        } finally {
-          client.release();
-          busy = false;
-        }
-      }
-      const poll = setInterval(() => {
-        if (!current()) finish("writer_ownership_lost");
-        else void deliver().catch(unavailable);
-      }, 500);
-      socket.once("close", () => {
-        closed = true;
-        dropConnection();
-        clearTimeout(firstFrame);
-        clearInterval(poll);
-      });
-      socket.on("error", () => finish("backpressure_resync"));
-      socket.on("message", (data, binary) => {
-        const value = data.toString();
-        if (binary || Buffer.byteLength(value) > 2048) { close(); return; }
-        if (ready) {
-          if (value === '{"type":"ping"}') { void deliver(true).catch(unavailable); return; }
-          let input: unknown;
-          try { input = JSON.parse(value); } catch { return; }
-          const update = cursorFrame.safeParse(input);
-          const now = performance.now();
-          if (update.success && current() && now - cursorPublished >= 100) {
-            cursorPublished = now;
-            const id = ready.ready.connectionId;
-            if (update.data.cursor) {
-              const { x, y } = update.data.cursor;
-              // The board wire schema uses quarter-unit coordinates.
-              cursors.set(id, { point: { x: Math.round(x * 4) / 4, y: Math.round(y * 4) / 4 }, at: now });
-            }
-            else cursors.delete(id);
-          }
-          return;
-        }
-        if (busy) { close(); return; }
-        busy = true;
-        void (async () => {
-          let input: unknown;
-          try { input = JSON.parse(value); } catch { close(); return; }
-          const frame = z.strictObject({ type: z.literal("subscribe"), tabProof: z.string().max(128),
-            afterCursor: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional() }).safeParse(input);
-          const boardId = z.uuid().safeParse(request.params.boardId);
-          if (!frame.success || !boardId.success) return close();
-          if (!current()) return finish("writer_ownership_lost");
-          const auth = await authenticate(request, pool);
-          if (!auth) return finish("session_invalid");
-          if (!protectedWebSocket(request, auth, publicOrigin)) return close();
-          if (!current()) return finish("writer_ownership_lost");
-          const client = await pool.connect();
-          try {
-            const { rows: [board] } = await client.query<{ team_id: string }>(
-              `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
-               WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
-            );
-            if (!board) return finish("board_not_found");
-            if (!current()) return finish("writer_ownership_lost");
-            const acceptance = await acceptTeamsContinuity(client, {
-              actorId: auth.userId, teamId: board.team_id, boardId: boardId.data, sessionDigest: auth.sessionDigest,
-              writerGeneration: generation, writerNonce: nonce, isOriginCurrent: current,
-            }, socket.protocol, frame.data.tabProof);
-            if ("denied" in acceptance) return finish(acceptance.denied);
-            const { origin, ready: proof } = acceptance;
-            const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof, null, () => {
-              const failure = send(proof);
-              if (failure) return failure;
-              const oldKey = teamTabs.get(origin.tabId);
-              if (oldKey) closeTeamsConnections.get(oldKey)?.("backpressure_resync");
-              ready = acceptance;
-              connectionKey = digest(proof.commandProof).toString("hex");
-              teamsConnections.set(connectionKey, acceptance);
-              closeTeamsConnections.set(connectionKey, finish);
-              teamTabs.set(origin.tabId, connectionKey);
-              return null;
-            });
-            if (failure) return finish(failure);
-            cursor = frame.data.afterCursor ?? proof.eventCursor;
-            clearTimeout(firstFrame);
-          } finally {
-            client.release();
-          }
-        })().catch(unavailable).finally(() => { busy = false; });
-      });
-    });
 
-    app.get<{ Params: { boardId: string }; Querystring: { recovery?: string } }>(
-      "/ws/boards/:boardId",
-      { websocket: true },
-      async (socket, request) => {
-        const permit = capturePermit();
-        const auth = await authenticate(request, pool);
-        if (!auth) {
-          socket.close(4401, "session_invalid");
+  async function retireSocketLeases(client: PoolClient, connection: TeamsConnection) {
+    let discard = false;
+    try {
+      await retireTeamsConnectionLeases(client, connection.origin, connection.ready.connectionId);
+    } catch { discard = true; }
+    finally { client.release(discard); }
+  }
+
+  function handleTeamsSocket(socket: WebSocket, request: FastifyRequest<{ Params: { boardId: string } }>) {
+    const permit = capturePermit();
+    if (socket.protocol !== dualProofProfile) {
+      socket.close(4403, "request_protection_failed");
+      return;
+    }
+    if (!permit.generation || !permit.nonce || !ownsPermit(permit)) {
+      socket.close(1013, "writer_ownership_lost");
+      return;
+    }
+    const generation = String(permit.generation);
+    const nonce = permit.nonce;
+    let closed = false;
+    let busy = false;
+    let pongRequested = false;
+    let ready: TeamsConnection | undefined;
+    let connectionKey: string | undefined;
+    let cursor = "0";
+    let dropped = false;
+    const dropConnection = () => {
+      if (dropped || !connectionKey || !ready) return;
+      dropped = true;
+      const closedConnection = ready;
+      closeTeamsConnections.delete(connectionKey);
+      cursors.delete(closedConnection.ready.connectionId);
+      teamsConnections.delete(connectionKey);
+      if (teamTabs.get(ready.origin.tabId) === connectionKey) teamTabs.delete(ready.origin.tabId);
+      // Cleanup is best effort with bounded concurrent work. Expiry remains
+      // the fallback for process death, overload or a failed database call.
+      if (leaseCleanups >= 16 || !ownsPermit(permit)) return;
+      leaseCleanups++;
+      pool.connect().then((client) => retireSocketLeases(client, closedConnection)).catch(() => {}).finally(() => { leaseCleanups--; });
+    };
+    const finish = (reason: TeamsDeliveryFailure | "database_unavailable" | "board_not_found") => {
+      if (closed) return;
+      closed = true;
+      dropConnection();
+      clearTimeout(firstFrame);
+      clearInterval(poll);
+      socket.close(teamsSocketCloseCode(reason), reason);
+    };
+    const close = () => finish("request_protection_failed");
+    const unavailable = () => finish("database_unavailable");
+    const firstFrame = setTimeout(() => busy ? unavailable() : finish("backpressure_resync"), 2_000);
+    const current = () => !closed && socket.readyState === 1 && ownsPermit(permit);
+    const send = (message: unknown): TeamsDeliveryFailure | null => {
+      if (!ownsPermit(permit)) return "writer_ownership_lost";
+      if (!current()) return "backpressure_resync";
+      const serialized = JSON.stringify(message);
+      if (socket.bufferedAmount + Buffer.byteLength(serialized) > 128 * 1024) return "backpressure_resync";
+      socket.send(serialized);
+      return null;
+    };
+    let presenceFingerprint = "[]";
+    const reportedLeases = new Map<string, string>();
+    let cursorPublished = -Infinity;
+    type SendDelivery = Parameters<typeof deliverTeamsConnection>[5];
+
+    type CollaborationRow = NonNullable<Parameters<SendDelivery>[1]>[number];
+    type Participant = {
+      actorId: string;
+      connectionId: string;
+      displayName: string;
+      cursor?: { x: number; y: number };
+      editingObjectId?: string;
+    };
+
+    function collectParticipant(participants: Map<string, Participant>, row: CollaborationRow) {
+      const point = cursors.get(row.connection_id);
+      if (participants.has(row.connection_id)) return;
+      participants.set(row.connection_id, {
+        actorId: row.actor_id, connectionId: row.connection_id, displayName: row.display_name,
+        ...(point && performance.now() - point.at < 5_000 ? { cursor: point.point } : {}),
+        ...(row.object_id ? { editingObjectId: row.object_id } : {}),
+      });
+    }
+
+    function sendActiveLease(row: CollaborationRow, leases: Map<string, string>) {
+      if (!row.object_id || !row.expires_at) return null;
+      const frame = { type: "lease.changed", objectId: row.object_id, ownerConnectionId: row.connection_id,
+        ownerDisplayName: row.display_name, expiresAt: row.expires_at.toISOString() };
+      const fingerprint = JSON.stringify(frame);
+      leases.set(row.object_id, fingerprint);
+      if (reportedLeases.get(row.object_id) === fingerprint) return null;
+      return send(frame);
+    }
+
+    function reconcileReportedLeases(leases: Map<string, string>) {
+      for (const objectId of reportedLeases.keys()) {
+        if (leases.has(objectId)) continue;
+        const denied = send({ type: "lease.changed", objectId, ownerConnectionId: null });
+        if (denied) return denied;
+      }
+      reportedLeases.clear();
+      for (const [objectId, fingerprint] of leases) reportedLeases.set(objectId, fingerprint);
+      return null;
+    }
+
+    function sendRoster(collaboration: CollaborationRow[]): TeamsDeliveryFailure | null {
+      const participants = new Map<string, Participant>();
+      const leases = new Map<string, string>();
+      for (const row of collaboration) {
+        collectParticipant(participants, row);
+        const denied = sendActiveLease(row, leases);
+        if (denied) return denied;
+      }
+      const deniedLease = reconcileReportedLeases(leases);
+      if (deniedLease) return deniedLease;
+      const roster = [...participants.values()];
+      const fingerprint = JSON.stringify(roster);
+      if (fingerprint === presenceFingerprint) return null;
+      const deniedPresence = send({ type: "presence.changed", participants: roster });
+      if (deniedPresence) return deniedPresence;
+      presenceFingerprint = fingerprint;
+      return null;
+    }
+
+    const sendDelivery: SendDelivery = (range, collaboration) => {
+      if (!range) return "request_protection_failed";
+      if (range.status === "gap")
+        return send({ type: "resync.required", reason: "gap", eventCursor: range.eventCursor }) ?? "backpressure_resync";
+      for (const event of range.events) {
+        const failure = send({ type: "board.committed", event });
+        if (failure) return failure;
+      }
+      cursor = range.eventCursor;
+      if (collaboration) {
+        const denied = sendRoster(collaboration);
+        if (denied) return denied;
+      }
+      if (!pongRequested) return null;
+      // The same authorized delivery services a ping received while
+      // it was waiting; no parallel or unfenced pong is sent.
+      pongRequested = false;
+      return send({ type: "session.pong" });
+    };
+
+    async function deliver(pong = false) {
+      if (pong) pongRequested = true;
+      if (!ready || busy || !current()) return;
+      busy = true;
+      const { origin, ready: proof } = ready;
+      const client = await pool.connect();
+      try {
+        const peers = [];
+        for (const peer of teamsConnections.values()) {
+          if (peer.origin.boardId !== origin.boardId || peer.origin.teamId !== origin.teamId ||
+              peer.origin.writerGeneration !== origin.writerGeneration || !peer.origin.isOriginCurrent()) continue;
+          peers.push(peer.ready.connectionId);
+          if (peers.length > 64) return finish("backpressure_resync");
+        }
+        const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof,
+          cursor, sendDelivery, peers);
+        if (failure) finish(failure);
+      } finally {
+        client.release();
+        busy = false;
+      }
+    }
+    const poll = setInterval(() => {
+      if (!current()) finish("writer_ownership_lost");
+      else deliver().catch(unavailable);
+    }, 500);
+    socket.once("close", () => {
+      closed = true;
+      dropConnection();
+      clearTimeout(firstFrame);
+      clearInterval(poll);
+    });
+    socket.on("error", () => finish("backpressure_resync"));
+    async function subscribe(value: string) {
+      let input: unknown;
+      try { input = JSON.parse(value); } catch { close(); return; }
+      const frame = z.strictObject({ type: z.literal("subscribe"), tabProof: z.string().max(128),
+        afterCursor: z.string().regex(/^(0|[1-9]\d{0,18})$/).optional() }).safeParse(input);
+      const boardId = z.uuid().safeParse(request.params.boardId);
+      if (!frame.success || !boardId.success) return close();
+      if (!current()) return finish("writer_ownership_lost");
+      const auth = await authenticate(request, pool);
+      if (!auth) return finish("session_invalid");
+      if (!protectedWebSocket(request, auth, publicOrigin)) return close();
+      if (!current()) return finish("writer_ownership_lost");
+      const client = await pool.connect();
+      try {
+        const { rows: [board] } = await client.query<{ team_id: string }>(
+          `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
+               WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
+        );
+        if (!board) return finish("board_not_found");
+        if (!current()) return finish("writer_ownership_lost");
+        const acceptance = await acceptTeamsContinuity(client, {
+          actorId: auth.userId, teamId: board.team_id, boardId: boardId.data, sessionDigest: auth.sessionDigest,
+          writerGeneration: generation, writerNonce: nonce, isOriginCurrent: current,
+        }, socket.protocol, frame.data.tabProof);
+        if ("denied" in acceptance) return finish(acceptance.denied);
+        const { origin, ready: proof } = acceptance;
+        const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof, null, () => {
+          const failure = send(proof);
+          if (failure) return failure;
+          const oldKey = teamTabs.get(origin.tabId);
+          if (oldKey) closeTeamsConnections.get(oldKey)?.("backpressure_resync");
+          ready = acceptance;
+          connectionKey = digest(proof.commandProof).toString("hex");
+          teamsConnections.set(connectionKey, acceptance);
+          closeTeamsConnections.set(connectionKey, finish);
+          teamTabs.set(origin.tabId, connectionKey);
+          return null;
+        });
+        if (failure) return finish(failure);
+        cursor = frame.data.afterCursor ?? proof.eventCursor;
+        clearTimeout(firstFrame);
+      } finally {
+        client.release();
+      }
+    }
+
+    socket.on("message", (data, binary) => {
+      const value = socketMessageText(data);
+      if (binary || Buffer.byteLength(value) > 2048) { close(); return; }
+      if (ready) {
+        if (value === '{"type":"ping"}') {
+          deliver(true).catch(unavailable);
           return;
         }
-        if (!protectedWebSocket(request, auth, publicOrigin)) {
-          socket.close(4403, "request_protection_failed");
-          return;
+        let input: unknown;
+        try { input = JSON.parse(value); } catch { return; }
+        const update = cursorFrame.safeParse(input);
+        const now = performance.now();
+        if (update.success && current() && now - cursorPublished >= 100) {
+          cursorPublished = now;
+          const id = ready.ready.connectionId;
+          if (update.data.cursor) {
+            const { x, y } = update.data.cursor;
+            // The board wire schema uses quarter-unit coordinates.
+            cursors.set(id, { point: { x: Math.round(x * 4) / 4, y: Math.round(y * 4) / 4 }, at: now });
+          }
+          else cursors.delete(id);
         }
-        let set = subscriptions.get(request.params.boardId) ?? new Set<Subscription>();
-        const subscription: Subscription = {
-          userId: auth.userId,
-          teamId: "",
-          sessionDigest: auth.sessionDigest.toString("hex"),
-          socket,
-          invalidated: false,
-          orderedLegacy: Boolean(receiptDigestKey && request.query?.recovery === "ordered"),
-        };
-        let sessionExpiryTimer: ReturnType<typeof setTimeout> | undefined;
-        let hardExpiryTimer: ReturnType<typeof setTimeout> | undefined;
-        const currentPermit = () => ownsPermit(permit);
-        const invalidate = (code: number, reason: string) => {
-          subscription.invalidated = true;
-          clearTimeout(sessionExpiryTimer);
-          clearTimeout(hardExpiryTimer);
-          set.delete(subscription);
-          if (!set.size && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
-          if (subscription.generationSubscription)
-            deliveries.unsubscribe(subscription.generationSubscription);
-          socket.close(code, reason);
-        };
-        subscription.armDeadline = (deadline) => {
-          if (subscription.invalidated ||
-              (subscription.deadline && subscription.deadline.version > deadline.version)) return;
-          clearTimeout(sessionExpiryTimer);
-          clearTimeout(hardExpiryTimer);
-          subscription.deadline = deadline;
-          sessionExpiryTimer = setTimeout(() => {
-            void (async () => {
-              if (subscription.deadline !== deadline || subscription.invalidated) return;
-              if (!currentPermit()) {
-                invalidate(1013, "writer_ownership_lost");
-                return;
-              }
-              hardExpiryTimer = setTimeout(() => {
-                if (!subscription.invalidated && subscription.deadline === deadline)
-                  invalidate(4401, "session_invalid");
-              }, 1_000);
-              hardExpiryTimer.unref();
-              if (await transitionExpiredSession(auth, deadline, permit)) {
-                invalidate(4401, "session_invalid");
-              } else if (subscription.deadline === deadline && !subscription.invalidated) {
-                const nextDeadline = await readSessionDeadline(auth);
-                if (subscription.deadline === deadline)
-                  subscription.armDeadline?.(nextDeadline);
-              }
-            })().catch((error: unknown) => {
-              if (subscription.deadline !== deadline || subscription.invalidated) return;
-              invalidate(1013, error instanceof Error && error.message === "writer_ownership_lost"
-                ? "writer_ownership_lost" : "database_unavailable");
-            });
-          }, Math.max(1, Math.ceil(deadline.at - performance.now())));
-          sessionExpiryTimer.unref();
-        };
-        const admission = await pool.connect();
-        let firstDeadline: SessionDeadline;
-        try {
-          if (!(await beginAuthorityTransaction(admission, permit))) {
-            invalidate(1013, "writer_ownership_lost");
-            return;
-          }
-          const active = await admission.query(
-            "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR SHARE",
-            [auth.sessionDigest],
-          );
-          if (!active.rowCount) {
-            if (!committed.has(admission)) await admission.query("ROLLBACK");
-            invalidate(4401, "session_invalid");
-            return;
-          }
-          const allowed = await admission.query<{ team_id: string }>(
-            "SELECT 1,b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
-            [request.params.boardId, auth.userId],
-          );
-          if (!allowed.rowCount) {
-            if (!committed.has(admission)) await admission.query("ROLLBACK");
-            invalidate(1008, "board_not_found");
-            return;
-          }
-          subscription.teamId = allowed.rows[0]!.team_id;
-          firstDeadline = await readSessionDeadline(auth, admission);
-          const currentSet = subscriptions.get(request.params.boardId);
-          if (currentSet && currentSet !== set) {
-            // Another socket may have installed its bucket while admission waited.
-            set = currentSet;
-          }
-          set.add(subscription);
-          subscriptions.set(request.params.boardId, set);
-          await commitOwned(admission);
-        } catch {
-          if (!committed.has(admission)) await admission.query("ROLLBACK").catch(() => {});
-          invalidate(1013, currentPermit() ? "database_unavailable" : "writer_ownership_lost");
-          return;
-        } finally {
-          admission.release();
-        }
-        if (subscription.invalidated) return;
-        if (!currentPermit()) {
+        return;
+      }
+      if (busy) { close(); return; }
+      busy = true;
+      subscribe(value).catch(unavailable).finally(() => { busy = false; });
+    });
+  }
+
+  async function handleLegacySocket(
+    socket: WebSocket,
+    request: FastifyRequest<{ Params: { boardId: string }; Querystring: { recovery?: string } }>,
+  ) {
+    const permit = capturePermit();
+    const authenticated = await authenticate(request, pool);
+    if (!authenticated) {
+      socket.close(4401, "session_invalid");
+      return;
+    }
+    const auth: Auth = authenticated;
+    if (!protectedWebSocket(request, auth, publicOrigin)) {
+      socket.close(4403, "request_protection_failed");
+      return;
+    }
+    let set = subscriptions.get(request.params.boardId) ?? new Set<Subscription>();
+    const subscription: Subscription = {
+      userId: auth.userId,
+      teamId: "",
+      sessionDigest: auth.sessionDigest.toString("hex"),
+      socket,
+      invalidated: false,
+      orderedLegacy: Boolean(receiptDigestKey && request.query?.recovery === "ordered"),
+    };
+    let sessionExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+    const currentPermit = () => ownsPermit(permit);
+    const invalidate = (code: number, reason: string) => {
+      subscription.invalidated = true;
+      clearTimeout(sessionExpiryTimer);
+      clearTimeout(hardExpiryTimer);
+      set.delete(subscription);
+      if (!set.size && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
+      if (subscription.generationSubscription)
+        deliveries.unsubscribe(subscription.generationSubscription);
+      socket.close(code, reason);
+    };
+    async function expireSocketDeadline(deadline: SessionDeadline) {
+      if (subscription.deadline !== deadline || subscription.invalidated) return;
+      if (!currentPermit()) {
+        invalidate(1013, "writer_ownership_lost");
+        return;
+      }
+      hardExpiryTimer = setTimeout(() => {
+        if (!subscription.invalidated && subscription.deadline === deadline)
+          invalidate(4401, "session_invalid");
+      }, 1_000);
+      hardExpiryTimer.unref();
+      if (await transitionExpiredSession(auth, deadline, permit)) {
+        invalidate(4401, "session_invalid");
+      } else if (subscription.deadline === deadline && !subscription.invalidated) {
+        const nextDeadline = await readSessionDeadline(auth);
+        if (subscription.deadline === deadline)
+          subscription.armDeadline?.(nextDeadline);
+      }
+    }
+
+    function handleDeadlineError(deadline: SessionDeadline, error: unknown) {
+      if (subscription.deadline !== deadline || subscription.invalidated) return;
+      invalidate(1013, error instanceof Error && error.message === "writer_ownership_lost"
+        ? "writer_ownership_lost" : "database_unavailable");
+    }
+
+    subscription.armDeadline = (deadline) => {
+      if (subscription.invalidated ||
+          (subscription.deadline && subscription.deadline.version > deadline.version)) return;
+      clearTimeout(sessionExpiryTimer);
+      clearTimeout(hardExpiryTimer);
+      subscription.deadline = deadline;
+      sessionExpiryTimer = setTimeout(() => {
+        expireSocketDeadline(deadline).catch(handleDeadlineError.bind(undefined, deadline));
+      }, Math.max(1, Math.ceil(deadline.at - performance.now())));
+      sessionExpiryTimer.unref();
+    };
+    async function admitSubscription() {
+      const admission = await pool.connect();
+      let firstDeadline: SessionDeadline;
+      try {
+        if (!(await beginAuthorityTransaction(admission, permit))) {
           invalidate(1013, "writer_ownership_lost");
           return;
         }
-        subscription.armDeadline(firstDeadline);
-        const expiryTimer = setInterval(() => {
-          void closeInactiveSubscription(
-            socket,
-            subscription,
-            set,
-            auth,
-            request.params.boardId,
-          ).catch(socket.close.bind(socket, 1013, "database_unavailable"));
-        }, 500);
-        const generation = permit.generation;
-        if (!subscription.orderedLegacy && generation !== undefined && generation !== null) {
-          deliveries.activate(generation);
-          subscription.generationSubscription = deliveries.subscribe(
-            generation,
-            (message) => { if (currentPermit()) sendProtected(subscription, message); },
-            request.params.boardId,
-          );
+        const active = await admission.query(
+          "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR SHARE",
+          [auth.sessionDigest],
+        );
+        if (!active.rowCount) {
+          if (!committed.has(admission)) await admission.query("ROLLBACK");
+          invalidate(4401, "session_invalid");
+          return;
         }
-        let cursor: string | undefined;
-        let cutBusy = false;
-        let cutTimer: ReturnType<typeof setInterval> | undefined;
-        const notifyCut = async () => {
-          if (cutBusy || subscription.invalidated || socket.readyState !== 1) return;
-          cutBusy = true;
-          let connection: PoolClient | undefined;
-          try {
-            if (!permit.generation || !permit.nonce || !currentPermit()) {
-              invalidate(1013, "writer_ownership_lost"); return;
-            }
-            connection = await pool.connect();
-            let denial: TeamsOriginDenial | undefined;
-            const outcome = await notifyAuthorizedBoardCut(connection, {
-              actorId: auth.userId, teamId: subscription.teamId, boardId: request.params.boardId,
-              sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation),
-              writerNonce: permit.nonce,
-              isOriginCurrent: () => currentPermit() && !subscription.invalidated && socket.readyState === 1,
-            }, (next) => {
-              if (next === cursor) return;
-              const frame = JSON.stringify({ type: cursor === undefined ? "subscription.ready" : "board.cut", eventCursor: next });
-              if (socket.bufferedAmount + Buffer.byteLength(frame) > 128 * 1024) {
-                invalidate(1013, "backpressure_resync"); return;
-              }
-              socket.send(frame);
-              cursor = next;
-            }, (reason) => { denial = reason; });
-            if (outcome === null && !subscription.invalidated) {
-              if (denial === "session_invalid") invalidate(4401, denial);
-              else if (denial === "membership_revoked") invalidate(4403, denial);
-              else invalidate(1013, denial === "writer_ownership_lost" ? denial : "database_unavailable");
-            }
-          } catch {
-            if (!subscription.invalidated) invalidate(1013, "database_unavailable");
-          } finally { connection?.release(); cutBusy = false; }
-        };
-        if (subscription.orderedLegacy) {
-          cutTimer = setInterval(() => void notifyCut(), 250);
-          socket.once("close", () => clearInterval(cutTimer));
-          void notifyCut();
-        } else {
-          socket.send(JSON.stringify({ type: "subscription.ready" }));
+        const allowed = await admission.query<{ team_id: string }>(
+          "SELECT 1,b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
+          [request.params.boardId, auth.userId],
+        );
+        if (!allowed.rowCount) {
+          if (!committed.has(admission)) await admission.query("ROLLBACK");
+          invalidate(1008, "board_not_found");
+          return;
         }
-        options.logger?.event("subscription.lifecycle", {
-          result: "opened",
-          actorId: auth.userId,
-          targetId: request.params.boardId,
-        });
-        socket.on("message", (data, isBinary) => {
-          if (isBinary || data.toString() !== "ping" || subscription.invalidated) return;
-          void answerSocketMessage(socket, request, permit, subscription).catch(
-            socket.close.bind(socket, 1013, "database_unavailable"),
-          );
-        });
-        socket.on("close", () => {
-          subscription.invalidated = true;
-          pendingTerminations.delete(subscription);
-          clearInterval(expiryTimer);
-          clearTimeout(sessionExpiryTimer);
-          clearTimeout(hardExpiryTimer);
-          set.delete(subscription);
-          if (subscription.generationSubscription)
-            deliveries.unsubscribe(subscription.generationSubscription);
-          if (set.size === 0 && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
-          options.logger?.event("subscription.lifecycle", {
-            result: "closed",
-            actorId: auth.userId,
-            targetId: request.params.boardId,
-          });
-        });
-      },
+        subscription.teamId = allowed.rows[0]!.team_id;
+        firstDeadline = await readSessionDeadline(auth, admission);
+        const currentSet = subscriptions.get(request.params.boardId);
+        if (currentSet && currentSet !== set) {
+          // Another socket may have installed its bucket while admission waited.
+          set = currentSet;
+        }
+        set.add(subscription);
+        subscriptions.set(request.params.boardId, set);
+        await commitOwned(admission);
+      } catch {
+        if (!committed.has(admission)) await admission.query("ROLLBACK").catch(() => {});
+        invalidate(1013, currentPermit() ? "database_unavailable" : "writer_ownership_lost");
+        return;
+      } finally {
+        admission.release();
+      }
+      return firstDeadline;
+    }
+
+    const firstDeadline = await admitSubscription();
+    if (!firstDeadline) return;
+    if (subscription.invalidated) return;
+    if (!currentPermit()) {
+      invalidate(1013, "writer_ownership_lost");
+      return;
+    }
+    subscription.armDeadline(firstDeadline);
+    const expiryTimer = setInterval(() => {
+      closeInactiveSubscription(
+        socket,
+        subscription,
+        set,
+        auth,
+        request.params.boardId,
+      ).catch(socket.close.bind(socket, 1013, "database_unavailable"));
+    }, 500);
+    const generation = permit.generation;
+    if (!subscription.orderedLegacy && generation !== undefined && generation !== null) {
+      deliveries.activate(generation);
+      subscription.generationSubscription = deliveries.subscribe(
+        generation,
+        (message) => { if (currentPermit()) sendProtected(subscription, message); },
+        request.params.boardId,
+      );
+    }
+    let cursor: string | undefined;
+    let cutBusy = false;
+    let cutTimer: ReturnType<typeof setInterval> | undefined;
+    const notifyCut = async () => {
+      if (cutBusy || subscription.invalidated || socket.readyState !== 1) return;
+      cutBusy = true;
+      let connection: PoolClient | undefined;
+      try {
+        if (!permit.generation || !permit.nonce || !currentPermit()) {
+          invalidate(1013, "writer_ownership_lost"); return;
+        }
+        connection = await pool.connect();
+        let denial: TeamsOriginDenial | undefined;
+        const outcome = await notifyAuthorizedBoardCut(connection, {
+          actorId: auth.userId, teamId: subscription.teamId, boardId: request.params.boardId,
+          sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation),
+          writerNonce: permit.nonce,
+          isOriginCurrent: () => currentPermit() && !subscription.invalidated && socket.readyState === 1,
+        }, (next) => {
+          if (next === cursor) return;
+          const frame = JSON.stringify({ type: cursor === undefined ? "subscription.ready" : "board.cut", eventCursor: next });
+          if (socket.bufferedAmount + Buffer.byteLength(frame) > 128 * 1024) {
+            invalidate(1013, "backpressure_resync"); return;
+          }
+          socket.send(frame);
+          cursor = next;
+        }, (reason) => { denial = reason; });
+        if (outcome === null && !subscription.invalidated) {
+          if (denial === "session_invalid") invalidate(4401, denial);
+          else if (denial === "membership_revoked") invalidate(4403, denial);
+          else invalidate(1013, denial === "writer_ownership_lost" ? denial : "database_unavailable");
+        }
+      } catch {
+        if (!subscription.invalidated) invalidate(1013, "database_unavailable");
+      } finally { connection?.release(); cutBusy = false; }
+    };
+    if (subscription.orderedLegacy) {
+      cutTimer = setInterval(() => { notifyCut(); }, 250);
+      socket.once("close", () => clearInterval(cutTimer));
+      notifyCut();
+    } else {
+      socket.send(JSON.stringify({ type: "subscription.ready" }));
+    }
+    options.logger?.event("subscription.lifecycle", {
+      result: "opened",
+      actorId: auth.userId,
+      targetId: request.params.boardId,
+    });
+    socket.on("message", (data, isBinary) => {
+      if (isBinary || socketMessageText(data) !== "ping" || subscription.invalidated) return;
+      answerSocketMessage(socket, request, permit, subscription).catch(
+        socket.close.bind(socket, 1013, "database_unavailable"),
+      );
+    });
+    socket.on("close", () => {
+      subscription.invalidated = true;
+      pendingTerminations.delete(subscription);
+      clearInterval(expiryTimer);
+      clearTimeout(sessionExpiryTimer);
+      clearTimeout(hardExpiryTimer);
+      set.delete(subscription);
+      if (subscription.generationSubscription)
+        deliveries.unsubscribe(subscription.generationSubscription);
+      if (set.size === 0 && subscriptions.get(request.params.boardId) === set) subscriptions.delete(request.params.boardId);
+      options.logger?.event("subscription.lifecycle", {
+        result: "closed",
+        actorId: auth.userId,
+        targetId: request.params.boardId,
+      });
+    });
+  }
+
+  app.after(() => {
+    app.get<{ Params: { boardId: string } }>("/ws/teams/v1/boards/:boardId", { websocket: true }, handleTeamsSocket);
+    app.get<{ Params: { boardId: string }; Querystring: { recovery?: string } }>(
+      "/ws/boards/:boardId", { websocket: true }, handleLegacySocket,
     );
   });
   return app;
@@ -2927,6 +3216,101 @@ type LegacyMutation = {
   committed(): boolean;
 };
 
+async function replayLegacyMutation(
+  client: PoolClient, reply: FastifyReply, { beforeCommit, sessionDigest, commit }: LegacyMutation,
+  receipt: { request_digest: Buffer; committed_text: string; committed_version: string; sticky_id: string },
+  bindTarget: (target: string) => string,
+) {
+  if (receipt.request_digest.toString("hex") !== bindTarget(receipt.sticky_id)) {
+    await client.query("ROLLBACK");
+    reply.code(409).send({ code: "operation_conflict" });
+    return null;
+  }
+  await beforeCommit?.();
+  const renewal = await renewSession(client, sessionDigest);
+  if (!renewal.allowed) {
+    await client.query("ROLLBACK");
+    reply.code(401).send({ code: "authentication_required" });
+    return null;
+  }
+  await commit(client);
+  return {
+    renewal,
+    replay: true,
+    id: receipt.sticky_id,
+    text: receipt.committed_text,
+    version: Number(receipt.committed_version),
+  };
+}
+
+async function admitLegacyMutation(
+  client: PoolClient,
+  reply: FastifyReply,
+  { writerGeneration, writerNonce, sessionDigest, boardId, userId }: LegacyMutation,
+) {
+  if (!(await lockWriterGeneration(client, writerGeneration, writerNonce))) {
+    await client.query("ROLLBACK");
+    reply.code(503).send({ code: "writer_ownership_lost" });
+    return null;
+  }
+  const session = await client.query(
+    "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
+    [sessionDigest],
+  );
+  if (!session.rowCount) {
+    await client.query("ROLLBACK");
+    reply.code(401).send({ code: "authentication_required" });
+    return null;
+  }
+  const access = await client.query<{ team_id: string }>(
+    "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR UPDATE OF m",
+    [boardId, userId],
+  );
+  const teamId = access.rows[0]?.team_id;
+  if (!teamId) {
+    await client.query("ROLLBACK");
+    reply.code(404).send({ code: "board_not_found" });
+    return null;
+  }
+  return teamId;
+}
+
+async function persistLegacyMutation(
+  client: PoolClient,
+  { boardId, text, canvasCut, operationId, userId }: LegacyMutation,
+  teamId: string,
+  rows: { id: string; text: string; version: string }[],
+  stickyId: string,
+  version: number,
+  bindTarget: (target: string) => string,
+) {
+  if (rows[0])
+    await client.query(
+      "UPDATE stickies SET text=$2,version=$3,updated_at=now() WHERE id=$1",
+      [stickyId, text, version],
+    );
+  else
+    await client.query(
+      "INSERT INTO stickies(id,board_id,text,version) VALUES($1,$2,$3,$4)",
+      [stickyId, boardId, text, version],
+    );
+  if (canvasCut) await publishLegacyCanvasWrite(client, boardId, operationId, stickyId,
+    rows[0] ? ["text"] : createdStickyFields);
+  await client.query(
+    "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+    [
+      operationId,
+      userId,
+      teamId,
+      boardId,
+      stickyId,
+      Buffer.from(bindTarget(stickyId), "hex"),
+      version,
+      text,
+    ],
+  );
+}
+
 async function mutate(
   client: PoolClient,
   reply: FastifyReply,
@@ -2938,8 +3322,6 @@ async function mutate(
     operationId,
     text,
     expectedVersion,
-    writerGeneration,
-    writerNonce,
     sessionDigest,
     beforeCommit,
     canvasCut,
@@ -2949,27 +3331,8 @@ async function mutate(
   } = mutation;
   await client.query("BEGIN");
   try {
-    if (!(await lockWriterGeneration(client, writerGeneration, writerNonce))) {
-      await client.query("ROLLBACK");
-      return reply.code(503).send({ code: "writer_ownership_lost" });
-    }
-    const session = await client.query(
-      "SELECT id_digest FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp() FOR UPDATE",
-      [sessionDigest],
-    );
-    if (!session.rowCount) {
-      await client.query("ROLLBACK");
-      return reply.code(401).send({ code: "authentication_required" });
-    }
-    const access = await client.query<{ team_id: string }>(
-      "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR UPDATE OF m",
-      [boardId, userId],
-    );
-    const teamId = access.rows[0]?.team_id;
-    if (!teamId) {
-      await client.query("ROLLBACK");
-      return reply.code(404).send({ code: "board_not_found" });
-    }
+    const teamId = await admitLegacyMutation(client, reply, mutation);
+    if (!teamId) return reply;
     if (canvasCut) await lockLegacyCanvasWrite(client, boardId, operationId);
     const receipt = await client.query<{
       request_digest: Buffer;
@@ -2989,24 +3352,8 @@ async function mutate(
       expectedVersion: String(expectedVersion),
     });
     if (receipt.rows[0]) {
-      if (receipt.rows[0].request_digest.toString("hex") !== bindTarget(receipt.rows[0].sticky_id)) {
-        await client.query("ROLLBACK");
-        return reply.code(409).send({ code: "operation_conflict" });
-      }
-      await beforeCommit?.();
-      const renewal = await renewSession(client, sessionDigest);
-      if (!renewal.allowed) {
-        await client.query("ROLLBACK");
-        return reply.code(401).send({ code: "authentication_required" });
-      }
-      await commit(client);
-      return {
-        renewal,
-        replay: true,
-        id: receipt.rows[0].sticky_id,
-        text: receipt.rows[0].committed_text,
-        version: Number(receipt.rows[0].committed_version),
-      };
+      const replay = await replayLegacyMutation(client, reply, mutation, receipt.rows[0], bindTarget);
+      return replay ?? reply;
     }
     const sticky = await client.query<{
       id: string;
@@ -3035,31 +3382,7 @@ async function mutate(
       });
     }
     const version = current + 1;
-    if (sticky.rows[0])
-      await client.query(
-        "UPDATE stickies SET text=$2,version=$3,updated_at=now() WHERE id=$1",
-        [stickyId, text, version],
-      );
-    else
-      await client.query(
-        "INSERT INTO stickies(id,board_id,text,version) VALUES($1,$2,$3,$4)",
-        [stickyId, boardId, text, version],
-      );
-    if (canvasCut) await publishLegacyCanvasWrite(client, boardId, operationId, stickyId,
-      sticky.rows[0] ? ["text"] : createdStickyFields);
-    await client.query(
-      "INSERT INTO operation_receipts(operation_id,actor_id,team_id,board_id,sticky_id,request_digest,committed_version,committed_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
-      [
-        operationId,
-        userId,
-        teamId,
-        boardId,
-        stickyId,
-        Buffer.from(bindTarget(stickyId), "hex"),
-        version,
-        text,
-      ],
-    );
+    await persistLegacyMutation(client, mutation, teamId, sticky.rows, stickyId, version, bindTarget);
     await beforeCommit?.();
     const renewal = await renewSession(client, sessionDigest);
     if (!renewal.allowed) {

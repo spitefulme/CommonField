@@ -4,7 +4,7 @@ import { validateStickyText } from "../board-content/sticky-text.js";
 export const teamsProfile = "teams-v1";
 export const dualProofProfile = "teams-v1-dual-proof";
 const id = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-export const revision = z.string().regex(/^(0|[1-9][0-9]*)$/);
+export const revision = z.string().regex(/^(0|[1-9]\d*)$/);
 const proof = z.string().min(1);
 const coordinate = z.number().min(-1_000_000).max(1_000_000).multipleOf(0.25);
 const point = z.strictObject({ x: coordinate, y: coordinate });
@@ -38,7 +38,7 @@ const endpoint = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("free"), point }),
 ]);
 const tip = z.enum(["none", "open-arrow", "filled-triangle", "circle"]);
-export const connectorOrderKey = z.string().regex(/^(0|[1-9][0-9]*)$/);
+export const connectorOrderKey = z.string().regex(/^(0|[1-9]\d*)$/);
 const connector = z.object({
   id, boardId: id, start: endpoint, end: endpoint, width: z.union([z.literal(1.5), z.literal(3), z.literal(6)]),
   style: z.enum(["solid", "dashed", "dotted"]), startTip: tip, endTip: tip,
