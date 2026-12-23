@@ -4,6 +4,8 @@ import {
 } from "../collaboration/teams-protocol.js";
 import { projectConnector, type ConnectorObject } from "../board-content/connector-geometry.js";
 
+import { createTeamsRecovery } from "./teams-recovery.js";
+
 type Scope = Readonly<{ boardId: string; teamId: string }>;
 type Status = "awaiting-ready" | "resnapshot" | "ready" | "reconnect" | "invalidated";
 export type TeamsSessionView = Readonly<{ status: Status; snapshot: TeamsSnapshot | null }>;
@@ -82,9 +84,14 @@ export function createTeamsSession(scope: Scope, rawGrant: unknown) {
   let minimumCursor = 0n;
   let status: Status = continuity ? "reconnect" : "invalidated";
   let snapshot: TeamsSnapshot | null = null;
+  const recovery = createTeamsRecovery(scope.boardId);
+  let generation = 0;
+  let acceptEarly = true;
 
   function close(connection: symbol) {
     if (handle !== connection) return;
+    recovery.reset(connection, minimumCursor.toString());
+    generation++;
     handle = null;
     subscribed = false;
     ready = null;
@@ -99,28 +106,102 @@ export function createTeamsSession(scope: Scope, rawGrant: unknown) {
   }
   function resnapshot(cursor?: string) {
     if (cursor !== undefined && BigInt(cursor) > minimumCursor) minimumCursor = BigInt(cursor);
+    generation++;
     status = "resnapshot";
     return "resnapshot" as const;
   }
   function receiveBoardEvent(connection: symbol, event: TeamsBoardEvent) {
-      if (event.boardId !== scope.boardId) return resnapshot();
+      if (event.boardId !== scope.boardId) {
+        recovery.requireCut(connection, minimumCursor.toString());
+        return resnapshot();
+      }
       const cursor = BigInt(event.eventCursor);
       if (snapshot && cursor <= BigInt(snapshot.eventCursor)) return "ignored" as const;
       const boardDeletion = event.deletions.find((item) => item.kind === "board");
       if (boardDeletion) {
-        if (boardDeletion.id !== scope.boardId || boardDeletion.boardId !== scope.boardId)
+        if (boardDeletion.id !== scope.boardId || boardDeletion.boardId !== scope.boardId) {
+          recovery.requireCut(connection, event.eventCursor);
           return resnapshot(event.eventCursor);
+        }
         invalidate(connection);
         return "invalidated" as const;
       }
-      if (status !== "ready" || !snapshot) return resnapshot(event.eventCursor);
-      if (cursor !== BigInt(snapshot.eventCursor) + 1n) return resnapshot(event.eventCursor);
+      if (status !== "ready" || !snapshot) {
+        if (!acceptEarly) {
+          resnapshot(event.eventCursor);
+          recovery.requireCut(connection, minimumCursor.toString());
+          return "resnapshot" as const;
+        }
+        const held = recovery.hold(connection, event);
+        if (held !== "ignored") generation++;
+        return held === "resnapshot" ? "resnapshot" as const : "ignored" as const;
+      }
+      if (cursor !== BigInt(snapshot.eventCursor) + 1n) {
+        resnapshot(event.eventCursor);
+        recovery.reset(connection, minimumCursor.toString());
+        return "resnapshot" as const;
+      }
       const next = applyEvent(snapshot, event, scope);
-      if (!next) return resnapshot(event.eventCursor);
+      if (!next) {
+        resnapshot(event.eventCursor);
+        recovery.reset(connection, minimumCursor.toString());
+        return "resnapshot" as const;
+      }
       snapshot = next;
       minimumCursor = cursor;
+      generation++;
       return "accepted" as const;
   }
+  // Stage the complete cut before any asynchronous layout qualification.
+  // A later event or connection retirement invalidates the staged candidate.
+  function stageSnapshot(connection: symbol, input: unknown) {
+    if (handle !== connection || !ready) return "invalid" as const;
+    const next = snapshotSchema.safeParse(input);
+    if (next.success && next.data.board.boardId === scope.boardId &&
+        next.data.board.teamId === scope.teamId && next.data.board.lifecycle !== "live" &&
+        BigInt(next.data.eventCursor) >= minimumCursor &&
+        (!snapshot || BigInt(next.data.board.lifecycleRevision) >= BigInt(snapshot.board.lifecycleRevision))) {
+      invalidate(connection);
+      return "invalid" as const;
+    }
+    if (!next.success || !coherent(next.data, scope) ||
+        (snapshot && (BigInt(next.data.snapshotRevision) < BigInt(snapshot.snapshotRevision) ||
+          BigInt(next.data.board.lifecycleRevision) < BigInt(snapshot.board.lifecycleRevision)))) return "invalid" as const;
+    if (BigInt(next.data.eventCursor) < minimumCursor) return "stale" as const;
+    const events = recovery.preview(connection, next.data.eventCursor);
+    if (!events) {
+      recovery.reconcile(connection, next.data.eventCursor);
+      return "retry" as const;
+    }
+    let candidate = next.data;
+    for (const event of events) {
+      const applied = applyEvent(candidate, event, scope);
+      if (!applied) {
+        minimumCursor = BigInt(events.at(-1)!.eventCursor);
+        recovery.reset(connection, minimumCursor.toString());
+        resnapshot();
+        return "retry" as const;
+      }
+      candidate = applied;
+    }
+    const stagedAt = generation;
+    const isCurrent = () => handle === connection && generation === stagedAt;
+    return {
+      snapshot: candidate,
+      isCurrent,
+      commit() {
+        if (!isCurrent()) return false;
+        snapshot = candidate;
+        minimumCursor = BigInt(candidate.eventCursor);
+        recovery.reset(connection, candidate.eventCursor);
+        generation++;
+        acceptEarly = true;
+        status = "ready";
+        return true;
+      },
+    };
+  }
+
   return {
     open(profile: string): symbol | null {
       if (handle !== null) close(handle);
@@ -156,34 +237,32 @@ export function createTeamsSession(scope: Scope, rawGrant: unknown) {
         lastConnectionId = frame.connectionId;
         minimumWriterEpoch = BigInt(frame.writerEpoch);
         resnapshot(frame.eventCursor);
+        acceptEarly = true;
+        recovery.reset(connection, minimumCursor.toString());
         return "accepted" as const;
       }
-      if (!frame) return resnapshot();
-      if (frame.type === "resync.required") return resnapshot(frame.eventCursor);
+      if (!frame) {
+        recovery.requireCut(connection, minimumCursor.toString());
+        return resnapshot();
+      }
+      if (frame.type === "resync.required") {
+        resnapshot(frame.eventCursor);
+        recovery.requireCut(connection, minimumCursor.toString());
+        return "resnapshot" as const;
+      }
       if (frame.type !== "board.committed") return "ignored" as const;
       return receiveBoardEvent(connection, frame.event);
     },
+    stageSnapshot,
     installSnapshot(connection: symbol, input: unknown, layoutCompatible: boolean) {
       if (handle !== connection || !ready) return false;
-      const next = snapshotSchema.safeParse(input);
-      if (next.success && next.data.board.boardId === scope.boardId &&
-          next.data.board.teamId === scope.teamId && next.data.board.lifecycle !== "live" &&
-          BigInt(next.data.eventCursor) >= minimumCursor &&
-          (!snapshot || BigInt(next.data.board.lifecycleRevision) >= BigInt(snapshot.board.lifecycleRevision))) {
-        invalidate(connection);
-        return false;
-      }
-      if (!layoutCompatible || !next.success || !coherent(next.data, scope) ||
-          BigInt(next.data.eventCursor) < minimumCursor ||
-          (snapshot && (BigInt(next.data.snapshotRevision) < BigInt(snapshot.snapshotRevision) ||
-            BigInt(next.data.board.lifecycleRevision) < BigInt(snapshot.board.lifecycleRevision)))) {
+      const staged = stageSnapshot(connection, input);
+      if (layoutCompatible && typeof staged !== "string") return staged.commit();
+      if (handle === connection) {
+        if (!layoutCompatible) acceptEarly = false;
         resnapshot();
-        return false;
       }
-      snapshot = next.data;
-      minimumCursor = BigInt(next.data.eventCursor);
-      status = "ready";
-      return true;
+      return false;
     },
     // Used at the synchronous transport handoff only. No proof enters the
     // view, is stored by a queue, or is returned from this method.

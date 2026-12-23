@@ -1,6 +1,10 @@
 # Commonfield
 
-Commonfield is a self-hosted team whiteboard with sticky notes, standalone text, selection and resizing, connectors, collaborative editing and actor-safe undo/redo. This repository includes the Teams Unit 2 application, PostgreSQL migrations through 024, focused tests and a portable Docker installation. Physical iPhone/Brave owner acceptance is still pending; workshop and public self-service work are not included.
+Commonfield is a self-hosted whiteboard for teams. Invite people to a board, add sticky notes and text, connect ideas and undo your own edits. **v0.3.0** adds live cursors, a list of people on the board, automatic reconnection and draft recovery. If someone changed a note while you were disconnected, you can compare the two versions and edit a combined version before saving.
+
+[Download v0.3.0](https://github.com/spitefulme/CommonField/releases/tag/v0.3.0) · [Installation](docs/installation.md) · [Backup and upgrades](docs/operations.md)
+
+This is a source release for self-hosting. Run one application replica. Keep the board tab open during an interruption: an unsaved draft is not a durable offline copy.
 
 ## License
 
@@ -13,7 +17,10 @@ CommonField is licensed under the GNU Affero General Public License, version 3 o
 Requirements: Git, Docker Engine/Desktop with the **Docker Compose v2** plugin, a POSIX shell, and internet access for the first build. No host Node.js, Python or package manager is required. On Windows use WSL2. Docker daemon access is administrative access; use a trusted host. [Provision the protected operator record](docs/installation.md#protected-operator-record) before starting Compose.
 
 ```sh
-# Run from a checkout that contains docker/provision-operator.mjs.
+# Fresh Linux install. Skip the next two lines if you extracted the release ZIP
+# and opened a terminal in the extracted folder.
+git clone --branch v0.3.0 --depth 1 https://github.com/spitefulme/CommonField.git commonfield
+cd commonfield
 docker build --target runtime -t commonfield-local:operator .
 # Administrator step. Use a new dedicated directory. For rootless or remapped
 # Docker, use the host owner/group that map to container UID/GID 1000:1000.
@@ -23,11 +30,14 @@ docker run --rm -it --network none --read-only --cap-drop ALL --user 1000:1000 \
   --mount type=bind,src=/var/lib/commonfield/bootstrap,dst=/operator-target \
   --entrypoint node commonfield-local:operator docker/provision-operator.mjs
 export COMMONFIELD_BOOTSTRAP_DIR=/var/lib/commonfield/bootstrap
-./setup.sh
-docker compose up -d --build --wait
+sh ./setup.sh
+export COMMONFIELD_IMAGE=commonfield-local:operator
+docker compose up -d --no-build --wait
+docker compose ps
+curl -fsS http://localhost:8080/api/ready
 ```
 
-Choose your email, display name and password at the prompts. The provisioning command writes the protected record without replacing an existing one. Preserve that directory and existing state on repeat installs. The commands apply to this source checkout, including the protected operator helper. While the publication pull request is open, use its branch rather than the older default-branch source.
+Choose your email, display name and password at the prompts. The provisioning command writes the protected record without replacing an existing one. Preserve that directory and existing state on repeat installs. Keep `COMMONFIELD_IMAGE` and `COMMONFIELD_BOOTSTRAP_DIR` set when running Compose in a new shell, or put both values in your private `.env` file. Existing installations should follow the [schema-24 upgrade procedure](docs/operations.md#upgrade-from-the-previously-delivered-schema-24-version) instead of repeating bootstrap or provisioning.
 
 Open **http://localhost:8080/bootstrap** privately and enter the **team name**. Bootstrap is transactional and available once per database. Sign in with the operator credentials you provisioned. Use the exact configured origin.
 

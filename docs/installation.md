@@ -1,5 +1,18 @@
 # Installation
 
+## Commonfield v0.3.0
+
+For a new installation, use a Linux host with Docker Engine, Compose v2 and curl. Allow internet access for the first build. You do not need to install Node.js or PostgreSQL on the host.
+
+1. [Download the v0.3.0 ZIP](https://github.com/spitefulme/CommonField/archive/refs/tags/v0.3.0.zip) and extract it, or clone the tag using the [quick start](../README.md#local-installation). Run commands from the folder containing `compose.yaml`.
+2. Follow the quick start to build the image, create the first administrator in a private terminal and initialise a new database. The administrator directory must be separate from the checkout. The example assumes rootful Docker on Linux without user remapping.
+3. Check `curl -fsS http://localhost:8080/api/ready` for `"ready":true`. Open `http://localhost:8080/bootstrap` privately and enter your team name, then sign in. On a remote host, use the SSH tunnel below before exposing the site.
+4. Invite a second team member. By default invitations go to the local inbox at `http://localhost:8025`. Open the invitation in a separate browser profile on the same machine and join the same board to check live cursors. Configure [SMTP](smtp.md) before sending external invitations.
+
+**Existing installs:** Do not repeat first-time setup. Keep the original Compose project name, database volume, `.commonfield/` directory and protected operator record. Back up before changing images. For the previous schema 24 release, follow the [upgrade instructions](operations.md#upgrade-from-the-previously-delivered-schema-24-version). Older databases or installs without a protected operator record need a separately tested migration. Do not point a fresh install at them.
+
+If startup fails, run `docker compose ps -a` and inspect `docker compose logs --tail=50 app migrate` locally. Check the image name, operator directory permissions and port availability. Do not delete the database volume or share raw logs containing invitation links.
+
 ## Protected operator record
 
 The server requires a protected operator record before startup. Its fixed input is `/run/secrets/bootstrap/first-admin.json`, in a read-only, immutable protected directory owned by service UID/GID 1000:1000. The directory must be mode 0700 and the regular file mode 0400 or 0600; symlinks, aliases, exposed permissions and invalid records fail startup closed before database pools or writer ownership open. Existing database-role, origin and invitation-key checks remain.
@@ -14,7 +27,7 @@ Keep bootstrap private and enter only the team name at `/bootstrap`. Sign in sep
 
 ## Local setup
 
-Run the README commands from the repository root. `setup.sh` uses a network-isolated Node container to generate five cryptographically random secret files without printing them. By default they live in `.commonfield/`; set `COMMONFIELD_STATE_DIR` to a dedicated absolute directory for disposable QA so setup does not reuse the installed instance's secrets. Setup and Compose use the same selected directory, protected with mode 0700. `COMMONFIELD_IMAGE` can similarly select a dedicated QA image tag instead of overwriting `commonfield:local`. These options do not provision or rotate the separate administrator record. Files are readable by the non-root container via Compose secret mounts; the surrounding host directory prevents other ordinary host users from traversing them. Docker administrators can access these secrets. Compose local secrets are file mounts, not an encrypted secret manager.
+Run the README commands from the repository root for a new, empty installation only. To update the previously delivered schema-24 installation, use the [coordinated backup and upgrade](operations.md#upgrade-from-the-previously-delivered-schema-24-version) with the existing project, volumes and protected inputs. `setup.sh` uses a network-isolated Node container to generate five cryptographically random secret files without printing them. By default they live in `.commonfield/`; set `COMMONFIELD_STATE_DIR` to a dedicated absolute directory for disposable QA so setup does not reuse the installed instance's secrets. Setup and Compose use the same selected directory, protected with mode 0700. `COMMONFIELD_IMAGE` can similarly select a dedicated QA image tag instead of overwriting `commonfield:local`. These options do not provision or rotate the separate administrator record. Files are readable by the non-root container via Compose secret mounts; the surrounding host directory prevents other ordinary host users from traversing them. Docker administrators can access these secrets. Compose local secrets are file mounts, not an encrypted secret manager.
 
 Database initialisation creates distinct `commonfield_migration`, `commonfield_app` and `commonfield_writer` login roles. Only the migration role owns schema objects; the app has required table DML and the writer can select/update fencing state, not users or credentials. No application role has superuser, database creation, role creation or bypass-RLS authority. The migration service sees only its credential; the application sees app/writer credentials and the invitation key, never the database administrator or migration password. The database administrator remains available only in the PostgreSQL container for recovery.
 

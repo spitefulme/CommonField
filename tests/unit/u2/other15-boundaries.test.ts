@@ -1,10 +1,12 @@
-import { expect, it, vi } from "vitest";
-import { mobileUpdater, probe, socketProbe, source } from "./other15-source-probes.js";
+import { beforeAll, expect, it, vi } from "vitest";
+import { mobileUpdater, prepareMobileUpdater, probe, socketProbe, source } from "./other15-source-probes.js";
 
 const main = "src/web/main.tsx";
 const app = "src/server/app.ts";
 const command = "src/server/teams-board-command.ts";
 const ref = <T>(current: T) => ({ current });
+
+beforeAll(() => { prepareMobileUpdater(); });
 
 it("retains absent mobile editors even for undefined compatibility IDs and only retires eligible drafts", () => {
   expect(mobileUpdater(undefined, 3)(null)).toBeNull();

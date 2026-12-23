@@ -373,7 +373,16 @@ type CanvasProps = {
   geometryDraftBoxes: readonly GeometryDraftBox[] | undefined;
 }>;
 
-function CanonicalText({ layout }: { layout: TextLayoutV1 }) {
+function matchingPointerGesture<Gesture extends { pointer: number }>(
+  gesture: Gesture | undefined,
+  event: { pointerId: number },
+): Gesture | undefined {
+  // Compatibility events may omit pointerId. No gesture is never a match.
+  if (!gesture) return undefined;
+  return gesture.pointer === event.pointerId ? gesture : undefined;
+}
+
+function CanonicalText({ layout }: { readonly layout: TextLayoutV1 }) {
   return (
     <span className="teams-canonical-text" aria-hidden="true">
       {layout.lines.map((line) => {
@@ -955,7 +964,7 @@ function SnapshotCanvas({
   const viewport = useRef<HTMLDivElement>(null);
   const draftFrame = useRef<HTMLElement>(null);
   const initialCamera = useRef(Boolean(retainedCamera));
-  const [handleNotice, showHandleNotice] = useState("");
+  const [handleNotice, setHandleNotice] = useState("");
   const [editingBends, setEditingBends] = useState(false);
   const connectorDrag = useRef<
     | {
@@ -1183,13 +1192,13 @@ function SnapshotCanvas({
       }
     | undefined
   >(undefined);
-  const [heldResize, showResize] = useState<{
+  const [heldResize, setHeldResize] = useState<{
     drag: NonNullable<typeof resizeDrag.current>;
     objects: NonNullable<ReturnType<typeof projectMixedResizeV1>>;
   }>();
   const cancelResize = () => {
     resizeDrag.current = undefined;
-    showResize(undefined);
+    setHeldResize(undefined);
   };
   const canCommitResize = Boolean(onResize);
   useLayoutEffect(cancelResize, [
@@ -1247,7 +1256,7 @@ function SnapshotCanvas({
         ?.fields.some((field) => field.id === id && field.field === "position"),
     );
   const active = selection.length
-    ? objects.get(selection[selection.length - 1]!)
+    ? objects.get(selection.at(-1)!)
     : undefined;
   const canDelete =
     Boolean(onGroupEdit) &&
@@ -1533,7 +1542,7 @@ function SnapshotCanvas({
         geometry,
       )
     ) {
-      showHandleNotice("Move or retarget one note");
+      setHandleNotice("Move or retarget one note");
       return;
     }
     const zOrderKey = nextConnectorOrder();
@@ -1931,7 +1940,7 @@ function SnapshotCanvas({
     cancelConnectorDrag();
     setRetargetDraft(undefined);
     setEditingBends(false);
-    showHandleNotice("");
+    setHandleNotice("");
     (boardShell ? connectionHit.current : connectorButton.current)?.focus();
   };
   const beginConnectorDrag = (
@@ -1985,7 +1994,7 @@ function SnapshotCanvas({
       suppressStarterClick.current = performance.now();
       cancelConnection();
     }
-    if (connectorDrag.current) showHandleNotice("");
+    if (connectorDrag.current) setHandleNotice("");
     connectorDrag.current = undefined;
     starterDrag.current = undefined;
     setConnectorPreview(undefined);
@@ -2105,7 +2114,7 @@ function SnapshotCanvas({
         if (!delta) return;
         if (!currentLink) return;
         if (Math.hypot(delta.x, delta.y) * zoom < 4) {
-          showHandleNotice("");
+          setHandleNotice("");
           setConnectorPreview(undefined);
           return;
         }
@@ -2304,9 +2313,9 @@ function SnapshotCanvas({
         bends &&
         projectConnectorRoute({ ...currentLink, bends }, geometry, false, true)
       ) {
-        showHandleNotice("");
+        setHandleNotice("");
         updateConnector({ field: "route", route: "elbow", bends });
-      } else if (bends) showHandleNotice("Move or retarget one note");
+      } else if (bends) setHandleNotice("Move or retarget one note");
     };
     return (
       <button
@@ -2330,7 +2339,7 @@ function SnapshotCanvas({
           if (!delta) return;
           if (!currentLink) return;
           if (Math.hypot(delta.x, delta.y) * zoom < 4) {
-            showHandleNotice("");
+            setHandleNotice("");
             setConnectorPreview(undefined);
             return;
           }
@@ -2349,7 +2358,7 @@ function SnapshotCanvas({
               false,
               true,
             );
-          showHandleNotice(
+          setHandleNotice(
             !points && (movement.x || movement.y)
               ? "Move or retarget one note"
               : "",
@@ -2391,7 +2400,7 @@ function SnapshotCanvas({
           else if (!vertical && ["ArrowUp", "ArrowDown"].includes(event.key))
             move({ x: 0, y: event.key === "ArrowUp" ? -step : step });
           else
-            showHandleNotice(
+            setHandleNotice(
               vertical
                 ? "Use Left or Right to move this segment."
                 : "Use Up or Down to move this segment.",
@@ -2407,7 +2416,7 @@ function SnapshotCanvas({
   ) => {
     if (points && bends)
       updateConnector({ field: "route", route: "elbow", bends });
-    else if (bends) showHandleNotice("Move or retarget one note");
+    else if (bends) setHandleNotice("Move or retarget one note");
   };
   const previewSegmentProjection = (
     id: string,
@@ -2415,7 +2424,7 @@ function SnapshotCanvas({
     _bends: ReturnType<typeof moveElbowSegment>,
     movement: Point,
   ) => {
-    showHandleNotice(
+    setHandleNotice(
       !points && (movement.x || movement.y)
         ? "Move or retarget one note"
         : "",
@@ -2431,7 +2440,7 @@ function SnapshotCanvas({
     const delta = commit ? endConnectorDrag(event) : connectorDragDelta(event);
     if (!delta || Math.hypot(delta.x, delta.y) * zoom < 4) {
       if (!commit && delta) {
-        showHandleNotice("");
+        setHandleNotice("");
         setConnectorPreview(undefined);
       }
       return;
@@ -3145,21 +3154,21 @@ function SnapshotCanvas({
             ? (event) => {
                 const press = menuEditContact.current;
                 const contact = event.touches[0];
+                if (!press) return;
+                if (!contact) {
+                  menuEditContact.current = undefined;
+                  return;
+                }
                 if (
-                  press &&
-                  (!contact ||
-                    contact.identifier !== press.id ||
-                    event.touches.length !== 1 ||
-                    !press.button.contains(
-                      document.elementFromPoint(
-                        contact.clientX,
-                        contact.clientY,
-                      ),
-                    ) ||
-                    Math.hypot(
-                      press.point.x - contact.clientX,
-                      press.point.y - contact.clientY,
-                    ) > menuTapSlop)
+                  contact.identifier !== press.id ||
+                  event.touches.length !== 1 ||
+                  !press.button.contains(
+                    document.elementFromPoint(contact.clientX, contact.clientY),
+                  ) ||
+                  Math.hypot(
+                    press.point.x - contact.clientX,
+                    press.point.y - contact.clientY,
+                  ) > menuTapSlop
                 )
                   menuEditContact.current = undefined;
               }
@@ -4179,11 +4188,9 @@ function SnapshotCanvas({
       onPointerLeave={() => onCursor?.(null)}
       onPointerMove={(event) => {
         onCursor?.(worldPoint(event.clientX, event.clientY));
-        const candidate = marqueeGesture.current;
+        const candidate = matchingPointerGesture(marqueeGesture.current, event);
         if (
-          candidate &&
-          candidate.pointer === event.pointerId &&
-          candidate.snapshot === snapshot &&
+          candidate?.snapshot === snapshot &&
           Math.hypot(
             event.clientX - candidate.screen.x,
             event.clientY - candidate.screen.y,
@@ -4207,8 +4214,8 @@ function SnapshotCanvas({
         );
       }}
       onPointerUp={(event) => {
-        const candidate = marqueeGesture.current;
-        if (candidate && candidate.pointer === event.pointerId) {
+        const candidate = matchingPointerGesture(marqueeGesture.current, event);
+        if (candidate) {
           marqueeGesture.current = undefined;
           setMarquee(undefined);
           if (
@@ -4615,7 +4622,7 @@ function SnapshotCanvas({
               }
               const request = resizeRequest(event, drag);
               const projected = request && fitResize?.(request).objects;
-              showResize(projected ? { drag, objects: projected } : undefined);
+              setHeldResize(projected ? { drag, objects: projected } : undefined);
             }}
             onPointerCancel={(event) => {
               if (resizeDrag.current?.pointer === event.pointerId)

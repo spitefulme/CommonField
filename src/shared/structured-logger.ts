@@ -21,6 +21,7 @@ type Correlation = {
   committedVersion?: number;
   authorityGeneration?: string;
   errorCode?: string;
+  count?: number;
 };
 
 export class StructuredLogger {

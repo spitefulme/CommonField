@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TeamsCanvas, TeamsCanvasSessionView, type TeamsCanvasSnapshot } from "../../../src/web/teams-canvas.js";
 
@@ -691,9 +691,23 @@ it("promotes two eligible canvas touches to an anchored pinch and rebases the su
   expect(world()).toBe("translate(15px, -30px) scale(2)");
 });
 
-function touch(target: Element, type: string, x: number, id = 1, isPrimary = id === 1) {
-  fireEvent(target, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: 30 }),
-    { pointerId: id, pointerType: "touch", isPrimary }));
+// Synthetic contacts carry their own clock: DOM assertions and React renders
+// must not spend any of the real double-tap interval in these unit tests.
+function withTapStamp<T extends Event>(event: T, stamp?: number): T {
+  if (stamp !== undefined) Object.defineProperty(event, "timeStamp", { value: stamp });
+  return event;
+}
+
+function touch(target: Element, type: string, x: number, id = 1, isPrimary = id === 1, stamp?: number) {
+  const event = Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: 30 }),
+    { pointerId: id, pointerType: "touch", isPrimary });
+  fireEvent(target, withTapStamp(event, stamp));
+}
+
+function tapContact(target: Element, type: "touchStart" | "touchEnd",
+    contact: { identifier: number; target: Element; clientX: number; clientY: number }, stamp: number) {
+  const event = createEvent[type](target, { touches: type === "touchStart" ? [contact] : [], changedTouches: [contact] });
+  fireEvent(target, withTapStamp(event, stamp));
 }
 
 it.each(["Select", "Sticky", "Text"])("pans a blank touch under %s and places only on a tap", (tool) => {
@@ -1138,16 +1152,16 @@ it("uses the native touchend activation for a qualified sticky double tap", () =
   render(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   const note = screen.getByRole("button", { name: "Select sticky Alpha" });
   const contact = { identifier: 4, target: note, clientX: 10, clientY: 10 };
-  const release = () => {
-    touch(note, "pointerdown", 10);
-    fireEvent.touchStart(note, { touches: [contact], changedTouches: [contact] });
-    touch(note, "pointerup", 10);
+  const release = (at: number) => {
+    touch(note, "pointerdown", 10, 1, true, at);
+    tapContact(note, "touchStart", contact, at);
+    touch(note, "pointerup", 10, 1, true, at + 15);
   };
-  release();
-  fireEvent.touchEnd(note, { touches: [], changedTouches: [contact] });
-  release();
+  release(1000);
+  tapContact(note, "touchEnd", contact, 1015);
+  release(1100);
   expect(edit).not.toHaveBeenCalled();
-  fireEvent.touchEnd(note, { touches: [], changedTouches: [contact] });
+  tapContact(note, "touchEnd", contact, 1115);
   expect(edit).toHaveBeenCalledExactlyOnceWith(snapshot.objects[0]!.id);
 });
 
@@ -1157,16 +1171,16 @@ it("opens a sticky double tap when native touchend arrives before pointerup", ()
   render(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   const note = screen.getByRole("button", { name: "Select sticky Alpha" });
   const contact = { identifier: 4, target: note, clientX: 10, clientY: 30 };
-  const release = () => {
-    touch(note, "pointerdown", 10);
-    fireEvent.touchStart(note, { touches: [contact], changedTouches: [contact] });
-    fireEvent.touchEnd(note, { touches: [], changedTouches: [contact] });
+  const release = (at: number) => {
+    touch(note, "pointerdown", 10, 1, true, at);
+    tapContact(note, "touchStart", contact, at);
+    tapContact(note, "touchEnd", contact, at + 15);
   };
-  release();
-  touch(note, "pointerup", 10);
-  release();
+  release(1000);
+  touch(note, "pointerup", 10, 1, true, 1015);
+  release(1100);
   expect(edit).toHaveBeenCalledExactlyOnceWith(snapshot.objects[0]!.id);
-  touch(note, "pointerup", 10);
+  touch(note, "pointerup", 10, 1, true, 1115);
   expect(edit).toHaveBeenCalledTimes(1);
 });
 
@@ -1189,21 +1203,23 @@ it.each([
   const grips = () => [...document.querySelectorAll<HTMLElement>(".teams-connector-starter, .teams-resize-handle")];
   // Hit testing at the tap point: any hit-testable grip of the note covers it at this zoom.
   const hit = () => grips().find((grip) => grip.style.pointerEvents !== "none") ?? note;
-  const tap = (identifier: number) => {
+  const tap = (identifier: number, at: number) => {
     const start = hit();
     const contact = { identifier, target: start, clientX: 20, clientY: 30 };
-    touch(start, "pointerdown", 20, identifier, true);
-    fireEvent.touchStart(start, { touches: [contact], changedTouches: [contact] });
-    if (order === "touch-first") fireEvent.touchEnd(start, { touches: [], changedTouches: [contact] });
-    touch(start, "pointerup", 20, identifier, true);
-    if (order === "pointer-first") fireEvent.touchEnd(start, { touches: [], changedTouches: [contact] });
-    if (click) fireEvent(hit(), Object.assign(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
-      { pointerType: "touch", pointerId: identifier }));
+    touch(start, "pointerdown", 20, identifier, true, at);
+    tapContact(start, "touchStart", contact, at);
+    if (order === "touch-first") tapContact(start, "touchEnd", contact, at + 15);
+    touch(start, "pointerup", 20, identifier, true, at + 15);
+    if (order === "pointer-first") tapContact(start, "touchEnd", contact, at + 15);
+    if (click) fireEvent(hit(), withTapStamp(Object.assign(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
+      { pointerType: "touch", pointerId: identifier }), at + 16));
   };
-  tap(1);
+  tap(1, 1000);
   expect(note.getAttribute("aria-pressed")).toBe("true");
   expect(grips().length).toBeGreaterThan(0);
-  tap(2);
+  expect(hit()).toBe(note);
+  expect(edit).not.toHaveBeenCalled();
+  tap(2, 1100);
   expect(screen.queryByText("Choose another note to connect. Escape cancels.")).toBeNull();
   expect(connect).not.toHaveBeenCalled();
   expect(resize).not.toHaveBeenCalled();
@@ -1236,13 +1252,13 @@ it("restores selected-note grips after the double-tap interval and leaves mouse 
 // Two real finger contacts rarely land on the same pixel. Earlier unit, harness and
 // e2e double taps reused one exact point, which hid the old 4px inter-tap requirement.
 const doubleTapOnNote = (note: HTMLElement, order: "pointer-first" | "touch-first" | "pointer-only") =>
-  (identifier: number, x: number) => {
+  (identifier: number, x: number, at: number) => {
     const contact = { identifier, target: note, clientX: x, clientY: 30 };
-    touch(note, "pointerdown", x, identifier, true);
-    if (order !== "pointer-only") fireEvent.touchStart(note, { touches: [contact], changedTouches: [contact] });
-    if (order === "touch-first") fireEvent.touchEnd(note, { touches: [], changedTouches: [contact] });
-    touch(note, "pointerup", x, identifier, true);
-    if (order === "pointer-first") fireEvent.touchEnd(note, { touches: [], changedTouches: [contact] });
+    touch(note, "pointerdown", x, identifier, true, at);
+    if (order !== "pointer-only") tapContact(note, "touchStart", contact, at);
+    if (order === "touch-first") tapContact(note, "touchEnd", contact, at + 15);
+    touch(note, "pointerup", x, identifier, true, at + 15);
+    if (order === "pointer-first") tapContact(note, "touchEnd", contact, at + 15);
   };
 
 it.each([
@@ -1256,10 +1272,10 @@ it.each([
   render(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   const note = screen.getByRole("button", { name: "Select sticky Alpha" });
   const tap = doubleTapOnNote(note, order);
-  tap(1, 20);
+  tap(1, 20, 1000);
   expect(note.getAttribute("aria-pressed")).toBe("true");
   expect(edit).not.toHaveBeenCalled();
-  tap(2, 20 + offset);
+  tap(2, 20 + offset, 1100);
   expect(edit).toHaveBeenCalledExactlyOnceWith(snapshot.objects[0]!.id);
 });
 
@@ -1269,8 +1285,8 @@ it("keeps two distant taps on one sticky as selection taps", () => {
   render(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   const note = screen.getByRole("button", { name: "Select sticky Alpha" });
   const tap = doubleTapOnNote(note, "pointer-first");
-  tap(1, 20);
-  tap(2, 20 + 25);
+  tap(1, 20, 1000);
+  tap(2, 20 + 25, 1100);
   expect(edit).not.toHaveBeenCalled();
   expect(note.getAttribute("aria-pressed")).toBe("true");
 });
@@ -1388,14 +1404,14 @@ it.each([
   const edit = vi.fn();
   const view = render(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   const tap = doubleTapOnNote(screen.getByRole("button", { name: "Select sticky Alpha" }), "pointer-first");
-  tap(1, 20);
+  tap(1, 20, 1000);
   if (change === "unrelated") view.rerender(<TeamsCanvas snapshot={unrelatedCut} boardShell onEdit={edit} />);
   if (change === "target-head") view.rerender(<TeamsCanvas snapshot={withAlphaHead("changed")} boardShell onEdit={edit} />);
   if (change === "authority") {
     view.rerender(<TeamsCanvas snapshot={snapshot} boardShell />);
     view.rerender(<TeamsCanvas snapshot={snapshot} boardShell onEdit={edit} />);
   }
-  tap(2, 28);
+  tap(2, 28, 1100);
   if (opens) expect(edit).toHaveBeenCalledExactlyOnceWith(snapshot.objects[0]!.id);
   else expect(edit).not.toHaveBeenCalled();
 });

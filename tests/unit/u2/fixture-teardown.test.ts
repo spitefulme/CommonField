@@ -6,8 +6,21 @@ import { runInNewContext } from "node:vm";
 import { Duplex } from "node:stream";
 import pg from "pg";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { expect, it, vi } from "vitest";
 import { fixtureTeardown, observePgPool, ownPending, rollbackAndRelease, withFixtureCleanup } from "../../e2e/unit2-teardown.js";
+
+function withShortTeardownClock<Args extends unknown[]>(test: (...args: Args) => Promise<void>) {
+  return async (...args: Args) => {
+    vi.useFakeTimers({ now: 0, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      // The disposer compares a Node monotonic reading as well as racing a timer.
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+      try { await test(...args); }
+      finally { clock.mockRestore(); }
+    } finally { vi.useRealTimers(); }
+  };
+}
 
 it("reports a terminated connection and rollback failure, then still closes all other resources", async () => {
   const teardown = fixtureTeardown();
@@ -40,17 +53,20 @@ it("reports a terminated connection and rollback failure, then still closes all 
   expect(marked).not.toHaveBeenCalled();
 });
 
-it("retains timeout uncertainty and attempts the later step even if early cleanup never replies", async () => {
+it("retains timeout uncertainty and attempts the later step even if early cleanup never replies", withShortTeardownClock(async () => {
   const teardown = fixtureTeardown(5);
   const blocked = teardown.own("socket", () => new Promise(() => {}));
   const callback = vi.fn();
   const close = teardown.own("pool", callback);
   const report = vi.fn(), marked = vi.fn();
-  await expect(teardown.finish([blocked, close], report, marked)).rejects.toBeInstanceOf(AggregateError);
+  await Promise.all([
+    expect(teardown.finish([blocked, close], report, marked)).rejects.toBeInstanceOf(AggregateError),
+    vi.advanceTimersByTimeAsync(5),
+  ]);
   expect(report).toHaveBeenCalledWith([{ step: "socket", state: "timed-out" }, { step: "pool", state: "settled" }], []);
   expect(callback).toHaveBeenCalledOnce();
   expect(marked).not.toHaveBeenCalled();
-});
+}));
 
 it("records actual clean settlement separately and still rejects an original test assertion", async () => {
   const teardown = fixtureTeardown();
@@ -106,7 +122,7 @@ it("destroys the owned checkout if its rollback never completes", async () => {
   expect(release).toHaveBeenCalledExactlyOnceWith(true);
 });
 
-it.each(["rejects", "hangs"] as const)("runs later disposers after cancellation and a PG cleanup that %s", async (failure) => {
+it.each(["rejects", "hangs"] as const)("runs later disposers after cancellation and a PG cleanup that %s", withShortTeardownClock(async (failure) => {
   const teardown = fixtureTeardown(5);
   const abort = new DOMException("cancelled at body deadline", "AbortError");
   const cancelledBody = new AbortController();
@@ -124,9 +140,12 @@ it.each(["rejects", "hangs"] as const)("runs later disposers after cancellation 
   const marker = vi.fn();
   cancelledBody.abort(abort);
   const failed = await body.catch((error: unknown) => error);
-  await expect(teardown.finish([
-    async () => { throw new TypeError("diagnostic dispatcher failed"); }, pgClose, later,
-  ], report, marker, [failed])).rejects.toMatchObject({ cause: abort });
+  await Promise.all([
+    expect(teardown.finish([
+      async () => { throw new TypeError("diagnostic dispatcher failed"); }, pgClose, later,
+    ], report, marker, [failed])).rejects.toMatchObject({ cause: abort }),
+    vi.advanceTimersByTimeAsync(failure === "hangs" ? 5 : 0),
+  ]);
   expect(order).toEqual(["pool", "app"]);
   expect(report).toHaveBeenCalledWith([
     { step: "cleanup-dispatch", state: "failed", errorClass: "TypeError" },
@@ -135,9 +154,9 @@ it.each(["rejects", "hangs"] as const)("runs later disposers after cancellation 
     { step: "app", state: "settled" },
   ], ["AbortError"]);
   expect(marker).not.toHaveBeenCalled();
-});
+}));
 
-it("owns a late acquisition during teardown and never promotes a timed-out marker", async () => {
+it("owns a late acquisition during teardown and never promotes a timed-out marker", withShortTeardownClock(async () => {
   const teardown = fixtureTeardown(5);
   let resolve!: (resource: { close: () => void }) => void;
   const pending = new Promise<{ close: () => void }>((done) => { resolve = done; });
@@ -151,7 +170,10 @@ it("owns a late acquisition during teardown and never promotes a timed-out marke
   const pool = vi.fn();
   const marker = vi.fn();
   const report = vi.fn();
-  await expect(teardown.finish([...required, teardown.own("pool", pool)], report, marker)).rejects.toBeInstanceOf(AggregateError);
+  await Promise.all([
+    expect(teardown.finish([...required, teardown.own("pool", pool)], report, marker)).rejects.toBeInstanceOf(AggregateError),
+    vi.advanceTimersByTimeAsync(5),
+  ]);
   expect(pool).toHaveBeenCalledOnce();
   expect(report).toHaveBeenCalledWith([
     { step: "pending-context", state: "timed-out" }, { step: "pool", state: "settled" },
@@ -161,7 +183,7 @@ it("owns a late acquisition during teardown and never promotes a timed-out marke
   await opening;
   await vi.waitFor(() => expect(closing).toHaveBeenCalledOnce());
   expect(marker).not.toHaveBeenCalled();
-});
+}));
 
 function delayedPgPool(onClientEnding: () => void = () => {}) {
   class DelayedEndSocket extends Duplex {
@@ -281,7 +303,6 @@ it("releases a held route before draining it", async () => {
 });
 
 it("refuses a context close observed after the fixed cutoff even if the timer has not fired", async () => {
-  const { performance } = await import("node:perf_hooks");
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
   const events: string[] = [];
   try {

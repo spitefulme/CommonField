@@ -77,9 +77,9 @@ describe("protected first bootstrap", () => {
     expect(Object.keys(response.json()).sort()).toEqual(["boardId", "teamId"]);
     expect(response.headers["set-cookie"]).toBeUndefined();
     const user = writes.find(({ sql }) => sql.startsWith("INSERT INTO users"));
-    expect(user?.params?.[1] === operatorRecord.normalizedEmail).toBe(true);
-    expect(user?.params?.[2] === operatorRecord.displayName).toBe(true);
-    expect(user?.params?.[3] === operatorRecord.passwordHash).toBe(true);
+    expect(user?.params?.[1]).toBe(operatorRecord.normalizedEmail);
+    expect(user?.params?.[2]).toBe(operatorRecord.displayName);
+    expect(user?.params?.[3]).toBe(operatorRecord.passwordHash);
     expect(
       writes.find(({ sql }) => sql.startsWith("INSERT INTO teams"))
         ?.params?.[1],

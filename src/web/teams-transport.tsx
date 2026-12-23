@@ -18,6 +18,7 @@ import React, {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -27,6 +28,7 @@ import {
   revision,
   snapshotSchema,
 } from "../collaboration/teams-protocol.js";
+import { presenceProjectionCap } from "../collaboration/teams-presence.js";
 import { z } from "zod";
 import { translateSelection } from "../board-content/selection-geometry.js";
 import {
@@ -34,6 +36,7 @@ import {
   resizeStickyFromCorner,
 } from "../board-content/sticky-geometry.js";
 import { validateStickyText } from "../board-content/sticky-text.js";
+import { proposeTextMerge } from "./teams-text-merge.js";
 import {
   fitsTextLayoutV1,
   projectMixedResizeV1,
@@ -76,6 +79,54 @@ type PresenceParticipant = Extract<
   NonNullable<ReturnType<typeof decodeTeamsFrame>>,
   { type: "presence.changed" }
 >["participants"][number];
+type ParticipantView = PresenceParticipant & { isLocal: boolean };
+const presenceEncoder = new TextEncoder();
+
+// A nonempty, zero-width marker keeps native list semantics in WebKit
+// without drawing bullets (the participant stylesheet uses list-style: none).
+const participantListStyle = { listStyleType: String.raw`"\200B"` };
+
+function participantTabLabel(tab: ParticipantView, unlabeled: readonly ParticipantView[]) {
+  if (tab.isLocal) return "This tab";
+  if (tab.tabLabel) return tab.tabLabel;
+  return unlabeled.length > 1 ? "Other tab " + (unlabeled.indexOf(tab) + 1) : "Other tab";
+}
+
+function BoardParticipants({ participants, boardShell }: {
+  participants: readonly ParticipantView[];
+  boardShell: boolean | undefined;
+}) {
+  const actors = new Map<string, ParticipantView[]>();
+  const ownActor = participants.find(entry => entry.isLocal)?.actorId;
+  for (const entry of participants) {
+    const actor = actors.get(entry.actorId);
+    if (actor) actor.push(entry);
+    else actors.set(entry.actorId, [entry]);
+  }
+  if (!actors.size) return null;
+  const list = <ul aria-label="Board participants" className="teams-participants-list" style={participantListStyle}>
+    {[...actors].map(([actorId, tabs]) => {
+      const own = actorId === ownActor;
+      const unlabeled = own ? tabs.filter(tab => !tab.isLocal && !tab.tabLabel)
+        .sort((a, b) => compareTransportUtf16(a.connectionId, b.connectionId)) : [];
+      return <li key={actorId}>
+        <span>{tabs[0]?.displayName}</span>
+        {own ? <ul aria-label="Your tabs" style={participantListStyle}>{tabs.map(tab => <li key={tab.connectionId}>
+            {participantTabLabel(tab, unlabeled)}
+            {tab.editingObjectId && " — Editing"}
+          </li>)}</ul>
+          : tabs.some(tab => tab.editingObjectId) && <span className="teams-participants-editing">Editing</span>}
+      </li>;
+    })}
+  </ul>;
+  return boardShell
+    ? <details className="teams-participants-panel">
+      <summary>Participants ({actors.size})</summary>
+      {list}
+    </details>
+    : list;
+}
+
 type LeasePresence = Extract<
   NonNullable<ReturnType<typeof decodeTeamsFrame>>,
   { type: "lease.changed" }
@@ -234,6 +285,7 @@ export type Draft = {
 } & Partial<{
   competingEditor: string | undefined;
   proof: Lease | undefined;
+  recoveryProof: Lease | undefined;
   renewal: ReturnType<typeof setTimeout> | undefined;
   autosave: ReturnType<typeof setTimeout> | undefined;
   editedAt: number | undefined;
@@ -242,7 +294,45 @@ export type Draft = {
   rejectedText: string | undefined;
   discarding: boolean | undefined;
   interruptedComposition: boolean | undefined;
+  newerPrivate: boolean | undefined;
+  resumeRequired: boolean | undefined;
 }>;
+type TextCut = {
+  text: string;
+  head: Draft["precondition"];
+  boardRevision: string;
+};
+type MergeReview = {
+  local: Draft;
+  cut: TextCut;
+  generation: number;
+  proposal: string;
+  unresolved: boolean;
+  resolved: boolean;
+  open: boolean;
+  busy: boolean;
+  composing: boolean;
+  stale: boolean;
+  submitted?: string;
+  priorProposal?: MergeReview;
+};
+type VisibleMergeReview = {
+  proposal: string;
+  unresolved: boolean;
+  resolved: boolean;
+  open: boolean;
+  busy: boolean;
+  composing: boolean;
+  stale: boolean;
+};
+type TextComparison = {
+  theirs: string;
+  targetAvailable: boolean;
+  canKeep: boolean;
+  canReplace: boolean;
+  canOpen: boolean;
+  review?: VisibleMergeReview;
+};
 type Creation = {
   position: { x: number; y: number };
   text: string;
@@ -420,6 +510,7 @@ export type VisibleDraft = {
 } & Partial<{
   competingEditor: string | undefined;
   finishing: boolean | undefined;
+  comparison: TextComparison;
 }>;
 export type OperationLabel =
   | "Move"
@@ -444,6 +535,15 @@ type TransportEditor = {
   save(): void;
   finish(explicit?: boolean): void;
   retry(): void;
+  openMerge(): void;
+  changeMerge(text: string): void;
+  composeMerge(active: boolean): void;
+  resolveMerge(resolved: boolean): void;
+  backToCompare(): void;
+  reviewLatest(): void;
+  saveMerge(): void;
+  applyMine(): void;
+  keepTheirs(): void;
 };
 type TransportConnectionBindings = {
   boardId: string;
@@ -454,8 +554,8 @@ type TransportConnectionBindings = {
   showStagedMove: Setter<boolean>;
   showMoveProjection: Setter<PendingTeamsMove | undefined>;
   showDraft: Setter<VisibleDraft | null>;
-  showParticipants: Setter<PresenceParticipant[]>;
-  showRemoteLeases: Setter<Map<string, LeasePresence>>;
+  showParticipants: (participants: ParticipantView[]) => void;
+  showRemoteLeases: (leases: Map<string, LeasePresence>) => void;
   publishCursor: Ref<
     ((cursor: { x: number; y: number } | null) => void) | undefined
   >;
@@ -593,6 +693,7 @@ function connectTeamsTransport({
   let retainedGeometry: PendingMove | undefined;
   let geometryInvoker: HTMLElement | null = null;
   let editing: Draft | undefined;
+  let mergeReview: MergeReview | undefined;
   let coalesced:
     | ((
         | { kind: "move"; move: TeamsMove }
@@ -610,7 +711,53 @@ function connectTeamsTransport({
   };
 
   const history = { Undo: [] as HistoryEntry[], Redo: [] as HistoryEntry[] };
-  const renderDraft = () =>
+  const currentTextCut = (local: Draft): TextCut | undefined => {
+    const state = session?.view();
+    if (state?.status !== "ready" || !state.snapshot) return;
+    const object = state.snapshot.objects.find(({ id }) => id === local.target);
+    const head = object?.fields.find(({ id, field }) => id === local.target && field === "text");
+    if (!object || !head) return;
+    return { text: object.text, head, boardRevision: state.snapshot.board.lifecycleRevision };
+  };
+  const sameTextCut = (first: TextCut, second: TextCut | undefined) => {
+    if (second === undefined) return false;
+    return first.text === second.text &&
+      first.head.head === second.head.head && first.head.revision === second.head.revision &&
+      first.boardRevision === second.boardRevision;
+  };
+  const reviewCurrent = (review: MergeReview, cut = currentTextCut(review.local)) =>
+    !review.stale && review.generation === reviewGeneration && sameTextCut(review.cut, cut);
+  const submittedTextFor = (local: Draft) => {
+    const action = intent?.command.action;
+    return action?.kind === "replace-text" && action.id === local.target
+      ? action.text : undefined;
+  };
+  const comparisonFor = (local: Draft): TextComparison | undefined => {
+    if (local.phase !== "lost" || session?.view().status !== "ready") return;
+    const cut = currentTextCut(local);
+    const review = mergeReview?.local === local ? mergeReview : undefined;
+    if (!cut && !review) return;
+    if (!review && ((!local.newerPrivate && local.text === local.original) ||
+        (cut?.head.head === local.precondition.head &&
+          cut.head.revision === local.precondition.revision &&
+          cut.boardRevision === local.boardRevision))) return;
+    const canReplace = Boolean(cut && !intent && !coalesced && !retainedGeometry);
+    const submitted = submittedTextFor(local);
+    return {
+      theirs: cut?.text ?? "",
+      targetAvailable: Boolean(cut),
+      canKeep: !intent || (submitted !== undefined && local.text !== submitted),
+      canReplace,
+      canOpen: canReplace || Boolean(review && !intent),
+      ...(review ? { review: {
+        proposal: review.proposal, unresolved: review.unresolved, resolved: review.resolved,
+        open: review.open, busy: review.busy, composing: review.composing,
+        stale: !reviewCurrent(review, cut),
+      } } : {}),
+    };
+  };
+  const renderDraft = () => {
+    const comparison = editing && comparisonFor(editing);
     showDraft(
       editing && !editing.discarding
         ? {
@@ -619,12 +766,14 @@ function connectTeamsTransport({
             phase: editing.phase,
             competingEditor: editing.competingEditor,
             finishing: editing.finishing,
-            dirty: editing.text !== editing.original,
+            dirty: editing.text !== editing.original || Boolean(editing.newerPrivate),
             sticky: editing.sticky,
             fullScreen: editing.fullScreen,
+            ...(comparison ? { comparison } : {}),
           }
         : null,
     );
+  };
   const interruptComposition = (local: Draft | undefined) => {
     if (!local?.composing) return;
     local.composing = false;
@@ -637,28 +786,45 @@ function connectTeamsTransport({
     clearTimeout(editing.renewal);
     clearTimeout(editing.autosave);
     editing.proof = undefined;
+    editing.recoveryProof = undefined;
     editing.competingEditor = undefined;
-    if (editing.discarding || (editing.text === editing.original && !intent))
+    if (editing.discarding || (editing.text === editing.original && !editing.newerPrivate && !intent))
       editing = undefined;
     else editing.phase = "lost";
+    if (!editing) mergeReview = undefined;
     renderDraft();
   };
   let version = 0;
+  let reviewGeneration = 0;
   const clear = (status: TeamsSessionView["status"]) => {
     showParticipants([]);
     showRemoteLeases(new Map());
     if (status !== "resnapshot") publishCursor.current = undefined;
     interruptComposition(editing);
-    if (creationComposing.current) {
+    const localCreation = currentCreation.current;
+    const submittedCreation = intent?.command.action;
+    const unsentCreation = localCreation && (!submittedCreation ||
+      (submittedCreation.kind !== "create-object" && submittedCreation.kind !== "create-sticky") ||
+      submittedCreation.text !== localCreation.text);
+    if (creationComposing.current || unsentCreation) {
       creationComposing.current = false;
       creationInterrupted.current = true;
+      creationFinishing.current = false;
+      creationGeneration.current++;
       clearTimeout(creationTimer.current);
     }
     version++;
+    reviewGeneration++;
     showMoveProjection(undefined);
     showResizeLimitNotice("");
     showCommittedSize("");
     if (status === "invalidated") {
+      clearTimeout(editing?.renewal);
+      clearTimeout(editing?.autosave);
+      editing = undefined;
+      intent = undefined;
+      mergeReview = undefined;
+      showDraft(null);
       setActivity([]);
       setActivityOpen(false);
     }
@@ -675,6 +841,37 @@ function connectTeamsTransport({
     let waitingForPong = false;
     let refreshing = false;
     let requestedRefresh = 0;
+    let recoveryFailures = 0;
+    let localConnection: string | undefined;
+    let presenceRefreshNeeded = false;
+    let pendingRoster: PresenceParticipant[] | undefined;
+    const projectedLeases = new Map<string, LeasePresence>();
+    let pendingLeaseProjection = false;
+    const flushPresence = () => {
+      if (!localConnection || current.view().status !== "ready") return;
+      if (pendingRoster !== undefined) {
+        showParticipants(pendingRoster.map(entry => ({
+          ...entry, isLocal: entry.connectionId === localConnection,
+        })));
+        pendingRoster = undefined;
+      }
+      if (pendingLeaseProjection) {
+        showRemoteLeases(new Map(projectedLeases));
+        pendingLeaseProjection = false;
+      }
+    };
+    let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+    let confirmationDeadline: ReturnType<typeof setTimeout> | undefined;
+    let confirmationRetry: ReturnType<typeof setTimeout> | undefined;
+    let confirmationRetries = 0;
+    let cursorClearTimer: ReturnType<typeof setTimeout> | undefined;
+    let flushCursorClear: (() => void) | undefined;
+    const clearConfirmation = () => {
+      clearTimeout(confirmationDeadline);
+      clearTimeout(confirmationRetry);
+      confirmationDeadline = confirmationRetry = undefined;
+      confirmationRetries = 0;
+    };
     const connectionAbort = new AbortController();
     const active = () => !controller.signal.aborted && socket === ws;
     disposeSocket = () => {
@@ -682,7 +879,51 @@ function connectTeamsTransport({
       clearTimeout(deadline);
       clearTimeout(limit);
       clearTimeout(heartbeat);
+      clearTimeout(recoveryTimer);
+      clearTimeout(cursorClearTimer);
+      clearConfirmation();
+      recoveryTimer = undefined;
+      pendingRoster = undefined;
+      projectedLeases.clear();
+      pendingLeaseProjection = false;
       ws.close();
+    };
+    const purgeRetiredTransport = () => {
+      clearTimeout(editing?.renewal);
+      clearTimeout(editing?.autosave);
+      clearTimeout(creationTimer.current);
+      editing = undefined;
+      intent = undefined;
+      mergeReview = undefined;
+      setActivity([]);
+      setActivityOpen(false);
+      retainedGeometry = undefined;
+      geometryInvoker = null;
+      history.Undo.length = 0;
+      history.Redo.length = 0;
+      creationGeneration.current++;
+      showDraft(null);
+      showCreation(null);
+      showGeometryDraft(null);
+      showMove("idle");
+      showHistory({ Undo: false, Redo: false });
+      showEditorNotice("");
+    };
+    const retainInterruptedTransport = () => {
+      if (mergeReview) {
+        // Apply mine has a separate, unsubmitted acquisition attempt. On
+        // retirement return to the preserved editable proposal. A submitted
+        // alternative must keep its association until its receipt settles.
+        if (!mergeReview.submitted && mergeReview.priorProposal)
+          mergeReview = mergeReview.priorProposal;
+        mergeReview.stale = true;
+        mergeReview.busy = false;
+        mergeReview.composing = false;
+      }
+      if (intent) showMove("unknown");
+      if (intent) trackMove(intent, "Awaiting confirmation");
+      clearTimeout(creationTimer.current);
+      loseDraft();
     };
     const stop = (terminal = false) => {
       // A local error may retire the socket before its policy close arrives.
@@ -703,33 +944,21 @@ function connectTeamsTransport({
       }
       clear(terminal ? "invalidated" : "reconnect");
       if (coalesced) clearCoalesced();
-      if (terminal) {
-        clearTimeout(editing?.renewal);
-        clearTimeout(editing?.autosave);
-        clearTimeout(creationTimer.current);
-        editing = undefined;
-        intent = undefined;
-        setActivity([]);
-        setActivityOpen(false);
-        retainedGeometry = undefined;
-        geometryInvoker = null;
-        history.Undo.length = 0;
-        history.Redo.length = 0;
-        creationGeneration.current++;
-        showDraft(null);
-        showCreation(null);
-        showGeometryDraft(null);
-        showMove("idle");
-        showHistory({ Undo: false, Redo: false });
-        showEditorNotice("");
-      } else {
-        if (intent) showMove("unknown");
-        if (intent) trackMove(intent, "Awaiting confirmation");
-        clearTimeout(creationTimer.current);
-        loseDraft();
-      }
+      if (terminal) purgeRetiredTransport();
+      else retainInterruptedTransport();
       disposeSocket?.();
       disposeSocket = undefined;
+    };
+    // A receipt establishes the command outcome, not the visible canonical
+    // cut. Bound confirmation on this connection independently of heartbeats
+    // and ordinary snapshot demand. A stalled cut retires only this attempt;
+    // reconnect retains the exact receipt/operation rather than resending it.
+    const boundConfirmation = () => {
+      const operation = intent;
+      if (!operation?.cursor || confirmationDeadline !== undefined) return;
+      confirmationDeadline = setTimeout(() => {
+        if (active() && intent === operation) stop();
+      }, 6_000);
     };
     const schedulePing = (delay: number) => {
       heartbeat = setTimeout(() => {
@@ -859,6 +1088,9 @@ function connectTeamsTransport({
         const committed = intent;
         const action = committed.command.action;
         intent = undefined;
+        clearConfirmation();
+        if (mergeReview?.submitted === committed.command.operationId)
+          mergeReview = undefined;
         let summary = activitySummary(committed);
         summary = transportResizeSummary(state.snapshot, action, summary);
         track(committed.command.operationId, summary, "Saved");
@@ -871,12 +1103,13 @@ function connectTeamsTransport({
           settleCreation(state.snapshot, action.text, {
             id: action.id,
             head: committed.historyActionId,
-          });
+          }, committed.command.expectedBoardRevision);
       }
     };
     const publish = (state: TeamsSessionView, projection: TextProjection) => {
       shape = projection.shape;
       show({ state, ...projection });
+      flushPresence();
       showPendingGeometry(geometryFor(intent, state.snapshot));
       showMoveProjection((previous) =>
         previous?.snapshot === state.snapshot ? previous : undefined,
@@ -889,8 +1122,21 @@ function connectTeamsTransport({
       )
         loseDraft();
       publishTransportCommit(state);
+      if (state.status === "ready" && intent?.cursor && state.snapshot &&
+          BigInt(state.snapshot.eventCursor) < BigInt(intent.cursor)) {
+        boundConfirmation();
+        if (confirmationRetries < 2) {
+          confirmationRetry ??= setTimeout(() => {
+            confirmationRetry = undefined;
+            confirmationRetries++;
+            if (active() && intent?.cursor) void requestSnapshot();
+          }, 500 * 2 ** confirmationRetries);
+        }
+      }
+      if (editing?.phase === "lost") renderDraft();
       if (boardShell && editing?.phase === "ready" && state.status === "ready")
         scheduleEdit(editing);
+      if (state.status === "ready") flushCursorClear?.();
     };
     const snapshotDiagnostic = (category: string) => {
       if (
@@ -899,48 +1145,105 @@ function connectTeamsTransport({
       )
         console.info(`u2-snapshot-client:${category}`);
     };
-    const refresh = async (stamp: number) => {
-      snapshotDiagnostic("fetch-call");
-      const response = await fetch(endpoint + "/snapshot", {
-        credentials: "same-origin",
-        signal: connectionAbort.signal,
-      });
+    const retryRecovery = () => {
+      if (!active() || current.view().status !== "resnapshot" ||
+          ++recoveryFailures >= 3) return false;
+      recoveryTimer = setTimeout(() => {
+        recoveryTimer = undefined;
+        void requestSnapshot();
+      }, Math.min(2_000, 500 * 2 ** (recoveryFailures - 1)));
+      return true;
+    };
+    const handleSnapshotFetchFailure = (stamp: number) => {
+      if (!active() || stamp !== version) return;
+      snapshotDiagnostic("refresh-failed");
+      if (!retryRecovery()) stop();
+    };
+    const acceptSnapshotHeaders = (response: Response, stamp: number) => {
       snapshotDiagnostic(`headers-${response.status}`);
       if ([401, 403, 404].includes(response.status)) {
         stop(true);
-        return;
+        return false;
       }
       if (!active() || stamp !== version || !handle) {
         snapshotDiagnostic("obsolete-headers");
-        return;
+        return false;
       }
       if (!response.ok) {
-        stop();
+        if (response.status < 500 || !retryRecovery()) stop();
+        return false;
+      }
+      return true;
+    };
+    const refuseSnapshotStage = (reason: string, demand: number) => {
+      snapshotDiagnostic("install-refused");
+      // A newer resync demand may have superseded this already-issued
+      // read. A stale response to the latest demand still fails closed.
+      const supersededCut = reason === "stale" && demand !== requestedRefresh;
+      if ((reason !== "retry" && !supersededCut) || !retryRecovery()) {
+        stop(current.view().status === "invalidated");
+      }
+    };
+    const settleSnapshotProjection = (
+      staged: Exclude<ReturnType<typeof current.stageSnapshot>, string>,
+      layouts: Awaited<ReturnType<typeof projectText>>,
+      stamp: number,
+      demand: number,
+      presenceRefresh: string | undefined,
+    ) => {
+      if (!active() || stamp !== version) {
+        snapshotDiagnostic("obsolete-projection");
+        return true;
+      }
+      if (!staged.isCurrent()) return false;
+      if (!layouts || !staged.commit()) {
+        snapshotDiagnostic("install-refused");
+        stop(current.view().status === "invalidated");
+        return true;
+      }
+      recoveryFailures = 0;
+      if (presenceRefresh && demand === requestedRefresh) presenceRefreshNeeded = false;
+      snapshotDiagnostic("install-ok");
+      publish(current.view(), layouts);
+      return true;
+    };
+    const refresh = async (stamp: number, demand: number) => {
+      snapshotDiagnostic("fetch-call");
+      let response: Response;
+      const presenceRefresh = presenceRefreshNeeded ? localConnection : undefined;
+      try {
+        response = await fetch(endpoint + "/snapshot", {
+          ...(presenceRefresh && { headers: { "x-commonfield-presence-refresh": presenceRefresh } }),
+          credentials: "same-origin",
+          signal: AbortSignal.any([connectionAbort.signal, AbortSignal.timeout(6_000)]),
+        });
+      } catch {
+        handleSnapshotFetchFailure(stamp);
         return;
       }
+      if (!acceptSnapshotHeaders(response, stamp)) return;
       snapshotDiagnostic("decode-start");
       const decoded = snapshotSchema.safeParse(await response.json());
       snapshotDiagnostic(decoded.success ? "decode-ok" : "decode-invalid");
-      if (decoded.success) snapshotDiagnostic("project-start");
-      const layouts = decoded.success
-        ? await projectText(decoded.data)
-        : undefined;
-      snapshotDiagnostic(layouts ? "project-ok" : "project-unavailable");
-      if (!active() || stamp !== version) {
-        snapshotDiagnostic("obsolete-projection");
-        return;
-      }
-      if (
-        !decoded.success ||
-        !layouts ||
-        !current.installSnapshot(handle, decoded.data, true)
-      ) {
+      if (!active() || stamp !== version || !handle) return;
+      if (!decoded.success) {
         snapshotDiagnostic("install-refused");
-        stop(current.view().status === "invalidated");
+        stop();
         return;
       }
-      snapshotDiagnostic("install-ok");
-      publish(current.view(), layouts);
+      // Early events can arrive while asynchronous text qualification runs.
+      // Re-stage the same fetched cut, and publish only a current full cut.
+      while (active() && stamp === version) {
+        const staged = current.stageSnapshot(handle, decoded.data);
+        if (typeof staged === "string") {
+          refuseSnapshotStage(staged, demand);
+          return;
+        }
+        snapshotDiagnostic("project-start");
+        const layouts = await projectText(staged.snapshot);
+        snapshotDiagnostic(layouts ? "project-ok" : "project-unavailable");
+        if (settleSnapshotProjection(staged, layouts, stamp, demand, presenceRefresh)) return;
+      }
     };
     const rememberCommit = (operation: PendingMove, input: unknown) => {
       const result = outcome.safeParse(input);
@@ -961,6 +1264,7 @@ function connectTeamsTransport({
       operation.cursor = result.data.eventCursor;
       if (result.data.historyActionId)
         operation.historyActionId = result.data.historyActionId;
+      boundConfirmation();
       // A receipt acknowledges the operation. Refresh or consume the
       // canonical event before reporting the visible move as committed.
       void requestSnapshot();
@@ -1099,8 +1403,9 @@ function connectTeamsTransport({
       clearTimeout(local.autosave);
       local.phase = "releasing";
       renderDraft();
-      const status = local.proof
-        ? (await postLease(local, "release").catch(() => null))?.response.status
+      const proof = local.proof ?? local.recoveryProof;
+      const status = proof
+        ? (await postLease({ ...local, proof }, "release").catch(() => null))?.response.status
         : 204;
       if (editing !== local || !active()) return;
       if (status !== 204)
@@ -1110,6 +1415,7 @@ function connectTeamsTransport({
             : "Editing access release could not be confirmed.",
         );
       editing = undefined;
+      mergeReview = undefined;
       renderDraft();
     };
     const recoverTransportStickyRetry = async (operation: PendingMove) => {
@@ -1224,8 +1530,52 @@ function connectTeamsTransport({
           showEditorNotice("Not saved. Edit this draft and try again.");
           renderDraft();
           scheduleEdit(editing);
-        } else loseDraft();
+        } else {
+          const local = editing;
+          const previousProof = status === 409 && local?.target === action.id
+            ? local.proof : undefined;
+          loseDraft();
+          // A definite conflict can leave a lease on this very connection.
+          // Retain its conditional proof only for explicit reconciliation or
+          // discard. Disconnect/denial clears it through loseDraft/clear.
+          if (local && editing === local && previousProof) {
+            local.recoveryProof = previousProof;
+            renderDraft();
+          }
+        }
       }
+    };
+    const forgetExpiredHistory = (expired: PendingMove["history"]) => {
+      if (!expired) return;
+      const { direction, entry } = expired;
+      if (history[direction].at(-1) === entry) history[direction].pop();
+      showHistory({
+        Undo: history.Undo.length > 0,
+        Redo: history.Redo.length > 0,
+      });
+    };
+    const restoreRejectedMerge = (attempted: MergeReview, submittedText: string) => {
+      const review = attempted.priorProposal ?? attempted;
+      const rejected = editing;
+      clearTimeout(rejected?.renewal);
+      clearTimeout(rejected?.autosave);
+      if (rejected && rejected.text !== submittedText) {
+        if (attempted.priorProposal) {
+          // Keep the independently edited proposal and the still-newer
+          // private draft distinct when the alternative write is refused.
+          review.local.text = rejected.text;
+          review.local.newerPrivate = true;
+        } else review.proposal = rejected.text;
+      }
+      mergeReview = review;
+      editing = review.local;
+      delete review.submitted;
+      review.stale = true;
+      review.open = true;
+      review.composing = false;
+      review.busy = Boolean(rejected?.proof);
+      loseDraft();
+      return { review, rejected };
     };
     const refuseTransportOperation = async (
       operation: PendingMove,
@@ -1243,19 +1593,24 @@ function connectTeamsTransport({
       trackMove(operation, "Save failed");
       const action = operation.command.action;
       if (retainTransportRejectedGeometry(operation)) return;
-      if (expired && operation.history) {
-        const { direction, entry } = operation.history;
-        if (history[direction].at(-1) === entry) history[direction].pop();
-        showHistory({
-          Undo: history.Undo.length > 0,
-          Redo: history.Redo.length > 0,
-        });
-      }
+      if (expired) forgetExpiredHistory(operation.history);
       showMove(expired ? "expired" : "conflict");
       if (action.kind === "create-object" || action.kind === "create-sticky")
         setRejectedCreation(action.text);
-      refuseTransportTextDraft(action, reply.status);
+      if (action.kind !== "replace-text" || mergeReview?.submitted !== operation.command.operationId) {
+        refuseTransportTextDraft(action, reply.status);
+        void requestSnapshot();
+        return;
+      }
+      const { review, rejected } = restoreRejectedMerge(mergeReview, action.text);
       void requestSnapshot();
+      if (rejected?.proof) {
+        await releaseReviewLease(review, rejected);
+        if (active() && mergeReview === review) {
+          review.busy = false;
+          renderDraft();
+        }
+      }
     };
     const dispatchTransportCommand = (
       handle: symbol,
@@ -1323,6 +1678,7 @@ function connectTeamsTransport({
       if (!active() || !handle || intent !== operation || operation.sending)
         return;
       if (operation.cursor !== undefined) {
+        boundConfirmation();
         void requestSnapshot();
         return;
       }
@@ -1465,6 +1821,7 @@ function connectTeamsTransport({
       void send(intent).catch(() => {
         if (active()) showMove("unknown");
       });
+      return intent;
     };
     connectorCommand.current = (action, displayed) => {
       if (
@@ -1574,6 +1931,7 @@ function connectTeamsTransport({
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
+      showEditorNotice("");
       showMove("idle");
       showStagedMove(true);
       if (boardShell) showMoveProjection({ snapshot: displayed, move });
@@ -1650,6 +2008,7 @@ function connectTeamsTransport({
       const accumulated = { ...resize, scale: bounded, keyboard: false };
       labelOperation("Resize");
       showMove("idle");
+      showEditorNotice("");
       showStagedMove(true);
       coalesced = {
         kind: "resize",
@@ -1813,6 +2172,7 @@ function connectTeamsTransport({
         local.phase !== "ready" ||
         local.composing ||
         local.interruptedComposition ||
+        local.resumeRequired ||
         intent ||
         !text.ok
       )
@@ -1835,6 +2195,7 @@ function connectTeamsTransport({
       if (
         local.composing ||
         local.interruptedComposition ||
+        local.resumeRequired ||
         intent ||
         !text.ok ||
         text.value === local.rejectedText
@@ -1877,6 +2238,7 @@ function connectTeamsTransport({
       local.original = saved;
       local.precondition = head;
       local.boardRevision = snapshot.board.lifecycleRevision;
+      local.newerPrivate = false;
       if (local.text !== saved) showMove("idle");
       renderDraft();
       if (local.phase === "ready") scheduleEdit(local);
@@ -1889,18 +2251,21 @@ function connectTeamsTransport({
             head: string | undefined;
           }>)
         | undefined,
+      originalBoardRevision: string,
     ) {
       const local = currentCreation.current;
       if (!local) return;
+      const interrupted = creationComposing.current || creationInterrupted.current;
       clearTimeout(creationTimer.current);
       showCreation(null);
-      if (!boardShell || local.text === saved) return;
+      if (!boardShell || (local.text === saved && !interrupted)) return;
       showMove("idle");
       const object = snapshot.objects.find(({ id }) => id === identity?.id);
       const head = object?.fields.find(({ field }) => field === "text");
       const exact =
         object?.text === saved &&
         head &&
+        snapshot.board.lifecycleRevision === originalBoardRevision &&
         (identity?.version !== undefined
           ? object.version === identity.version
           : identity?.head === head.head);
@@ -1911,15 +2276,19 @@ function connectTeamsTransport({
         phase: "lost",
         sticky: Boolean(local.sticky),
         fullScreen: Boolean(local.fullScreen),
-        precondition: head ?? {
+        // A later canonical head belongs to the collaborator's edit, never
+        // to the submitted creation. A missing original revision deliberately
+        // prevents ordinary retry and requires a fresh comparison.
+        precondition: exact ? head : {
           id: identity?.id ?? "",
           field: "text",
           revision: "0",
-          head: "",
+          head: identity?.head ?? "",
         },
-        boardRevision: snapshot.board.lifecycleRevision,
+        boardRevision: originalBoardRevision,
         editedAt: local.editedAt,
-        finishing: creationFinishing.current,
+        finishing: creationFinishing.current && !interrupted,
+        interruptedComposition: interrupted,
       };
       editing = retained;
       if (exact) acquireDraft(retained);
@@ -1927,12 +2296,133 @@ function connectTeamsTransport({
     }
     const finishTransportShellDraft = (local: Draft, explicit: boolean) => {
       if (local.phase !== "ready" && local.phase !== "opening") return;
-      if (local.interruptedComposition) {
+      if (local.composing) return;
+      if (local.interruptedComposition || local.resumeRequired) {
         if (!explicit) return;
         local.interruptedComposition = false;
+        local.resumeRequired = false;
       }
       local.finishing = true;
       if (local.phase === "ready") scheduleEdit(local);
+      renderDraft();
+    };
+    const makeReview = (mineOnly = false) => {
+      const local = editing;
+      if (!local || !active()) return;
+      const comparison = comparisonFor(local);
+      if (!comparison?.canOpen) return;
+      const existing = mergeReview?.local === local ? mergeReview : undefined;
+      if (existing && !mineOnly) {
+        existing.open = true;
+        existing.composing = false;
+        renderDraft();
+        return existing;
+      }
+      const cut = currentTextCut(local);
+      if (!cut || !comparison.canReplace) return;
+      let proposed: ReturnType<typeof proposeTextMerge>;
+      if (mineOnly) {
+        proposed = { text: local.text, unresolved: false };
+      } else {
+        const original = local.precondition.head ? local.original : undefined;
+        proposed = proposeTextMerge(original, local.text, cut.text);
+      }
+      const review: MergeReview = {
+        local, cut, generation: reviewGeneration, proposal: proposed.text,
+        unresolved: proposed.unresolved, resolved: false, open: !mineOnly,
+        busy: false, composing: false, stale: false,
+        ...(mineOnly && existing ? { priorProposal: existing } : {}),
+      };
+      mergeReview = review;
+      renderDraft();
+      return review;
+    };
+    async function releaseReviewLease(review: MergeReview, holder: Draft) {
+      const released = await postLease(holder, "release").catch(() => null);
+      const status = released?.response.status;
+      if (active() && mergeReview === review && status !== 204)
+        showEditorNotice(status && status >= 400 && status < 500
+          ? "Editing access release was refused."
+          : "Editing access release could not be confirmed.");
+      return status === 204;
+    }
+    const canSubmitReview = (review: MergeReview) =>
+      active() && mergeReview === review && editing === review.local &&
+      !intent && !coalesced && !retainedGeometry && reviewCurrent(review) &&
+      !review.composing && (!review.unresolved || review.resolved);
+    const restoreUnsubmittedReview = (review: MergeReview) => {
+      review.busy = false;
+      const previous = review.priorProposal;
+      if (previous) {
+        previous.stale ||= review.stale || !reviewCurrent(previous);
+        mergeReview = previous;
+      }
+      renderDraft();
+    };
+    const queueReviewedText = (
+      review: MergeReview,
+      next: Draft,
+      grant: NonNullable<Awaited<ReturnType<typeof requestLease>>>,
+      text: string,
+    ) => {
+      // No new intent or changed cut can cross the held lease reply.
+      if (!canSubmitReview(review)) return;
+      const snapshot = current.view().snapshot;
+      editing = next;
+      const armed = armLease(next, grant);
+      const operation = armed && queue([next.target],
+        { kind: "replace-text", id: next.target, text }, snapshot, undefined, next);
+      if (!operation) {
+        clearTimeout(next.renewal);
+        editing = review.local;
+      }
+      return operation;
+    };
+    const submitReview = async (review: MergeReview) => {
+      if (review.busy || !canSubmitReview(review)) return;
+      const text = validateStickyText(review.proposal);
+      if (!text.ok || text.value === review.cut.text) return;
+      review.busy = true;
+      showEditorNotice("");
+      renderDraft();
+      const local = review.local;
+      if (local.recoveryProof) {
+        const released = await releaseReviewLease(review, { ...local, proof: local.recoveryProof });
+        if (!active() || mergeReview !== review || editing !== local) return;
+        if (released) local.recoveryProof = undefined;
+        if (!canSubmitReview(review)) {
+          review.stale = true;
+          restoreUnsubmittedReview(review);
+          return;
+        }
+      }
+      const grant = await requestLease(local, "acquire").catch(() => null);
+      if (!active() || mergeReview !== review || editing !== local) return;
+      if (!grant) {
+        showEditorNotice("Editing access is unavailable. Your merge is preserved.");
+        restoreUnsubmittedReview(review);
+        return;
+      }
+      local.recoveryProof = undefined;
+      const next: Draft = {
+        target: local.target, text: text.value, original: review.cut.text,
+        phase: "lost", sticky: local.sticky, fullScreen: local.fullScreen,
+        precondition: review.cut.head, boardRevision: review.cut.boardRevision,
+        finishing: true,
+      };
+      const operation = queueReviewedText(review, next, grant, text.value);
+      if (!operation) {
+        // Release only the proof just issued on this connection.
+        review.stale = true;
+        await releaseReviewLease(review, { ...next, proof: grant.proof });
+        if (active() && mergeReview === review) {
+          restoreUnsubmittedReview(review);
+        }
+        return;
+      }
+      review.submitted = operation.command.operationId;
+      review.busy = false;
+      review.open = false;
       renderDraft();
     };
     editor.current = {
@@ -1992,7 +2482,85 @@ function connectTeamsTransport({
           showEditorNotice("The object changed. Copy or discard this draft.");
           return;
         }
+        // Acquiring access is not a submission of text that was never sent.
+        // Keep normal autosave for subsequent deliberate input or finish.
+        local.resumeRequired = local.text !== local.original || Boolean(local.newerPrivate);
         acquireDraft(local);
+      },
+      openMerge() {
+        if (!mergeReview?.busy) makeReview();
+      },
+      changeMerge(text) {
+        const review = mergeReview;
+        if (!active() || !review?.open || review.busy || editing !== review.local) return;
+        if (review.proposal !== text) review.resolved = false;
+        review.proposal = text;
+        renderDraft();
+      },
+      composeMerge(composing) {
+        const review = mergeReview;
+        if (!active() || !review?.open || review.busy || editing !== review.local) return;
+        review.composing = composing;
+        renderDraft();
+      },
+      resolveMerge(resolved) {
+        const review = mergeReview;
+        if (!active() || !review?.open || review.busy || editing !== review.local) return;
+        review.resolved = resolved;
+        renderDraft();
+      },
+      backToCompare() {
+        if (!mergeReview || mergeReview.busy || !active()) return;
+        mergeReview.open = false;
+        mergeReview.composing = false;
+        renderDraft();
+      },
+      reviewLatest() {
+        const review = mergeReview;
+        if (!review || review.busy || !active() || editing !== review.local || intent) return;
+        const cut = currentTextCut(review.local);
+        if (!cut) return;
+        if (review.cut.text !== cut.text) {
+          review.unresolved = true;
+          review.resolved = false;
+        }
+        review.cut = cut;
+        review.generation = reviewGeneration;
+        review.stale = false;
+        renderDraft();
+      },
+      saveMerge() {
+        if (mergeReview?.open) void submitReview(mergeReview);
+      },
+      applyMine() {
+        if (mergeReview?.busy) return;
+        const local = editing;
+        const cut = local && currentTextCut(local);
+        if (!local || !cut) return;
+        const text = validateStickyText(local.text);
+        if (!text.ok || text.value === cut.text) return;
+        const review = makeReview(true);
+        if (review) void submitReview(review);
+      },
+      keepTheirs() {
+        const local = editing;
+        if (!active() || !local || !comparisonFor(local)?.canKeep || mergeReview?.busy) return;
+        if (intent) {
+          const submitted = submittedTextFor(local);
+          if (submitted === undefined || submitted === local.text) return;
+          // Dismiss only the unsent newer draft. The original immutable
+          // operation and its receipt/retry state remain authoritative.
+          clearTimeout(local.autosave);
+          local.text = submitted;
+          local.newerPrivate = false;
+          local.editedAt = undefined;
+          local.rejectedText = undefined;
+          showEditorNotice("Newer draft discarded. Original save is still awaiting confirmation.");
+          renderDraft();
+          return;
+        }
+        mergeReview = undefined;
+        void discardDraft();
       },
       change(text) {
         if (
@@ -2003,8 +2571,11 @@ function connectTeamsTransport({
         )
           return;
         if (editing.text === text) return;
+        const submitted = submittedTextFor(editing);
+        if (submitted !== undefined) editing.newerPrivate = text !== submitted;
         editing.text = text;
         editing.interruptedComposition = false;
+        editing.resumeRequired = false;
         if (editing.rejectedText !== text) editing.rejectedText = undefined;
         showEditorNotice("");
         editing.editedAt = Date.now();
@@ -2022,7 +2593,7 @@ function connectTeamsTransport({
         if (boardShell) scheduleEdit(editing);
       },
       discard() {
-        if (intent || !editing) return;
+        if (intent || !editing || mergeReview?.busy) return;
         if (boardShell && editing.phase === "opening") {
           editing.discarding = true;
           renderDraft();
@@ -2043,16 +2614,20 @@ function connectTeamsTransport({
         if (
           !editing?.proof ||
           editing.phase !== "ready" ||
+          editing.composing ||
           editing.text === editing.original
         )
           return;
-        queue(
-          [editing.target],
-          { kind: "replace-text", id: editing.target, text: editing.text },
-          current.view().snapshot,
-          undefined,
-          editing,
-        );
+        if (editing.interruptedComposition) {
+          showEditorNotice("Composition was interrupted. Edit the draft before saving.");
+          return;
+        }
+        if (!validateStickyText(editing.text).ok) {
+          showEditorNotice("Text is invalid. Edit or discard this draft.");
+          return;
+        }
+        editing.resumeRequired = false;
+        saveDraft(editing);
       },
     };
     writeSticky.current = (action, displayed) =>
@@ -2072,7 +2647,7 @@ function connectTeamsTransport({
       if (!active()) diagnostic = "request-inactive";
       else if (refreshing) diagnostic = "request-coalesced";
       snapshotDiagnostic(diagnostic);
-      if (refreshing || !active()) return;
+      if (refreshing || recoveryTimer !== undefined || !active()) return;
       refreshing = true;
       try {
         let request: number;
@@ -2080,14 +2655,22 @@ function connectTeamsTransport({
         do {
           request = requestedRefresh;
           stamp = version;
-          await refresh(stamp);
-        } while (active() && request !== requestedRefresh);
-        if (active() && stamp === version) clearTimeout(limit);
-      } catch {
-        snapshotDiagnostic(
-          connectionAbort.signal.aborted ? "refresh-aborted" : "refresh-failed",
-        );
-        stop();
+          try {
+            await refresh(stamp, request);
+          } catch {
+            // Body decoding and asynchronous projection can fail after a
+            // newer live cut has already been published on this connection.
+            // Only the request's still-current cut can retire that connection.
+            if (active() && stamp === version) {
+              snapshotDiagnostic("refresh-failed");
+              stop();
+            } else snapshotDiagnostic("obsolete-refresh-failed");
+          }
+        } while (active() && recoveryTimer === undefined && request !== requestedRefresh);
+        if (active() && stamp === version && recoveryTimer === undefined) {
+          clearTimeout(limit);
+          limit = undefined;
+        }
       } finally {
         refreshing = false;
       }
@@ -2106,41 +2689,113 @@ function connectTeamsTransport({
         stop();
       }
     };
-    let localConnection: string | undefined;
     let sentCursorAt = -Infinity;
     const publishTransportPresence = (
       protectedFrame: ReturnType<typeof decodeTeamsFrame>,
     ) => {
-      if (localConnection && current.view().status === "ready") {
-        if (protectedFrame?.type === "presence.changed")
-          showParticipants(
-            protectedFrame.participants.filter(
-              ({ connectionId }) => connectionId !== localConnection,
-            ),
-          );
-        if (protectedFrame?.type === "lease.changed") {
-          showRemoteLeases((previous) => {
-            const next = new Map(previous);
-            if (
-              !protectedFrame.ownerConnectionId ||
-              protectedFrame.ownerConnectionId === localConnection
-            )
-              next.delete(protectedFrame.objectId);
-            else next.set(protectedFrame.objectId, protectedFrame);
-            return next;
-          });
+      if (!localConnection) return;
+      if (protectedFrame?.type === "presence.changed") {
+        pendingRoster = protectedFrame.participants;
+        flushPresence();
+      }
+      if (protectedFrame?.type === "lease.changed") {
+        if (!protectedFrame.ownerConnectionId || protectedFrame.ownerConnectionId === localConnection)
+          projectedLeases.delete(protectedFrame.objectId);
+        else if (projectedLeases.has(protectedFrame.objectId) || projectedLeases.size < 128)
+          projectedLeases.set(protectedFrame.objectId, protectedFrame);
+        pendingLeaseProjection = true;
+        flushPresence();
+      }
+    };
+    const deliverCursorClear = () => {
+      cursorClearTimer = undefined;
+      flushCursorClear?.();
+    };
+    const installCursorPublisher = (connectionId: string) => {
+      localConnection = connectionId;
+      const sendCursor = (cursor: { x: number; y: number } | null) => {
+        if (!active() || current.view().status !== "ready") return;
+        sentCursorAt = performance.now();
+        try {
+          ws.send(JSON.stringify({ type: "presence", ...(cursor && {
+            cursor: { x: Math.round(cursor.x * 4) / 4, y: Math.round(cursor.y * 4) / 4 },
+          }) }));
+        } catch {
+          stop();
+        }
+      };
+      let cursorClearPending = false;
+      flushCursorClear = () => {
+        if (!cursorClearPending || !active() || current.view().status !== "ready") return;
+        clearTimeout(cursorClearTimer);
+        cursorClearTimer = undefined;
+        const delay = 100 - (performance.now() - sentCursorAt);
+        if (delay > 0) {
+          cursorClearTimer = setTimeout(deliverCursorClear, delay);
+          return;
+        }
+        cursorClearPending = false;
+        sendCursor(null);
+      };
+      publishCursor.current = (cursor) => {
+        clearTimeout(cursorClearTimer);
+        cursorClearTimer = undefined;
+        if (!active()) return;
+        cursorClearPending = !cursor;
+        // A same-connection resnapshot may span the trailing deadline.
+        // Keep only the pending departure, and flush it on the next
+        // authorized publication. New movement cancels the old departure.
+        if (!cursor) flushCursorClear?.();
+        else if (current.view().status === "ready" && performance.now() - sentCursorAt >= 100)
+          sendCursor(cursor);
+      };
+      schedulePing(2_000);
+    };
+    const consumeOptionalRoster = (wire: string | undefined, frame: unknown) => {
+      // An already-admitted socket may drop an invalid optional roster
+      // without replacing the ordered board cut. Before admission, every
+      // incoming frame still passes through the ordinary session fence.
+      if (localConnection && wire !== undefined && frame && typeof frame === "object" &&
+          "type" in frame && frame.type === "presence.changed") {
+        const projected = presenceEncoder.encode(wire).byteLength <= presenceProjectionCap
+          ? decodeTeamsFrame(dualProofProfile, frame) : null;
+        if (projected?.type === "presence.changed") publishTransportPresence(projected);
+        else {
+          pendingRoster = [];
+          flushPresence();
+        }
+        return true;
+      }
+      return false;
+    };
+    const enterTransportResnapshot = (priorStatus: TeamsSessionView["status"]) => {
+      // A stream of recovery frames must not keep extending the cut deadline.
+      if (priorStatus !== "resnapshot") {
+        if (priorStatus === "ready") presenceRefreshNeeded = true;
+        pendingRoster = undefined;
+        projectedLeases.clear();
+        pendingLeaseProjection = false;
+        clear("resnapshot");
+        if (coalesced) {
+          clearCoalesced();
+          showMove("idle");
+          showEditorNotice("The staged change was cancelled while the board refreshed. Apply it again.");
         }
       }
+      limit ??= setTimeout(stop, 6_000);
+      void requestSnapshot();
     };
     ws.onmessage = (event) => {
       if (!active() || !handle) return;
+      const wire = typeof event.data === "string" ? event.data : undefined;
       let frame: unknown;
       try {
-        frame =
-          typeof event.data === "string" ? JSON.parse(event.data) : undefined;
+        frame = wire === undefined ? undefined : JSON.parse(wire);
       } catch {
         frame = undefined;
       }
+      if (consumeOptionalRoster(wire, frame)) return;
+      const priorStatus = current.view().status;
       const result = current.receive(handle, frame);
       if (result === "invalidated" || result === "reconnect") {
         stop(result === "invalidated");
@@ -2150,25 +2805,7 @@ function connectTeamsTransport({
       if (
         result === "accepted" &&
         protectedFrame?.type === "subscription.ready"
-      ) {
-        localConnection = protectedFrame.connectionId;
-        publishCursor.current = (cursor) => {
-          const now = performance.now();
-          if (
-            !active() ||
-            current.view().status !== "ready" ||
-            now - sentCursorAt < 100
-          )
-            return;
-          sentCursorAt = now;
-          try {
-            ws.send(JSON.stringify({ type: "presence.update", cursor }));
-          } catch {
-            stop();
-          }
-        };
-        schedulePing(2_000);
-      }
+      ) installCursorPublisher(protectedFrame.connectionId);
       publishTransportPresence(protectedFrame);
       if (waitingForPong && protectedFrame?.type === "session.pong") {
         waitingForPong = false;
@@ -2177,22 +2814,24 @@ function connectTeamsTransport({
       }
       if (result === "ignored") return;
       clearTimeout(deadline);
-      clearTimeout(limit);
-      limit = setTimeout(stop, 6_000);
       const next = current.view();
       if (next.status === "resnapshot") {
-        clear("resnapshot");
-        void requestSnapshot();
+        enterTransportResnapshot(priorStatus);
       } else if (next.status === "ready" && next.snapshot) {
+        clearTimeout(limit);
+        limit = setTimeout(stop, 6_000);
         const stamp = ++version;
         void projectText(next.snapshot).then(
           (layouts) => {
             if (!active() || stamp !== version) return;
             clearTimeout(limit);
+            limit = undefined;
             if (!layouts) stop();
             else publish(next, layouts);
           },
-          () => stop(),
+          () => {
+            if (active() && stamp === version) stop();
+          },
         );
       }
     };
@@ -2283,15 +2922,15 @@ function ConnectedTeamsBoard({
   cameraKey,
   phoneActions,
 }: Scope) {
-  const [view, show] = useState<View>({
+  const [view, setView] = useState<View>({
     state: { status: "awaiting-ready", snapshot: null },
   });
-  const [stagedMove, showStagedMove] = useState(false);
-  const [moveProjection, showMoveProjection] = useState<PendingTeamsMove>();
-  const [pendingGeometry, showPendingGeometry] = useState<PendingGeometry>();
-  const [resizeLimitNotice, showResizeLimitNotice] = useState("");
-  const [committedSize, showCommittedSize] = useState("");
-  const [geometryDraft, showGeometryDraft] = useState<GeometryDraft | null>(
+  const [stagedMove, setStagedMove] = useState(false);
+  const [moveProjection, setMoveProjection] = useState<PendingTeamsMove>();
+  const [pendingGeometry, setPendingGeometry] = useState<PendingGeometry>();
+  const [resizeLimitNotice, setResizeLimitNotice] = useState("");
+  const [committedSize, setCommittedSize] = useState("");
+  const [geometryDraft, setGeometryDraft] = useState<GeometryDraft | null>(
     null,
   );
   const geometryRetry = useRef<HTMLButtonElement>(null);
@@ -2306,14 +2945,19 @@ function ConnectedTeamsBoard({
     )
       geometryRetry.current?.focus();
   }, [geometryDraft, view.state.status]);
-  const [participants, showParticipants] = useState<PresenceParticipant[]>([]);
-  const [remoteLeases, showRemoteLeases] = useState<Map<string, LeasePresence>>(
-    () => new Map(),
-  );
+  const presenceScope = useMemo(() => Symbol(), [boardId, teamId, csrf]);
+  const [presenceProjection, setPresenceProjection] = useState<{
+    scope: symbol; participants: ParticipantView[];
+  }>();
+  const [leaseProjection, setLeaseProjection] = useState<{
+    scope: symbol; leases: Map<string, LeasePresence>;
+  }>();
+  const participants = presenceProjection?.scope === presenceScope ? presenceProjection.participants : [];
+  const remoteLeases = leaseProjection?.scope === presenceScope ? leaseProjection.leases : new Map<string, LeasePresence>();
   const publishCursor = useRef<
     ((cursor: { x: number; y: number } | null) => void) | undefined
   >(undefined);
-  const [moveStatus, showMove] = useState<MoveStatus>("idle");
+  const [moveStatus, setMoveStatus] = useState<MoveStatus>("idle");
   const [activity, setActivity] = useState<ActivityRow[]>([]);
   const [activityOpen, setActivityOpen] = useState(false);
   const activityDialog = useRef<HTMLDialogElement>(null);
@@ -2331,10 +2975,10 @@ function ConnectedTeamsBoard({
       if (invoker?.isConnected) invoker.focus();
     };
   }, [activityVisible]);
-  const [operationLabel, labelOperation] = useState<OperationLabel>("Move");
-  const [availability, showHistory] = useState({ Undo: false, Redo: false });
-  const [editorNotice, showEditorNotice] = useState("");
-  const [draft, showDraft] = useState<VisibleDraft | null>(null);
+  const [operationLabel, setOperationLabel] = useState<OperationLabel>("Move");
+  const [availability, setAvailability] = useState({ Undo: false, Redo: false });
+  const [editorNotice, setEditorNotice] = useState("");
+  const [draft, setDraft] = useState<VisibleDraft | null>(null);
   const [creation, setCreation] = useState<Creation | null>(null);
   const currentCreation = useRef<Creation | null>(null);
   const showCreation = useCallback((next: Creation | null) => {
@@ -2347,7 +2991,7 @@ function ConnectedTeamsBoard({
   const creationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const [creationError, showCreationError] = useState(false);
+  const [creationError, setCreationError] = useState(false);
   const [rejectedCreation, setRejectedCreation] = useState<string | null>(null);
   const creationInput = useRef<HTMLTextAreaElement>(null);
   const narrowSticky = Boolean(
@@ -2489,28 +3133,28 @@ function ConnectedTeamsBoard({
         csrf,
         boardShell,
         setActivity,
-        showStagedMove,
-        showMoveProjection,
-        showDraft,
-        showParticipants,
-        showRemoteLeases,
+        showStagedMove: setStagedMove,
+        showMoveProjection: setMoveProjection,
+        showDraft: setDraft,
+        showParticipants: entries => setPresenceProjection({ scope: presenceScope, participants: entries }),
+        showRemoteLeases: leases => setLeaseProjection({ scope: presenceScope, leases }),
         publishCursor,
         creationComposing,
         creationInterrupted,
         creationTimer,
-        showResizeLimitNotice,
-        showCommittedSize,
+        showResizeLimitNotice: setResizeLimitNotice,
+        showCommittedSize: setCommittedSize,
         setActivityOpen,
-        show,
+        show: setView,
         creationGeneration,
         showCreation,
-        showGeometryDraft,
-        showMove,
-        showHistory,
-        showEditorNotice,
-        showPendingGeometry,
+        showGeometryDraft: setGeometryDraft,
+        showMove: setMoveStatus,
+        showHistory: setAvailability,
+        showEditorNotice: setEditorNotice,
+        showPendingGeometry: setPendingGeometry,
         setRejectedCreation,
-        labelOperation,
+        labelOperation: setOperationLabel,
         connectorCommand,
         geometryActions,
         createText,
@@ -2526,7 +3170,7 @@ function ConnectedTeamsBoard({
         retryMove,
         retry,
       }),
-    [boardId, teamId, csrf, boardShell, showCreation],
+    [boardId, teamId, csrf, boardShell, showCreation, presenceScope],
   );
 
   const unsettled = moveStatus === "pending" || moveStatus === "unknown";
@@ -2553,7 +3197,7 @@ function ConnectedTeamsBoard({
       if (
         projectLegacyStickyGeometry(local.position)?.admission !== "current"
       ) {
-        showCreationError(true);
+        setCreationError(true);
         return;
       }
       writeSticky.current?.(
@@ -2582,7 +3226,7 @@ function ConnectedTeamsBoard({
       return;
     const projected = layout?.(validated.value, width);
     if (!projected || !fitsTextLayoutV1(local.position, projected)) {
-      showCreationError(true);
+      setCreationError(true);
       return;
     }
     createText.current?.(
@@ -2686,7 +3330,7 @@ function ConnectedTeamsBoard({
     showCreation,
     creationInterrupted,
     creationGeneration,
-    showCreationError,
+    showCreationError: setCreationError,
     creationError,
     rejectedCreation,
     narrowSticky,
@@ -2704,7 +3348,7 @@ function ConnectedTeamsBoard({
     unsettled,
     narrowSticky,
     editorChipLabel,
-    showEditorNotice,
+    showEditorNotice: setEditorNotice,
     mobileSaveLabel,
   });
   const editedObject = view.state.snapshot?.objects.find(
@@ -2762,7 +3406,7 @@ function ConnectedTeamsBoard({
     saveControls,
     phoneActions,
     canAct,
-    showCreationError,
+    showCreationError: setCreationError,
     setRejectedCreation,
     creationFinishing,
     creationComposing,
@@ -2958,6 +3602,148 @@ type renderTransportEditorFormProps = {
   showEditorNotice: React.Dispatch<React.SetStateAction<string>>;
   mobileSaveLabel: React.JSX.Element;
 };
+function mergeReviewStatus(
+  comparison: TextComparison,
+  review: VisibleMergeReview,
+  validation: ReturnType<typeof validateStickyText> | null,
+): string {
+  if (!comparison.targetAvailable) return "The object is no longer available. Your private proposal is preserved.";
+  if (review.stale) return "The board changed. Review the latest version before saving.";
+  if (review.busy) return "Checking editing access…";
+  if (review.unresolved && !review.resolved) return "Resolve incompatible edits before saving.";
+  if (validation && !validation.ok) return "Enter valid text, up to 2,000 characters.";
+  return "";
+}
+
+function useMergeReviewKeyboard(
+  review: VisibleMergeReview | undefined,
+  editor: React.RefObject<TransportEditor | undefined>,
+) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const busy = review?.busy;
+  const composing = review?.composing;
+  useLayoutEffect(() => {
+    const panel = dialog.current;
+    if (!panel) return;
+    // Keep key events inside the review, including from its scrollable readers.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      event.stopPropagation();
+      if (event.key !== "Escape" || event.isComposing || composing || busy) return;
+      event.preventDefault();
+      editor.current?.backToCompare();
+    };
+    panel.addEventListener("keydown", handleKeyDown);
+    return () => panel.removeEventListener("keydown", handleKeyDown);
+  }, [review?.open, composing, busy, editor]);
+  return dialog;
+}
+
+function TextConflictComparison({ comparison, mine, editor }: Readonly<{
+  comparison: TextComparison;
+  mine: string;
+  editor: React.RefObject<TransportEditor | undefined>;
+}>) {
+  const review = comparison.review;
+  const open = Boolean(review?.open);
+  const mergeButton = useRef<HTMLButtonElement>(null);
+  const proposedInput = useRef<HTMLTextAreaElement>(null);
+  const mergeDialog = useMergeReviewKeyboard(review, editor);
+  const wasOpen = useRef(false);
+  const wasBusy = useRef(false);
+  useLayoutEffect(() => {
+    if (open && !wasOpen.current) proposedInput.current?.focus({ preventScroll: true });
+    else if (open && wasBusy.current && !review?.busy) proposedInput.current?.focus({ preventScroll: true });
+    else if (!open && wasOpen.current) mergeButton.current?.focus({ preventScroll: true });
+    wasOpen.current = open;
+    wasBusy.current = Boolean(review?.busy);
+  }, [open, review?.busy]);
+  const disabled = !comparison.canReplace || Boolean(review?.busy);
+  const mineValidation = validateStickyText(mine);
+  const mineMatches = mineValidation.ok && mineValidation.value === comparison.theirs;
+  const validation = review ? validateStickyText(review.proposal) : null;
+  const canSave = review && !disabled && !review.stale && !review.composing &&
+    (!review.unresolved || review.resolved) && validation?.ok &&
+    validation.value !== comparison.theirs;
+  return (
+    <div className="teams-text-comparison">
+      <div hidden={open}>
+        <section aria-label="Current board text">
+          <h3>Current board text</h3>
+          {comparison.targetAvailable ? <pre>{comparison.theirs}</pre> : <p>The object is no longer available.</p>}
+        </section>
+        <div className="teams-merge-actions">
+          <button type="button" disabled={!comparison.canKeep || review?.busy}
+            onClick={() => editor.current?.keepTheirs()}>Keep theirs</button>
+          <button type="button" disabled={disabled || !mineValidation.ok || mineMatches}
+            onClick={() => editor.current?.applyMine()}>Apply mine</button>
+          <button ref={mergeButton} type="button" disabled={!comparison.canOpen || review?.busy}
+            onClick={() => editor.current?.openMerge()}>Merge versions</button>
+        </div>
+        {comparison.targetAvailable && (!mineValidation.ok || mineMatches) && (
+          <p><output>{mineMatches
+            ? "Your draft already matches the current board text."
+            : "Your draft is invalid. Edit a merge proposal or keep theirs."}</output></p>
+        )}
+      </div>
+      {review?.open && (
+        <dialog
+          open
+          ref={mergeDialog}
+          aria-label="Merge versions"
+          className="teams-merge-panel"
+          style={{
+            position: "static", inset: "auto", width: "auto", height: "auto",
+            margin: 0, padding: 0, border: 0, backgroundColor: "transparent",
+            color: "inherit", unicodeBidi: "isolate",
+          }}
+        >
+          <h2>Merge versions</h2>
+          <div className="teams-merge-versions">
+            <section aria-label="Current board text">
+              <h3>Current board text</h3>
+              {comparison.targetAvailable ? <pre>{comparison.theirs}</pre> : <p>The object is no longer available.</p>}
+            </section>
+            <section aria-label="Your draft">
+              <h3>Your draft</h3>
+              <pre>{mine}</pre>
+            </section>
+          </div>
+          <label className="teams-merge-proposal">
+            {"Proposed merge"}
+            <textarea ref={proposedInput} rows={5} value={review.proposal} readOnly={review.busy}
+              onChange={event => editor.current?.changeMerge(event.currentTarget.value)}
+              onCompositionStart={() => editor.current?.composeMerge(true)}
+              onCompositionEnd={event => {
+                editor.current?.changeMerge(event.currentTarget.value);
+                editor.current?.composeMerge(false);
+              }} />
+          </label>
+          {review.unresolved && (
+            <label className="teams-merge-resolution">
+              <input type="checkbox" checked={review.resolved} disabled={review.busy || review.stale}
+                onChange={event => editor.current?.resolveMerge(event.currentTarget.checked)} />
+              {"I resolved the conflicting edits"}
+            </label>
+          )}
+          <div>
+            <output>{mergeReviewStatus(comparison, review, validation)}</output>
+          </div>
+          <div className="teams-merge-actions">
+            <button type="button" disabled={review.busy}
+              onClick={() => editor.current?.backToCompare()}>Back to compare</button>
+            {review.stale && <button type="button" disabled={disabled}
+              onClick={() => {
+                editor.current?.reviewLatest();
+                proposedInput.current?.focus();
+              }}>Review latest version</button>}
+            <button type="button" className="teams-merge-save" disabled={!canSave}
+              onClick={() => editor.current?.saveMerge()}>Save merge</button>
+          </div>
+        </dialog>
+      )}
+    </div>
+  );
+}
 function renderTransportEditorForm({
   draft,
   view,
@@ -2992,6 +3778,7 @@ function renderTransportEditorForm({
     view.state.status === "ready" && (
       <section
         className={boardShell ? "board-inline-draft" : undefined}
+        data-merge-comparison={draft.comparison ? "true" : undefined}
         data-draft-kind={boardShell ? editorDraftKind : undefined}
         aria-label={boardShell ? "Edit board object" : "Teams text editor"}
         onBlur={
@@ -3007,6 +3794,9 @@ function renderTransportEditorForm({
             : undefined
         }
       >
+        {draft.comparison &&
+          <TextConflictComparison comparison={draft.comparison} mine={draft.text} editor={editor} />}
+        {!draft.comparison?.review?.open && <>
         {renderTransportEditorFormPart1({
           handleEscape,
           boardShell,
@@ -3048,6 +3838,7 @@ function renderTransportEditorForm({
           unsettled,
           editor,
         })}
+        </>}
       </section>
     )
   );
@@ -3109,7 +3900,7 @@ function renderTransportSaveControls({
 
 type renderTransportBoardContentProps = {
   view: View;
-  participants: PresenceParticipant[];
+  participants: ParticipantView[];
   boardShell: boolean | undefined;
   publishCursor: React.RefObject<
     ((cursor: { x: number; y: number } | null) => void) | undefined
@@ -3306,7 +4097,9 @@ function renderTransportBoardContent({
         availability,
         replayHistory,
       })}
-      {renderTransportBoardContentPart2({ view, remoteLeases })}
+      {view.state.status === "ready" && !inviteOpen &&
+        <BoardParticipants participants={participants} boardShell={boardShell} />}
+      {renderTransportBoardContentPart2({ view, remoteLeases, participants })}
       {renderTransportBoardContentPart3({
         geometryDraft,
         view,
@@ -4040,18 +4833,35 @@ function renderTransportBoardContentPart1({
   );
 }
 
+function remoteLeaseAnnouncement(count: number, ownTabs: boolean, collaborators: boolean, known: boolean): string {
+  if (collaborators) return count === 1
+    ? "One object is being edited by a collaborator."
+    : `${count} objects are being edited by collaborators.`;
+  if (ownTabs) return count === 1
+    ? "One object is being edited in another tab."
+    : `${count} objects are being edited in other tabs.`;
+  if (count === 1) return "One object is being edited in another connection.";
+  if (known) return `${count} objects are being edited in other tabs and by collaborators.`;
+  return `${count} objects are being edited in other connections.`;
+}
+
 function renderTransportBoardContentPart2({
   view,
   remoteLeases,
-}: Pick<renderTransportBoardContentProps, "view" | "remoteLeases">) {
+  participants,
+}: Pick<renderTransportBoardContentProps, "view" | "remoteLeases" | "participants">) {
+  const ownActor = participants.find(entry => entry.isLocal)?.actorId;
+  const owners = [...remoteLeases.values()].map(lease =>
+    participants.find(entry => entry.connectionId === lease.ownerConnectionId)?.actorId);
+  const known = ownActor !== undefined && owners.every(owner => owner !== undefined);
+  const ownTabs = known && owners.every(owner => owner === ownActor);
+  const collaborators = known && owners.every(owner => owner !== ownActor);
   return (
     view.state.status === "ready" &&
     remoteLeases.size > 0 && (
       <p className="sr-only">
         <output>
-          {remoteLeases.size === 1
-            ? "One object is being edited by a collaborator."
-            : `${remoteLeases.size} objects are being edited by collaborators.`}
+          {remoteLeaseAnnouncement(remoteLeases.size, ownTabs, collaborators, known)}
         </output>
       </p>
     )
@@ -4277,8 +5087,8 @@ function renderTransportBoardContentPart9({
         aria-modal="true"
         onCancel={(event) => {
           event.preventDefault();
-          if (creation) finishCreation();
-          else editor.current?.finish();
+          if (creation) finishCreation(false);
+          else editor.current?.finish(false);
         }}
         style={{ maxWidth: "none", maxHeight: "none", border: 0, margin: 0 }}
       >
@@ -4387,7 +5197,7 @@ function transportCanvasProps1({
   "remoteCursors" | "onCursor" | "view" | "cameraKey"
 > {
   return {
-    remoteCursors: view.state.status === "ready" ? participants : undefined,
+    remoteCursors: view.state.status === "ready" ? participants.filter(entry => !entry.isLocal) : undefined,
     onCursor: boardShell
       ? (position) => publishCursor.current?.(position)
       : undefined,
@@ -4689,7 +5499,9 @@ function transportSaveStatus({
   "stagedMove" | "moveStatus" | "geometryDraft" | "draft" | "creation"
 > & { creationError: boolean }) {
   let saveStatus = "";
-  if (stagedMove || moveStatus === "pending" || moveStatus === "unknown")
+  if (moveStatus === "unknown")
+    saveStatus = "Save outcome unknown";
+  else if (stagedMove || moveStatus === "pending")
     saveStatus = "Saving…";
   else if (
     geometryDraft ||

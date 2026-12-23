@@ -1,0 +1,12 @@
+# Append last only for the explicit schema-24 maintenance procedure.
+# Normal install and migration behavior remains in compose.yaml.
+services:
+  migrate:
+    image: ${COMMONFIELD_VERIFIED_IMAGE_ID:?Set the independently verified local image ID}
+    pull_policy: never
+    restart: "no"
+    command: [node, docker/migrate.mjs, --check-installed]
+  app:
+    image: ${COMMONFIELD_VERIFIED_IMAGE_ID:?Set the independently verified local image ID}
+    pull_policy: never
+    restart: "no"

@@ -131,17 +131,17 @@ describe("protected operator record fixed-path loader contract", () => {
     const result = await load().catch(() => {
       throw new Error("unexpected_loader_failure");
     });
-    expect(result.normalizedEmail === record.normalizedEmail).toBe(true);
-    expect(result.displayName === record.displayName).toBe(true);
-    expect(result.passwordHash === encoded).toBe(true);
+    expect(result.normalizedEmail).toBe(record.normalizedEmail);
+    expect(result.displayName).toBe(record.displayName);
+    expect(result.passwordHash).toBe(encoded);
     expect(Object.isFrozen(result)).toBe(true);
     expect(io.open).toHaveBeenCalledTimes(1);
     expect(io.open.mock.calls[0]?.[0]).toBe(file);
     const flags = io.open.mock.calls[0]?.[1] as number;
-    expect((flags & constants.O_NOFOLLOW) === constants.O_NOFOLLOW).toBe(true);
+    expect(flags & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW);
     expect(io.close).toHaveBeenCalledTimes(1);
     supply({ ...record, normalizedEmail: "changed@example.test" });
-    expect(result.normalizedEmail === record.normalizedEmail).toBe(true);
+    expect(result.normalizedEmail).toBe(record.normalizedEmail);
   });
   it.each([0o100400, 0o100600])(
     "accepts protected file mode %i",
@@ -152,7 +152,7 @@ describe("protected operator record fixed-path loader contract", () => {
       const value = await load().catch(() => {
         throw new Error("unexpected_loader_failure");
       });
-      expect(value.passwordHash === encoded).toBe(true);
+      expect(value.passwordHash).toBe(encoded);
     },
   );
   it("fails closed on absent protected input without real file access", async () => {

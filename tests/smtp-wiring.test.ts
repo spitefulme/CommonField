@@ -53,7 +53,7 @@ describe("SMTP wiring and fenced restart recovery", () => {
       expect(sql[0]).toBe("BEGIN");
       expect(sql[1]).toContain("pg_advisory_xact_lock_shared");
       const updates = sql.filter((s) => s.startsWith("UPDATE"));
-      expect(updates.length).toBe(matching ? 2 : 0);
+      expect(updates).toHaveLength(matching ? 2 : 0);
       if (matching) {
         expect(updates.join(" ")).toContain("status='uncertain'");
         expect(updates.join(" ")).toContain("status IN ('queued','sending')");

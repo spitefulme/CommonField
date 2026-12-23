@@ -1,24 +1,39 @@
 // @vitest-environment jsdom
 import React, { useEffect } from "react";
 import { cleanup, render } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, beforeAll, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
+import { immutableProbe } from "./other15-source-probes.js";
 
 type RefSlot = { current: unknown };
 type OwnerBindings = Record<string, RefSlot | string | boolean | (() => void)>;
 type Deadline = { callback: () => void; milliseconds: number };
 const commandRefs = ["editor", "movement", "resizeSelection", "retryMove"];
 
-function sourceOwnerFixture() {
+function prepareSourceOwner() {
   const path = "src/web/teams-transport.tsx";
-  const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const owner = source.statements.find((node): node is ts.FunctionDeclaration =>
-    ts.isFunctionDeclaration(node) && node.name?.text === "connectTeamsTransport");
-  if (!owner || !owner.body || !owner.parameters[0] || !ts.isObjectBindingPattern(owner.parameters[0].name)) {
-    throw new Error("Actual complete connectTeamsTransport owner unavailable");
-  }
+  return immutableProbe(path, "disposal:whole-owner", ts.ScriptKind.TSX, source => {
+    const owner = source.statements.find((node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) && node.name?.text === "connectTeamsTransport");
+    if (!owner || !owner.body || !owner.parameters[0] || !ts.isObjectBindingPattern(owner.parameters[0].name)) {
+      throw new Error("Actual complete connectTeamsTransport owner unavailable");
+    }
+    const compiled = ts.transpileModule(owner.getText(source) + "\nglobalThis.actualOwner = connectTeamsTransport;", {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React },
+    }).outputText;
+    return Object.freeze({
+      script: new vm.Script(compiled),
+      names: Object.freeze(owner.parameters[0].name.elements.map(element => element.name.getText(source))),
+    });
+  }, () => readFileSync(path));
+}
+
+beforeAll(() => { prepareSourceOwner(); });
+
+function sourceOwnerFixture() {
+  const prepared = prepareSourceOwner();
   const sockets: { closed: number }[] = [];
   const deadlines = new Set<Deadline>();
   class InertSocket {
@@ -39,12 +54,8 @@ function sourceOwnerFixture() {
   // The grant and owner must use the SAME realm. A foreign Promise adds
   // assimilation microtasks and can conceal the rejected startup schedule.
   vm.runInContext("globalThis.grant = new Promise(resolve => globalThis.resolveGrant = resolve); globalThis.requestGrant = () => globalThis.grant;", context);
-  const compiled = ts.transpileModule(owner.getText(source) + "\nglobalThis.actualOwner = connectTeamsTransport;", {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React },
-  }).outputText;
-  vm.runInContext(compiled, context);
-  const bindings: OwnerBindings = Object.fromEntries(owner.parameters[0].name.elements.map((element) => {
-    const name = element.name.getText(source);
+  prepared.script.runInContext(context);
+  const bindings: OwnerBindings = Object.fromEntries(prepared.names.map((name) => {
     return [name, name.startsWith("show") || name.startsWith("set") || name === "labelOperation" ? () => {} : { current: undefined }];
   }));
   Object.assign(bindings, { boardId: "board", teamId: "team", csrf: "csrf", boardShell: true,

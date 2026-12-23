@@ -51,7 +51,7 @@ export function useStickyFit(text: string, width: number, height: number, enable
   return state?.key === key ? state.fit : fitStickyText(width, height, () => undefined, stickyFitBorder);
 }
 
-export function FittedStickyText({ text, fit }: { text: string; fit: StickyFit }) {
+export function FittedStickyText({ text, fit }: { readonly text: string; readonly fit: StickyFit }) {
   return <span className="teams-sticky-fit-text" data-overflow={fit.overflow || undefined}
     dir="auto" style={{ fontSize: fit.size, lineHeight: fit.lineHeight + "px" }}>{layoutText(text)}</span>;
 }

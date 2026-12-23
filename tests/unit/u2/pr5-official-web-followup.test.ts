@@ -1,18 +1,12 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { expect, test } from "vitest";
+import { immutableProbe } from "./other15-source-probes.js";
+import { beforeAll, expect, test } from "vitest";
 
 // Execute the actual AST-delimited owners, not reimplementations. The same
 // assertions run on 108dafe before editing and on its source-only successor.
-const sourceCache = new Map<string, ts.SourceFile>();
-const compiledCache = new Map<string, string>();
-function owner(file: string, name: string) {
-  let source = sourceCache.get(file);
-  if (!source) {
-    source = ts.createSourceFile(file, readFileSync(`src/web/${file}`, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    sourceCache.set(file, source);
-  }
+function extractOwner(source: ts.SourceFile, name: string) {
   let found: ts.Node | undefined;
   function visit(node: ts.Node) {
     if ((ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node)) && node.name?.getText(source) === name) found = node;
@@ -22,17 +16,28 @@ function owner(file: string, name: string) {
   if (!found) throw new Error(`Missing actual owner ${name}`);
   return ts.isVariableDeclaration(found) ? `const ${found.getText(source)};` : found.getText(source);
 }
+function owner(file: string, name: string) {
+  const path = `src/web/${file}`;
+  return immutableProbe(path, `official-web:owner:${name}`, ts.ScriptKind.TSX,
+    source => extractOwner(source, name), () => readFileSync(path));
+}
+function prepareFixture(file: string, names: string[]) {
+  const path = `src/web/${file}`;
+  return immutableProbe(path, `official-web:group:${JSON.stringify(names)}`, ts.ScriptKind.TSX,
+    source => new vm.Script(ts.transpileModule(names.map(name => extractOwner(source, name)).join("\n"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText), () => readFileSync(path));
+}
+beforeAll(() => {
+  prepareFixture("teams-transport.tsx", ["geometryFor"]);
+  const legacy = readFileSync("src/web/teams-canvas.tsx", "utf8").includes("const publishSegmentProjection =");
+  prepareFixture("teams-canvas.tsx", legacy ? ["publishSegmentProjection"] : ["previewSegmentProjection", "commitSegmentProjection"]);
+  prepareFixture("teams-canvas.tsx", ["finishTouchCamera"]);
+  prepareFixture("teams-board-menu.tsx", ["verticalMenuTarget", "menuNavigationTarget"]);
+});
 function fixture(file: string, names: string[], bindings: Record<string, unknown>) {
   const context = vm.createContext(bindings);
-  const key = `${file}:${names.join(",")}`;
-  let compiled = compiledCache.get(key);
-  if (!compiled) {
-    compiled = ts.transpileModule(names.map((name) => owner(file, name)).join("\n"), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    }).outputText;
-    compiledCache.set(key, compiled);
-  }
-  vm.runInContext(compiled, context);
+  prepareFixture(file, names).runInContext(context);
   return { context, run: (expression: string) => vm.runInContext(expression, context) };
 }
 
@@ -62,7 +67,7 @@ test("segment preview and commit keep exact notice, projection and update effect
     const names = legacy ? ["publishSegmentProjection"] : ["previewSegmentProjection", "commitSegmentProjection"];
     const f = fixture("teams-canvas.tsx", names, { points, bends, movement, snapshot: "cut",
       updateConnector: (value: unknown) => effects.push(["update", value]),
-      showHandleNotice: (value: unknown) => effects.push(["notice", value]),
+      setHandleNotice: (value: unknown) => effects.push(["notice", value]),
       setConnectorPreview: (value: unknown) => effects.push(["preview", value]),
     });
     const name = legacy ? "publishSegmentProjection" : commit ? "commitSegmentProjection" : "previewSegmentProjection";

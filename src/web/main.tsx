@@ -1052,10 +1052,10 @@ function App() {
   const refreshLegacyCut = useRef<(() => void) | undefined>(undefined);
   const observedLegacyAbsence = useRef(new Set<string>());
   const legacyCut = useRef<LegacyRecoveryState>("current");
-  const [legacyRecovery, showLegacyRecovery] = useState(legacyCut.current);
-  const setLegacyRecovery = (state: typeof legacyCut.current) => {
+  const [legacyRecovery, setLegacyRecovery] = useState(legacyCut.current);
+  const updateLegacyRecovery = (state: typeof legacyCut.current) => {
     legacyCut.current = state;
-    showLegacyRecovery(state);
+    setLegacyRecovery(state);
   };
   const queueId = (id: string) => logicalIds.current.get(id) ?? id;
   const clearSpatialScope = () => {
@@ -1223,7 +1223,7 @@ function App() {
       legacyCursor.safeParse(body.eventCursor).success
         ? id
         : null;
-    setLegacyRecovery(orderedLegacyBoard.current ? "unconfirmed" : "current");
+    updateLegacyRecovery(orderedLegacyBoard.current ? "unconfirmed" : "current");
     const notes: Sticky[] = (
       body.stickies ?? (body.sticky ? [{ ...body.sticky, x: 0, y: 0 }] : [])
     ).map((note: Sticky) => ({ ...note, color: note.color ?? "yellow" }));
@@ -1310,7 +1310,7 @@ function App() {
       if (restoreRead.current === read) restoreRead.current = null;
     };
   }, [restoreAttempt]);
-  useEffect(() => startLegacyBoardConnection({ mode, boardId, useCanonicalBoard, orderedLegacyBoard, csrf, setLegacyRecovery, observedLegacyAbsence, submittedSpatial, request, denyBoard, displayedLegacy, logicalIds, durableNotes, retiredDesktopBaselines, latestDrafts, autosaves, desktopDraftVersions, dirtyNotes, nextRecoveryDraftId, fieldIntents, setStatus, queueId, setRecoveredLegacyDrafts, deliveredLegacyNotes, setStickies, setSticky, setMobileEditor, refreshLegacyCut, legacyCut, retryPendingSpatial, tombstonedLegacyVersions, canonicalConflicts, leasedLegacyBoard, dirty, setDraft, intentionalSocketClose }),
+  useEffect(() => startLegacyBoardConnection({ mode, boardId, useCanonicalBoard, orderedLegacyBoard, csrf, setLegacyRecovery: updateLegacyRecovery, observedLegacyAbsence, submittedSpatial, request, denyBoard, displayedLegacy, logicalIds, durableNotes, retiredDesktopBaselines, latestDrafts, autosaves, desktopDraftVersions, dirtyNotes, nextRecoveryDraftId, fieldIntents, setStatus, queueId, setRecoveredLegacyDrafts, deliveredLegacyNotes, setStickies, setSticky, setMobileEditor, refreshLegacyCut, legacyCut, retryPendingSpatial, tombstonedLegacyVersions, canonicalConflicts, leasedLegacyBoard, dirty, setDraft, intentionalSocketClose }),
     [mode, boardId, csrf, useCanonicalBoard]);
   useEffect(() => {
     if (mode !== "board" || !boardId) return;

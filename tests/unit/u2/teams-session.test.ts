@@ -155,3 +155,95 @@ it("admits only the exact same-object text tombstone comparison heads", () => {
     ...marker, fields: [...fields.slice(0, 3), { ...fields[3], id: id(9) }],
   }))).toBeNull();
 });
+
+describe("U3 atomic recovery cut", () => {
+  function recovering() {
+    const state = session()!, token = state.open(profile)!;
+    state.subscribe(token);
+    state.receive(token, ready);
+    return { state, token };
+  }
+  it("joins out-of-order early events and duplicates without publishing any partial cut", () => {
+    const { state, token } = recovering();
+    state.receive(token, frame("9", [{ ...item, version: "3", text: "Final" }]));
+    state.receive(token, frame("8"));
+    state.receive(token, frame("8"));
+    expect(state.view().snapshot).toBeNull();
+    expect(state.handoff(token, vi.fn())).toBe(false);
+    expect(state.installSnapshot(token, snapshot, true)).toBe(true);
+    expect(state.view()).toMatchObject({ status: "ready", snapshot: { eventCursor: "9", objects: [{ text: "Final" }] } });
+    expect(state.handoff(token, vi.fn())).toBe(true);
+  });
+  it("refuses partial or contradictory early cuts", () => {
+    const { state, token } = recovering();
+    state.receive(token, frame("8"));
+    state.receive(token, frame("10"));
+    expect(state.installSnapshot(token, snapshot, true)).toBe(false);
+    expect(state.view().snapshot).toBeNull();
+    expect(state.installSnapshot(token, { ...snapshot, eventCursor: "10" }, true)).toBe(true);
+    const next = recovering();
+    next.state.receive(next.token, frame("8"));
+    next.state.receive(next.token, frame("8", [{ ...item, version: "2", text: "Contradiction" }]));
+    expect(next.state.installSnapshot(next.token, snapshot, true)).toBe(false);
+    expect(next.state.view().snapshot).toBeNull();
+    expect(next.state.installSnapshot(next.token, { ...snapshot, eventCursor: "8" }, true)).toBe(true);
+  });
+  it("discards the old connection's buffered events and ignores its late callback", () => {
+    const { state, token } = recovering();
+    state.receive(token, frame("8"));
+    state.close(token);
+    const replacement = state.open(profile)!;
+    state.subscribe(replacement);
+    state.receive(replacement, { ...ready, connectionId: "socket-2", commandProof: "new-proof" });
+    expect(state.receive(token, frame("9"))).toBe("ignored");
+    expect(state.installSnapshot(token, snapshot, true)).toBe(false);
+    expect(state.installSnapshot(replacement, snapshot, true)).toBe(true);
+    expect(state.view().snapshot?.objects[0]?.text).toBe("Original");
+  });
+});
+
+it("invalidates a staged recovery cut when a newer event arrives or the connection retires", () => {
+  const state = session()!, token = state.open(profile)!;
+  state.subscribe(token);
+  state.receive(token, ready);
+  state.receive(token, frame("8"));
+  const staged = state.stageSnapshot(token, snapshot);
+  expect(typeof staged).toBe("object");
+  if (typeof staged === "string") throw new Error("expected staged cut");
+  state.receive(token, frame("9", [{ ...item, version: "3", text: "Latest" }]));
+  expect(staged.isCurrent()).toBe(false);
+  expect(staged.commit()).toBe(false);
+  expect(state.view().snapshot).toBeNull();
+  const replacementCut = state.stageSnapshot(token, snapshot);
+  expect(typeof replacementCut).toBe("object");
+  if (typeof replacementCut === "string") throw new Error("expected replacement cut");
+  expect(replacementCut.snapshot.objects[0]?.text).toBe("Latest");
+  state.close(token);
+  expect(replacementCut.commit()).toBe(false);
+  expect(state.view().status).toBe("reconnect");
+  expect(state.handoff(token, vi.fn())).toBe(false);
+});
+
+it("requires a cut covering observed higher events after an invalid frame", () => {
+  const state = session()!, token = state.open(profile)!;
+  state.subscribe(token);
+  state.receive(token, ready);
+  state.receive(token, frame("9"));
+  expect(state.receive(token, { type: "not-a-frame" })).toBe("resnapshot");
+  expect(state.installSnapshot(token, snapshot, true)).toBe(false);
+  expect(state.view().snapshot).toBeNull();
+  expect(state.installSnapshot(token, { ...snapshot, eventCursor: "9" }, true)).toBe(true);
+});
+
+it("never lowers the required recovery cut after refusing layout qualification", () => {
+  const state = session()!, token = state.open(profile)!;
+  state.subscribe(token);
+  state.receive(token, ready);
+  state.receive(token, frame("9"));
+  expect(state.installSnapshot(token, snapshot, false)).toBe(false);
+  expect(state.receive(token, frame("8"))).toBe("resnapshot");
+  expect(state.installSnapshot(token, { ...snapshot, eventCursor: "8" }, true)).toBe(false);
+  expect(state.view().snapshot).toBeNull();
+  expect(state.handoff(token, vi.fn())).toBe(false);
+  expect(state.installSnapshot(token, { ...snapshot, eventCursor: "9" }, true)).toBe(true);
+});
