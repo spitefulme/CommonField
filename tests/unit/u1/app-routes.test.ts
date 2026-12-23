@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import argon2 from "argon2";
 import type WebSocket from "ws";
 import { createApp } from "../../../src/server/app.js";
+import { StructuredLogger } from "../../../src/shared/structured-logger.js";
 import { sealInvitationSecret } from "../../../src/access-control/invitation-envelope.js";
 import { operationBinding } from "../../../src/collaboration/protocol.js";
 
@@ -335,7 +336,7 @@ describe("portable application routes", () => {
     );
     const sibling = await h.request("GET", "/api/session");
     expect(sibling.statusCode).toBe(200);
-    expect(sibling.json().csrf === r.json().csrf).toBe(true);
+    expect(sibling.json().csrf).toBe(r.json().csrf);
     expect(h.query.mock.calls.some(([sql]) => sql.includes("csrf_digest=$2"))).toBe(false);
 
   });
@@ -1570,7 +1571,8 @@ it.each([
     if (sql.startsWith("SELECT canvas_event_cursor")) return ok([{ canvas_event_cursor: cursor }]);
     if (sql.startsWith("SELECT t.actor_id,t.connection_id")) return ok(event === "presence and lease ownership" ? [{
       actor_id: user, connection_id: tab.connection_id, display_name: "Fixture participant",
-      object_id: note, expires_at: new Date("2026-12-03T00:00:00Z"),
+      tab_id: invitationId, session_digest: digest("session"), session_remaining_ms: "60000",
+      object_id: note, expires_at: new Date(Date.now() + 30_000), lease_remaining_ms: "30000",
     }] : []);
     if (sql.includes("FROM public.canvas_tabs"))
       return ok(sql.startsWith("SELECT tab_id") ? [{ tab_id: invitationId }] : [tab]);
@@ -1759,4 +1761,272 @@ it("keeps parser and origin boundaries on the actual invitation acceptance route
   );
   expect(response.statusCode).toBe(403);
   expect(h.query.mock.calls.some(([sql]) => /^(INSERT|UPDATE|DELETE)/.test(sql))).toBe(false);
+});
+
+it("shares transient cursor allowance across admitted tabs and isolates foreign boards on the actual Teams socket route", async () => {
+  const otherBoard = operationId;
+  const otherUser = "00000000-0000-4000-8000-000000000007";
+  const otherTab = "00000000-0000-4000-8000-000000000008";
+  const records = [invitationId, note, team, otherTab].map((tabId, i) => ({
+    tabId, boardId: i === 2 ? otherBoard : board, actorId: i === 3 ? otherUser : user,
+    session: i === 3 ? "peer-session" : "session", token: String(i + 1).repeat(43),
+    continuity_digest: digest(String(i + 1).repeat(43)), command_digest: Buffer.alloc(32),
+    connection_id: "", writer_epoch: "1",
+  }));
+  const leaseExpiresAt = new Date(Date.now() + 30_000);
+  let leaseActive = true;
+  let leaseRemainingMs = "30000";
+  let sessionActive = true;
+  let rowFault: "tab" | "session" | "expiry" | undefined;
+  let rowOverflow = false;
+  let eventCursor = "0";
+  let snapshotAvailable = true;
+  const metrics: Record<string, unknown>[] = [];
+  let failOptionalMetric = false;
+  const h = harness((sql, params) => {
+    if (sql.startsWith("SELECT user_id,csrf_digest")) {
+      if ((params[0] as Buffer).equals(digest("peer-session")))
+        return ok([{ user_id: otherUser, csrf_digest: digest("csrf") }]);
+      if ((params[0] as Buffer).equals(digest("other-session")))
+        return ok([{ user_id: otherUser, csrf_digest: digest("csrf") }]);
+    }
+    if (sql.startsWith("SET LOCAL")) return ok();
+    if (sql.includes("FROM writer_epoch")) return ok([{ generation: "1", owner_nonce: "owner" }]);
+    if (sql.includes("FROM public.sessions")) return ok(sessionActive ? [{}] : []);
+    if (sql.includes("FROM public.memberships")) return ok([{ lifecycle_revision: "1" }]);
+    if (sql.includes("FROM public.boards") && sql.includes("JOIN public.memberships")) return ok([{ team_id: team }]);
+    if (sql.trimStart().startsWith("SELECT DISTINCT ON (marker.id)")) return ok();
+    if (sql.startsWith("SELECT name,lifecycle_revision"))
+      return ok(snapshotAvailable ? [{ name: "Current board", lifecycle_revision: "1",
+        canvas_snapshot_revision: eventCursor, canvas_event_cursor: eventCursor }] : []);
+    if (sql.startsWith("SELECT canvas_event_cursor"))
+      return ok([{ canvas_event_cursor: params[0] === board ? eventCursor : "0" }]);
+    if (sql.startsWith("SELECT event_cursor,payload") && params[0] === board && params[1] === "0" && params[2] === "1")
+      return ok([{ event_cursor: "1", payload: { contract: "teams-v1", boardId: board, eventCursor: "1",
+        upserts: [], deletions: [] } }]);
+    if (sql.startsWith("SELECT t.actor_id,t.connection_id")) {
+      const rows = records.filter(r => r.boardId === params[0] && (params[2] as string[]).includes(r.connection_id))
+        .map(r => ({
+          actor_id: r.actorId, connection_id: r.connection_id,
+          tab_id: r.tabId === invitationId && rowFault === "tab" ? note : r.tabId,
+          session_digest: digest(r.tabId === invitationId && rowFault === "session" ? "unrelated" : r.session),
+          display_name: r.actorId === otherUser ? "Peer" : "Participant",
+          session_remaining_ms: r.tabId === invitationId && rowFault === "expiry" ? "0" : "60000",
+          object_id: leaseActive && r.tabId === invitationId ? note : null,
+          lease_remaining_ms: leaseActive && r.tabId === invitationId ? leaseRemainingMs : null,
+          expires_at: leaseActive && r.tabId === invitationId ? leaseExpiresAt : null,
+        }));
+      if (rowOverflow && params[0] === board && rows[0]) return ok(Array.from({ length: 129 }, (_, index) => ({
+        ...rows[0]!, object_id: "00000000-0000-4000-8000-" + String(1000 + index).padStart(12, "0"),
+        lease_remaining_ms: "30000", expires_at: leaseExpiresAt,
+      })));
+      return ok(rows);
+    }
+    if (sql.startsWith("SELECT tab_id FROM public.canvas_tabs"))
+      return ok(records.filter(r => r.boardId === params[0] && params[1] === r.actorId &&
+        (params[2] as Buffer).equals(digest(r.session)) && r.continuity_digest.equals(params[3] as Buffer))
+        .map(r => ({ tab_id: r.tabId })));
+    if (sql.includes("FROM public.canvas_tabs"))
+      return ok(records.filter(r => r.tabId === params[0] && r.boardId === params[1] &&
+        params[2] === r.actorId && (params[3] as Buffer).equals(digest(r.session))));
+    if (sql.startsWith("UPDATE public.canvas_tabs")) {
+      const row = records.find(r => r.tabId === params[0])!;
+      row.connection_id = params[1] as string;
+      row.command_digest = Buffer.from(params[2] as Buffer);
+      return ok();
+    }
+    if (sql.startsWith("DELETE FROM public.canvas_text_leases")) return ok();
+    return undefined;
+  }, { writerGeneration: () => 1n, writerNonce: () => "owner", receiptDigestKey: Buffer.alloc(32, 1),
+    logger: new StructuredLogger(event => {
+      metrics.push(event);
+      if (failOptionalMetric && event.result === "presence_dropped" && event.errorCode === "row_overflow")
+        throw new Error("synthetic optional diagnostics failure");
+    }) });
+  await h.app.ready();
+  type Participant = { actorId: string; connectionId: string; cursor?: { x: number; y: number }; editingObjectId?: string };
+  type Frame = { type: string; participants?: Participant[] };
+  async function open(record: typeof records[number]) {
+    const frames: Frame[] = [];
+    const closed: number[] = [];
+    const socket = await h.app.injectWS("/ws/teams/v1/boards/" + record.boardId, {
+      headers: { ...headers, cookie: "commonfield_session=" + record.session,
+        "sec-websocket-protocol": "teams-v1-dual-proof, commonfield-csrf.csrf" },
+    }, { onInit(peer) {
+      peer.on("message", data => frames.push(JSON.parse(data.toString())));
+      peer.on("close", code => closed.push(code));
+    } });
+    sockets.push(socket);
+    socket.send(JSON.stringify({ type: "subscribe", tabProof: record.token }));
+    await vi.waitFor(() => expect(frames[0]?.type).toBe("subscription.ready"));
+    return { socket, frames, closed, connectionId: record.connection_id };
+  }
+  const a = await open(records[0]!);
+  const b = await open(records[1]!);
+  const foreign = await open(records[2]!);
+  const roster = (peer: typeof a) => peer.frames.findLast(frame => frame.type === "presence.changed")?.participants ?? [];
+  async function poll(peer: typeof a) {
+    const before = peer.frames.filter(frame => frame.type === "session.pong").length;
+    peer.socket.send('{"type":"ping"}');
+    await vi.waitFor(() => expect(peer.frames.filter(frame => frame.type === "session.pong")).toHaveLength(before + 1));
+  }
+  const base = Math.floor(performance.now());
+  let now = base;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const sendCursor = (peer: typeof a, x: number) => peer.socket.send(JSON.stringify({ type: "presence.update", cursor: { x, y: 0 } }));
+  for (let i = 0; i < 10; i++) {
+    now = base + i * 100;
+    sendCursor(a, i);
+    await poll(a);
+  }
+  expect(roster(a).find(p => p.connectionId === a.connectionId)?.cursor).toEqual({ x: 9, y: 0 });
+  expect(roster(a).find(p => p.connectionId === a.connectionId)?.editingObjectId).toBe(note);
+  expect(roster(a).map(p => p.actorId)).toEqual([user, user]);
+  now = base + 999;
+  sendCursor(b, 77);
+  await poll(b);
+  expect(roster(b).find(p => p.connectionId === b.connectionId)?.cursor).toBeUndefined();
+  sendCursor(foreign, 55);
+  await poll(foreign);
+  expect(roster(foreign).map(p => p.connectionId)).toEqual([foreign.connectionId]);
+  expect(roster(foreign)[0]?.cursor).toEqual({ x: 55, y: 0 });
+  now = base + 1000;
+  sendCursor(b, 88);
+  await poll(b);
+  expect(roster(b).find(p => p.connectionId === b.connectionId)?.cursor).toEqual({ x: 88, y: 0 });
+  const c = await open(records[3]!);
+  await poll(c);
+  expect(new Set(roster(c).map(p => p.actorId))).toEqual(new Set([user, otherUser]));
+  expect(roster(c).some(p => p.connectionId === foreign.connectionId)).toBe(false);
+  // An idle peer and its unchanged lease were already published, so normal
+  // recipient deduplication suppresses both. A same-socket snapshot recovery
+  // must request a fresh authorized projection rather than reuse this cache.
+  const projectionFrames = (peer: typeof c) => peer.frames.filter(frame =>
+    frame.type === "presence.changed" || frame.type === "lease.changed");
+  const beforeRefresh = projectionFrames(c).length;
+  await poll(c);
+  expect(projectionFrames(c)).toHaveLength(beforeRefresh);
+  const refreshHeaders = { ...headers, cookie: "commonfield_session=peer-session",
+    "x-commonfield-presence-refresh": c.connectionId };
+  // Unrelated actor, another session of the same actor, and another board
+  // may read their own authorized snapshot; none can refresh c's delivery.
+  const rejectedRefreshHints: Array<[string, typeof headers & { "x-commonfield-presence-refresh": string }]> = [
+    [board, { ...headers, "x-commonfield-presence-refresh": c.connectionId }],
+    [board, { ...refreshHeaders, cookie: "commonfield_session=other-session" }],
+    [otherBoard, refreshHeaders],
+    [board, { ...refreshHeaders, "x-commonfield-presence-refresh": "invalid" }],
+  ];
+  for (const [scope, requestHeaders] of rejectedRefreshHints) {
+    expect((await h.request("GET", "/api/teams/v1/boards/" + scope + "/snapshot", undefined, requestHeaders)).statusCode).toBe(200);
+    await poll(c);
+    expect(projectionFrames(c)).toHaveLength(beforeRefresh);
+  }
+  snapshotAvailable = false;
+  expect((await h.request("GET", "/api/teams/v1/boards/" + board + "/snapshot", undefined, refreshHeaders)).statusCode).toBe(503);
+  snapshotAvailable = true;
+  await poll(c);
+  expect(projectionFrames(c)).toHaveLength(beforeRefresh);
+  const otherCount = projectionFrames(b).length;
+  const snapshot = await h.request("GET", "/api/teams/v1/boards/" + board + "/snapshot", undefined, refreshHeaders);
+  expect(snapshot.statusCode, JSON.stringify(h.query.mock.calls.slice(-15).map(([sql]) => sql.trim().split("\n")[0]))).toBe(200);
+  await poll(c);
+  expect(projectionFrames(c).slice(beforeRefresh)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "presence.changed", participants: expect.arrayContaining([
+      expect.objectContaining({ connectionId: a.connectionId, editingObjectId: note }),
+    ]) }),
+    expect.objectContaining({ type: "lease.changed", objectId: note, ownerConnectionId: a.connectionId }),
+  ]));
+  expect(projectionFrames(c)).toHaveLength(beforeRefresh + 2);
+  await poll(c);
+  expect(projectionFrames(c)).toHaveLength(beforeRefresh + 2);
+  await poll(b);
+  // b may observe c's recent join, but must never receive a duplicate lease.
+  expect(projectionFrames(b).slice(otherCount).filter(frame => frame.type === "lease.changed")).toEqual([]);
+  for (const fault of ["tab", "session", "expiry"] as const) {
+    rowFault = fault;
+    await poll(c);
+    expect(roster(c).some(p => p.connectionId === a.connectionId)).toBe(false);
+    rowFault = undefined;
+    await poll(c);
+    expect(roster(c).some(p => p.connectionId === a.connectionId)).toBe(true);
+  }
+  leaseRemainingMs = "0";
+  await poll(c);
+  expect(roster(c).find(p => p.connectionId === a.connectionId)).toBeDefined();
+  expect(roster(c).find(p => p.connectionId === a.connectionId)?.editingObjectId).toBeUndefined();
+  leaseRemainingMs = "30000";
+  await poll(c);
+  expect(roster(c).find(p => p.connectionId === a.connectionId)?.editingObjectId).toBe(note);
+  leaseActive = false;
+  const beforeRelease = projectionFrames(c).length;
+  expect((await h.request("GET", "/api/teams/v1/boards/" + board + "/snapshot", undefined, refreshHeaders)).statusCode).toBe(200);
+  await poll(c);
+  expect(projectionFrames(c).slice(beforeRelease)).toEqual(expect.arrayContaining([
+    { type: "lease.changed", objectId: note, ownerConnectionId: null },
+    expect.objectContaining({ type: "presence.changed", participants: expect.arrayContaining([
+      expect.objectContaining({ connectionId: a.connectionId }),
+    ]) }),
+  ]));
+  expect(projectionFrames(c).slice(beforeRelease).some(frame =>
+    frame.type === "lease.changed" && "ownerConnectionId" in frame && frame.ownerConnectionId !== null)).toBe(false);
+  expect(roster(c).find(p => p.connectionId === a.connectionId)?.editingObjectId).toBeUndefined();
+  await poll(a);
+  expect(roster(a).find(p => p.connectionId === a.connectionId)?.editingObjectId).toBeUndefined();
+  await poll(c);
+  now = base + 2000;
+  c.socket.send(JSON.stringify({ type: "presence", cursor: { x: 10.25, y: 0 }, editingObjectId: note }));
+  await poll(c);
+  expect(roster(c).find(p => p.connectionId === c.connectionId)?.cursor).toEqual({ x: 10.25, y: 0 });
+  expect(roster(c).find(p => p.connectionId === c.connectionId)?.editingObjectId).toBeUndefined();
+  c.socket.send(JSON.stringify({ type: "presence", cursor: { x: 99, y: 0 }, actorId: user }));
+  await poll(c);
+  expect(roster(c).find(p => p.connectionId === c.connectionId)?.cursor).toEqual({ x: 10.25, y: 0 });
+
+  // A disposable roster cannot close a healthy recipient merely because
+  // the ordered socket has enough room for a pong but not a roster frame.
+  const serverC = [...h.app.websocketServer.clients][3]!;
+  const pressure = vi.spyOn(serverC, "bufferedAmount", "get").mockReturnValue(128 * 1024 - 64);
+  now = base + 2200;
+  sendCursor(b, 91);
+  await poll(c);
+  expect(c.closed).toEqual([]);
+  expect(roster(c).find(p => p.connectionId === b.connectionId)?.cursor).toEqual({ x: 88, y: 0 });
+  pressure.mockReturnValue(0);
+  await poll(c);
+  expect(roster(c).find(p => p.connectionId === b.connectionId)?.cursor).toEqual({ x: 91, y: 0 });
+
+  rowOverflow = true;
+  failOptionalMetric = true;
+  eventCursor = "1";
+  await poll(c);
+  expect(c.frames.some(frame => frame.type === "board.committed")).toBe(true);
+  expect(roster(c)).toEqual([]);
+  expect(c.closed).toEqual([]);
+  rowOverflow = false;
+  failOptionalMetric = false;
+  await poll(c);
+  expect(roster(c)).toHaveLength(3);
+
+  const replacement = await open(records[0]!);
+  await vi.waitFor(() => expect(a.closed).toEqual([1013]));
+  expect(replacement.connectionId).not.toBe(a.connectionId);
+  await poll(b);
+  expect(roster(b).some(p => p.connectionId === a.connectionId)).toBe(false);
+  expect(roster(b).find(p => p.connectionId === replacement.connectionId)?.cursor).toBeUndefined();
+  replacement.socket.close(1000);
+  await vi.waitFor(() => expect(replacement.closed).toEqual([1000]));
+  await poll(b);
+  expect(new Set(roster(b).map(p => p.connectionId))).toEqual(new Set([b.connectionId, c.connectionId]));
+  sessionActive = false;
+  b.socket.send('{"type":"ping"}');
+  await vi.waitFor(() => expect(b.closed).toEqual([4401]));
+  expect(h.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE public.sessions"))).toBe(false);
+  const drops = metrics.filter(entry => entry.result === "presence_dropped");
+  expect(drops.map(entry => entry.errorCode)).toEqual(expect.arrayContaining([
+    "update_refused", "stale_projection", "socket_pressure", "row_overflow",
+  ]));
+  for (const entry of drops) {
+    expect(Object.keys(entry).sort()).toEqual(["count", "errorCode", "event", "result", "timestamp"]);
+    expect(entry.count).toBe(1);
+  }
 });

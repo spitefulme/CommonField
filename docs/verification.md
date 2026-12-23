@@ -1,4 +1,10 @@
-# Initial installation baseline verification (before SMTP extension)
+# Commonfield verification
+
+## v0.3.0
+
+The Unit 3 application was tested with PostgreSQL 17.6 and two browser clients, including reconnect, conflicting edits, merge, draft recovery and application restart. The checks below describe the earlier installation baseline, not the test totals for v0.3.0. See [testing](testing.md) for repeatable checks.
+
+## Initial installation baseline (before SMTP extension)
 
 This initial Docker package was exercised on a Linux ARM64/aarch64 host with Docker Engine 29.1.3 and Docker Compose 2.37.1. The clean installation was materialized from the exact staged publication files, without development dependencies, existing configuration or runtime credentials copied into it. Setup generated its own credentials; tests ran in disposable Compose projects, not an existing user installation.
 

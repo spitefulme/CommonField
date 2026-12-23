@@ -93,10 +93,8 @@ function wrapParagraph(paragraph: string, offset: number, widthQ: number, fonts:
     }
     breaks.reverse();
     let selected = fittingBreak(breaks, first, widthQ, measure);
-    if (!selected) {
-      // Prefer the furthest fitting whole grapheme, retaining minimum progress.
-      selected = fittingGrapheme(breaks.at(-1)!, first, widthQ, measure);
-    }
+    // Prefer the furthest fitting whole grapheme, retaining minimum progress.
+    selected ??= fittingGrapheme(breaks.at(-1)!, first, widthQ, measure);
     selected ??= { after: first + 1, line: measure(first, first + 1) };
     lines.push(selected.line);
     first = selected.after;

@@ -67,9 +67,27 @@ it("shares an outstanding membership termination, retries rejection, and clears 
     await hold.promise;
     socket.close(4403, "membership_revoked");
   });
-  const query = vi.fn(async (sql: string) => {
+  const activeSessionSql =
+    "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp()";
+  const activeMembershipSql =
+    "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2";
+  let membershipRevoked = false;
+  let revocationPending = false;
+  const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.startsWith("SELECT user_id,csrf_digest")) return rows({ user_id: user, csrf_digest: digest("csrf") });
     if (sql.startsWith("SELECT id_digest FROM sessions")) return rows({});
+    if (sql === activeSessionSql) {
+      const [session] = params;
+      return params.length === 1 && Buffer.isBuffer(session) && session.equals(digest("session"))
+        ? rows({}) : rows();
+    }
+    if (sql === activeMembershipSql)
+      return params.length === 2 && params[0] === user && params[1] === board && !membershipRevoked
+        ? rows({}) : rows();
+    if (sql === "UPDATE memberships SET status='revoked',revoked_at=COALESCE(revoked_at,now()) WHERE team_id=$1 AND user_id=$2"
+        && params[0] === team && params[1] === user) revocationPending = true;
+    if (sql === "COMMIT" && revocationPending) membershipRevoked = true;
+    if (sql === "COMMIT" || sql === "ROLLBACK") revocationPending = false;
     if (sql.startsWith("SELECT 1,b.team_id FROM boards")) return rows({ team_id: team });
     if (sql.startsWith("SELECT GREATEST")) return rows({ delay_ms: "60000", deadline_version: "1" });
     if (sql.startsWith("SELECT user_id,role,status"))
@@ -82,6 +100,7 @@ it("shares an outstanding membership termination, retries rejection, and clears 
     publicOrigin: origin, terminateSubscription,
   });
   let peer: WebSocket | undefined;
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   try {
     const frames: string[] = [];
     const closes: number[] = [];
@@ -94,6 +113,10 @@ it("shares an outstanding membership termination, retries rejection, and clears 
       socket.once("close", code => closes.push(code));
     } });
     await vi.waitFor(() => expect(frames).toEqual(['{"type":"subscription.ready"}']));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(query).toHaveBeenCalledWith(activeSessionSql, [digest("session")]);
+    expect(query).toHaveBeenCalledWith(activeMembershipSql, [user, board]);
+    await vi.waitFor(() => expect(closes).toEqual([]));
     const revoke = () => app.inject({ method: "DELETE", url: `/api/teams/${team}/members/${user}`, headers });
     expect(terminateSubscription).not.toHaveBeenCalled();
     const first = revoke();
@@ -117,6 +140,10 @@ it("shares an outstanding membership termination, retries rejection, and clears 
   } finally {
     hold.resolve();
     peer?.terminate();
-    await app.close();
+    try {
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
   }
 });

@@ -1896,6 +1896,112 @@ textarea:focus-visible {
   max-block-size: min(32dvh, 16rem);
   overflow: auto;
 }
+.teams-text-comparison {
+  box-sizing: border-box;
+  width: min(36rem, 100%);
+  max-width: 100%;
+  text-align: start;
+  background: var(--surface);
+  color: #161b26;
+  padding: .75rem;
+}
+.teams-text-comparison h2,
+.teams-text-comparison h3 {
+  margin: 0 0 .4rem;
+}
+.teams-merge-versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+  gap: .75rem;
+}
+.teams-text-comparison pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  margin: 0 0 .75rem;
+  padding: .5rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: 10rem;
+  overflow: auto;
+}
+.teams-merge-proposal {
+  display: grid;
+  gap: .4rem;
+  margin-block: .75rem;
+}
+.teams-merge-panel textarea,
+.mobile-sticky-editor .teams-merge-panel textarea {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  min-height: 6rem;
+  max-height: min(32dvh, 16rem);
+  padding: .5rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: #161b26;
+  resize: vertical;
+  font: inherit;
+}
+.teams-merge-panel :focus-visible,
+.teams-text-comparison button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.teams-merge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-block: .5rem;
+}
+.teams-merge-actions button {
+  min-height: 2.75rem;
+  white-space: normal;
+}
+.teams-merge-actions .teams-merge-save {
+  background: #70a1fc;
+  color: #161b26;
+}
+.teams-merge-actions button:disabled {
+  opacity: .6;
+}
+.teams-merge-resolution {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin-block: .5rem;
+}
+.mobile-sticky-editor [data-merge-comparison="true"] {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: .75rem;
+  overflow: auto;
+  scroll-padding: .75rem;
+}
+.mobile-sticky-editor[open]:has(> [data-merge-comparison="true"]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mobile-sticky-editor[open]:has(> [data-merge-comparison="true"]) > .mobile-editor-error {
+  position: static;
+  flex: 0 0 auto;
+  max-height: 40%;
+  overflow: auto;
+  margin: 0 .75rem .75rem;
+}
+.mobile-sticky-editor [data-merge-comparison="true"] .mobile-sticky-actions {
+  position: static;
+  margin: .75rem 0 0;
+}
+.mobile-sticky-editor [data-merge-comparison="true"] > label textarea {
+  height: auto;
+  max-height: 20dvh;
+  padding: .5rem;
+}
 .teams-note-colour {
   z-index: 5;
 }
@@ -2154,4 +2260,54 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.teams-participants-panel {
+  position: absolute;
+  z-index: 7;
+  top: 72px;
+  right: 12px;
+  max-width: min(18rem, calc(100% - 24px));
+  max-height: min(50dvh, 20rem);
+  overflow: auto;
+  background: var(--surface, white);
+  color: #161b26;
+  border: 1px solid var(--border, #e2e5ea);
+  border-radius: 12px;
+  box-shadow: 0 1px 6px #161b261a;
+}
+.teams-participants-panel summary {
+  min-height: 44px;
+  padding: 12px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+.teams-participants-panel summary:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: -3px;
+}
+.teams-participants-list,
+.teams-participants-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 12px 12px;
+  overflow-wrap: anywhere;
+}
+.teams-participants-list > li {
+  padding: 6px 0;
+}
+.teams-participants-list li > ul {
+  padding-block-end: 0;
+  font-size: 0.875em;
+}
+.teams-participants-editing {
+  display: block;
+  font-size: 0.875em;
+}
+@media (max-width: 599px) {
+  .teams-participants-panel { top: 116px; }
+}
+@media (max-width: 390px) {
+  .teams-participants-panel { top: 68px; }
 }

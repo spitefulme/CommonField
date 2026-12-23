@@ -10,13 +10,14 @@ import argon2 from "argon2";
 import type { Pool, PoolClient } from "pg";
 import type WebSocket from "ws";
 import type { RawData } from "ws";
-import { lockWriterGeneration, type TeamsOriginDenial } from "./teams-position-authority.js";
+import { lockWriterGeneration, type TeamsBoardOrigin, type TeamsOriginDenial } from "./teams-position-authority.js";
 import { notifyAuthorizedBoardCut, readAuthorizedTeamsReceipt, readAuthorizedTeamsSnapshot, readRecentDeletionMarkers } from "./teams-board-state.js";
 import { canPersistOrderedStickyPosition, executeTeamsBoardCommand, teamsCommand } from "./teams-board-command.js";
 import { createdStickyFields, lockLegacyCanvasWrite, publishLegacyCanvasWrite } from "../collaboration/legacy-canvas-cut.js";
 import { reservedForLegacySticky } from "../collaboration/canvas-group-copies.js";
 import { acceptTeamsContinuity, applyTeamsTextLease, deliverTeamsConnection, issueTeamsTabGrant, retireTeamsConnectionLeases, hasTeamsConnection, hasTeamsTextLease, type TeamsDeliveryFailure } from "./teams-tab-lease.js";
-import { dualProofProfile } from "../collaboration/teams-protocol.js";
+import { decodeTeamsPresenceInput, dualProofProfile } from "../collaboration/teams-protocol.js";
+import { TeamsPresence, presenceBoardCap, type PresenceConnection } from "../collaboration/teams-presence.js";
 import { z } from "zod";
 import {
   decideLookupQuota,
@@ -277,8 +278,36 @@ export function createApp(
   const httpConnectionChecks = new WeakMap<FastifyRequest, () => boolean>();
   type TeamsConnection = Extract<Awaited<ReturnType<typeof acceptTeamsContinuity>>, { ready: unknown }>;
   const teamsConnections = new Map<string, TeamsConnection>();
+  // A successful recovery snapshot can request a fresh disposable projection
+  // for exactly its current connection. No participant or lease data is cached here.
+  const presenceRefreshes = new WeakSet<TeamsConnection>();
   const teamTabs = new Map<string, string>();
-  const cursors = new Map<string, { point: { x: number; y: number }; at: number }>();
+  const presence = new TeamsPresence();
+  type PresenceDrop = "capacity" | "update_refused" | "stale_projection" | "cursor_omitted" |
+    "roster_omitted" | "peer_overflow" | "row_overflow" | "socket_pressure";
+  const presenceDrops = new Map<PresenceDrop, number>();
+  function notePresenceDrop(reason: PresenceDrop) {
+    const count = Math.min(Number.MAX_SAFE_INTEGER, (presenceDrops.get(reason) ?? 0) + 1);
+    presenceDrops.set(reason, count);
+    // Aggregate disposable drops with sparse content-free cumulative receipts.
+    if (count === 1 || count % 128 === 0) {
+      try {
+        options.logger?.event("subscription.lifecycle", { result: "presence_dropped", errorCode: reason, count });
+      } catch {
+        // A disposable diagnostic cannot fail protected delivery.
+      }
+    }
+  }
+  const presenceConnection = ({ origin, ready }: TeamsConnection): PresenceConnection => ({
+    boardId: origin.boardId, actorId: origin.actorId, tabId: origin.tabId,
+    sessionId: origin.sessionDigest.toString("hex"), connectionId: ready.connectionId,
+    writerEpoch: origin.writerGeneration, displayName: "",
+  });
+  const currentTeamsPeer = (peer: TeamsConnection) => {
+    const key = digest(peer.ready.commandProof).toString("hex");
+    return teamsConnections.get(key) === peer && teamTabs.get(peer.origin.tabId) === key &&
+      peer.origin.isOriginCurrent();
+  };
   const cursorFrame = z.strictObject({ type: z.literal("presence.update"), cursor: z.strictObject({
     x: z.number().min(-1_000_000).max(1_000_000),
     y: z.number().min(-1_000_000).max(1_000_000),
@@ -2374,6 +2403,25 @@ export function createApp(
     return reply.header("Cache-Control", "no-store").code(action === "tab" ? 201 : 200).send(result);
   }
 
+  function recordSnapshotPresenceRefresh(
+    request: FastifyRequest, result: unknown, denial: TeamsOriginDenial | undefined,
+    permit: Permit, origin: TeamsBoardOrigin,
+  ) {
+    const refreshConnection = z.uuid().safeParse(request.headers["x-commonfield-presence-refresh"]);
+    if (result && !denial && ownsPermit(permit) && refreshConnection.success) {
+      for (const peer of teamsConnections.values()) {
+        if (peer.ready.connectionId === refreshConnection.data &&
+            peer.origin.boardId === origin.boardId && peer.origin.teamId === origin.teamId &&
+            peer.origin.actorId === origin.actorId && peer.origin.sessionDigest.equals(origin.sessionDigest) &&
+            peer.origin.writerGeneration === origin.writerGeneration && peer.origin.writerNonce === origin.writerNonce &&
+            currentTeamsPeer(peer)) {
+          presenceRefreshes.add(peer);
+          break;
+        }
+      }
+    }
+  }
+
   async function teamsBoardRead(
     request: FastifyRequest<{ Params: { boardId: string; operationId?: string } }>,
     reply: FastifyReply,
@@ -2417,6 +2465,7 @@ export function createApp(
           const layout = await loadTextLayout();
           diagnostic(layout ? "cut-start" : "cut-start-no-layout");
           result = await readAuthorizedTeamsSnapshot(client, origin, layout, recordDenial);
+          recordSnapshotPresenceRefresh(request, result, denial, permit, origin);
         } else if (action === "tab") {
           result = await issueTeamsTabGrant(client, origin);
         } else {
@@ -2592,7 +2641,7 @@ export function createApp(
       dropped = true;
       const closedConnection = ready;
       closeTeamsConnections.delete(connectionKey);
-      cursors.delete(closedConnection.ready.connectionId);
+      presence.leave(presenceConnection(closedConnection));
       teamsConnections.delete(connectionKey);
       if (teamTabs.get(ready.origin.tabId) === connectionKey) teamTabs.delete(ready.origin.tabId);
       // Cleanup is best effort with bounded concurrent work. Expiry remains
@@ -2615,43 +2664,34 @@ export function createApp(
     const current = () => !closed && socket.readyState === 1 && ownsPermit(permit);
     const send = (message: unknown): TeamsDeliveryFailure | null => {
       if (!ownsPermit(permit)) return "writer_ownership_lost";
-      if (!current()) return "backpressure_resync";
+      if (!current() || (ready && !currentTeamsPeer(ready))) return "backpressure_resync";
       const serialized = JSON.stringify(message);
       if (socket.bufferedAmount + Buffer.byteLength(serialized) > 128 * 1024) return "backpressure_resync";
       socket.send(serialized);
       return null;
     };
-    let presenceFingerprint = "[]";
+    let presenceFingerprint: string | undefined = "[]";
     const reportedLeases = new Map<string, string>();
-    let cursorPublished = -Infinity;
     type SendDelivery = Parameters<typeof deliverTeamsConnection>[5];
 
     type CollaborationRow = NonNullable<Parameters<SendDelivery>[1]>[number];
-    type Participant = {
-      actorId: string;
-      connectionId: string;
-      displayName: string;
-      cursor?: { x: number; y: number };
-      editingObjectId?: string;
-    };
-
-    function collectParticipant(participants: Map<string, Participant>, row: CollaborationRow) {
-      const point = cursors.get(row.connection_id);
-      if (participants.has(row.connection_id)) return;
-      participants.set(row.connection_id, {
-        actorId: row.actor_id, connectionId: row.connection_id, displayName: row.display_name,
-        ...(point && performance.now() - point.at < 5_000 ? { cursor: point.point } : {}),
-        ...(row.object_id ? { editingObjectId: row.object_id } : {}),
-      });
+    function rowCurrent(row: CollaborationRow, peer: TeamsConnection | undefined, elapsed: number) {
+      const remaining = Number(row.session_remaining_ms);
+      return peer !== undefined && currentTeamsPeer(peer) && row.actor_id === peer.origin.actorId &&
+        row.tab_id === peer.origin.tabId && Buffer.isBuffer(row.session_digest) &&
+        row.session_digest.equals(peer.origin.sessionDigest) && Number.isFinite(remaining) && remaining > elapsed;
     }
 
-    function sendActiveLease(row: CollaborationRow, leases: Map<string, string>) {
+    function sendActiveLease(row: CollaborationRow, leases: Map<string, string>, refresh: boolean) {
       if (!row.object_id || !row.expires_at) return null;
       const frame = { type: "lease.changed", objectId: row.object_id, ownerConnectionId: row.connection_id,
         ownerDisplayName: row.display_name, expiresAt: row.expires_at.toISOString() };
       const fingerprint = JSON.stringify(frame);
+      if (leases.get(row.object_id) === fingerprint) return null;
       leases.set(row.object_id, fingerprint);
-      if (reportedLeases.get(row.object_id) === fingerprint) return null;
+      // Multiple rows for a single lease still produce at most one frame
+      // during this delivery, including a requested full projection.
+      if (!refresh && reportedLeases.get(row.object_id) === fingerprint) return null;
       return send(frame);
     }
 
@@ -2666,26 +2706,62 @@ export function createApp(
       return null;
     }
 
-    function sendRoster(collaboration: CollaborationRow[]): TeamsDeliveryFailure | null {
-      const participants = new Map<string, Participant>();
+    type EditingByConnection = Map<string, { objectId: string; remaining: number }>;
+
+    function sendRosterLease(row: CollaborationRow, elapsed: number, editing: EditingByConnection,
+      leases: Map<string, string>, refresh: boolean): TeamsDeliveryFailure | null {
+      const remaining = Number(row.lease_remaining_ms);
+      if (row.object_id && row.expires_at && Number.isFinite(remaining) && remaining > elapsed) {
+        if (!editing.has(row.connection_id)) editing.set(row.connection_id, { objectId: row.object_id, remaining });
+        return sendActiveLease(row, leases, refresh);
+      }
+      return null;
+    }
+
+    function sendRoster(collaboration: CollaborationRow[], peers: ReadonlyMap<string, TeamsConnection>, readStarted: number, refresh: boolean): TeamsDeliveryFailure | null {
+      const eligible = new Map<string, CollaborationRow>();
+      const editing: EditingByConnection = new Map();
       const leases = new Map<string, string>();
       for (const row of collaboration) {
-        collectParticipant(participants, row);
-        const denied = sendActiveLease(row, leases);
+        const elapsed = performance.now() - readStarted;
+        if (!rowCurrent(row, peers.get(row.connection_id), elapsed)) {
+          notePresenceDrop("stale_projection");
+          continue;
+        }
+        eligible.set(row.connection_id, row);
+        const denied = sendRosterLease(row, elapsed, editing, leases, refresh);
         if (denied) return denied;
       }
       const deniedLease = reconcileReportedLeases(leases);
       if (deniedLease) return deniedLease;
-      const roster = [...participants.values()];
-      const fingerprint = JSON.stringify(roster);
+      const now = performance.now();
+      for (const [id, row] of eligible) {
+        if (!rowCurrent(row, peers.get(id), now - readStarted)) eligible.delete(id);
+      }
+      const frame = presence.frame(ready!.origin.boardId,
+        connection => eligible.has(connection.connectionId),
+        connection => {
+          const lease = editing.get(connection.connectionId);
+          return lease && lease.remaining > now - readStarted ? lease.objectId : undefined;
+        },
+        { now, displayName: connection => eligible.get(connection.connectionId)!.display_name,
+          onOverflow: notePresenceDrop });
+      const fingerprint = JSON.stringify(frame.participants);
       if (fingerprint === presenceFingerprint) return null;
-      const deniedPresence = send({ type: "presence.changed", participants: roster });
+      // Optional cursor/roster delivery never evicts committed events or closes
+      // a connection just because its socket currently has no disposable space.
+      if (socket.bufferedAmount + Buffer.byteLength(JSON.stringify(frame)) > 128 * 1024) {
+        notePresenceDrop("socket_pressure");
+        return null;
+      }
+      const deniedPresence = send(frame);
       if (deniedPresence) return deniedPresence;
       presenceFingerprint = fingerprint;
       return null;
     }
 
-    const sendDelivery: SendDelivery = (range, collaboration) => {
+    const sendDelivery = (range: Parameters<SendDelivery>[0], collaboration: CollaborationRow[] | undefined,
+      peers: ReadonlyMap<string, TeamsConnection>, readStarted: number, refresh: boolean) => {
       if (!range) return "request_protection_failed";
       if (range.status === "gap")
         return send({ type: "resync.required", reason: "gap", eventCursor: range.eventCursor }) ?? "backpressure_resync";
@@ -2695,7 +2771,7 @@ export function createApp(
       }
       cursor = range.eventCursor;
       if (collaboration) {
-        const denied = sendRoster(collaboration);
+        const denied = sendRoster(collaboration, peers, readStarted, refresh);
         if (denied) return denied;
       }
       if (!pongRequested) return null;
@@ -2710,17 +2786,25 @@ export function createApp(
       if (!ready || busy || !current()) return;
       busy = true;
       const { origin, ready: proof } = ready;
+      // Consume only at the start of a new authorized read. A snapshot
+      // completing during an in-flight delivery belongs to the next read.
+      const refresh = presenceRefreshes.delete(ready);
+      if (refresh) presenceFingerprint = undefined;
       const client = await pool.connect();
       try {
-        const peers = [];
+        const peers = new Map<string, TeamsConnection>();
+        let overflow = false;
         for (const peer of teamsConnections.values()) {
           if (peer.origin.boardId !== origin.boardId || peer.origin.teamId !== origin.teamId ||
-              peer.origin.writerGeneration !== origin.writerGeneration || !peer.origin.isOriginCurrent()) continue;
-          peers.push(peer.ready.connectionId);
-          if (peers.length > 64) return finish("backpressure_resync");
+              peer.origin.writerGeneration !== origin.writerGeneration || peer.origin.writerNonce !== origin.writerNonce ||
+              !currentTeamsPeer(peer)) continue;
+          if (peers.size >= presenceBoardCap) { overflow = true; notePresenceDrop("peer_overflow"); break; }
+          peers.set(peer.ready.connectionId, peer);
         }
+        const readStarted = performance.now();
         const failure = await deliverTeamsConnection(client, origin, proof.connectionId, proof.commandProof,
-          cursor, sendDelivery, peers);
+          cursor, (range, rows) => sendDelivery(range, overflow ? [] : rows, peers, readStarted, refresh),
+          { connections: overflow ? [] : [...peers.keys()], onOverflow: () => notePresenceDrop("row_overflow") });
         if (failure) finish(failure);
       } finally {
         client.release();
@@ -2774,6 +2858,7 @@ export function createApp(
           teamsConnections.set(connectionKey, acceptance);
           closeTeamsConnections.set(connectionKey, finish);
           teamTabs.set(origin.tabId, connectionKey);
+          if (!presence.join(presenceConnection(acceptance))) notePresenceDrop("capacity");
           return null;
         });
         if (failure) return finish(failure);
@@ -2784,6 +2869,21 @@ export function createApp(
       }
     }
 
+    function receivePresenceUpdate(value: string, peer: TeamsConnection) {
+      let input: unknown;
+      try { input = JSON.parse(value); } catch { return; }
+      const update = decodeTeamsPresenceInput(socket.protocol, value);
+      const legacy = cursorFrame.safeParse(input);
+      if (!(update || legacy.success) || !currentTeamsPeer(peer)) return;
+      // Legacy clients send continuous coordinates; preserve their
+      // quarter-unit canonicalization. The C08 input already uses Point.
+      let point;
+      if (update) point = update.cursor;
+      else if (legacy.success) point = legacy.data.cursor;
+      const cursor = point ? { x: Math.round(point.x * 4) / 4, y: Math.round(point.y * 4) / 4 } : undefined;
+      if (!presence.update(presenceConnection(peer), cursor, performance.now())) notePresenceDrop("update_refused");
+    }
+
     socket.on("message", (data, binary) => {
       const value = socketMessageText(data);
       if (binary || Buffer.byteLength(value) > 2048) { close(); return; }
@@ -2792,20 +2892,7 @@ export function createApp(
           deliver(true).catch(unavailable);
           return;
         }
-        let input: unknown;
-        try { input = JSON.parse(value); } catch { return; }
-        const update = cursorFrame.safeParse(input);
-        const now = performance.now();
-        if (update.success && current() && now - cursorPublished >= 100) {
-          cursorPublished = now;
-          const id = ready.ready.connectionId;
-          if (update.data.cursor) {
-            const { x, y } = update.data.cursor;
-            // The board wire schema uses quarter-unit coordinates.
-            cursors.set(id, { point: { x: Math.round(x * 4) / 4, y: Math.round(y * 4) / 4 }, at: now });
-          }
-          else cursors.delete(id);
-        }
+        receivePresenceUpdate(value, ready);
         return;
       }
       if (busy) { close(); return; }

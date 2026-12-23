@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { validateStickyText } from "../board-content/sticky-text.js";
+import { presenceBoardCap, presenceProjectionCap } from "./teams-presence.js";
 
 export const teamsProfile = "teams-v1";
 export const dualProofProfile = "teams-v1-dual-proof";
@@ -75,7 +76,7 @@ const commonFrames = [
   z.strictObject({ type: z.literal("presence.changed"), participants: z.array(z.object({
     actorId: id, connectionId: proof, displayName: z.string(), tabLabel: z.string().optional(),
     cursor: point.optional(), editingObjectId: id.optional(),
-  })) }),
+  })).max(presenceBoardCap) }),
   z.strictObject({
     type: z.literal("lease.changed"), objectId: id, ownerConnectionId: proof.nullable(),
     ownerDisplayName: z.string().nullable().optional(), expiresAt: z.iso.datetime({ offset: true }).optional(),
@@ -86,6 +87,7 @@ const commonFrames = [
 ] as const;
 const baseFrames = z.discriminatedUnion("type", [baseReady, ...commonFrames]);
 const dualFrames = z.discriminatedUnion("type", [dualReady, ...commonFrames]);
+const frameEncoder = new TextEncoder();
 
 export type TeamsSnapshot = z.infer<typeof snapshotSchema>;
 export type TeamsBoardEvent = z.infer<typeof boardEvent>;
@@ -97,5 +99,27 @@ export function decodeTeamsFrame(profile: string, input: unknown) {
     try { value = JSON.parse(input) as unknown; } catch { return null; }
   }
   const frame = (profile === dualProofProfile ? dualFrames : baseFrames).safeParse(value);
-  return frame.success ? frame.data : null;
+  if (!frame.success) return null;
+  if (frame.data.type === "presence.changed") {
+    const wire = typeof input === "string" ? input : JSON.stringify(frame.data);
+    if (frameEncoder.encode(wire).byteLength > presenceProjectionCap) return null;
+  }
+  return frame.data;
+}
+
+const presenceInput = z.strictObject({
+  type: z.literal("presence"),
+  cursor: point.optional(),
+  editingObjectId: id.optional(),
+});
+
+// A client editing candidate can never establish lease ownership.
+export function decodeTeamsPresenceInput(profile: string, wire: string) {
+  if (profile !== dualProofProfile || frameEncoder.encode(wire).byteLength > 2048) return null;
+  try {
+    const input = presenceInput.safeParse(JSON.parse(wire));
+    return input.success ? input.data : null;
+  } catch {
+    return null;
+  }
 }

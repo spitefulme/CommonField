@@ -13,6 +13,8 @@ const A = id(1),
   T2 = id(5),
   note = id(6);
 const users = { alice: id(10), dana: id(11), bob: id(12), carol: id(13) };
+const activeMembershipSql =
+  "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2";
 const origin = "https://board.example.test";
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const ok = (rows: object[] = []) => ({ rows, rowCount: rows.length });
@@ -30,17 +32,28 @@ class Socket extends EventEmitter {
 }
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
-  for (const close of cleanup.splice(0)) await close();
+  try {
+    for (const close of cleanup.splice(0)) await close();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 async function harness() {
   let generation: bigint | null = 17n;
   let loss: () => void = () => {};
   let current: object[] = [];
   let committed = false;
-  const access = (board: unknown, user: unknown) =>
-    board === B
-      ? user === users.bob
-      : [A, C].includes(String(board)) && user !== users.bob;
+  const teamForBoard = (board: unknown) =>
+    board === B ? T2 : board === A || board === C ? T1 : undefined;
+  const memberships = new Map([
+    [T1, new Set([users.alice, users.dana, users.carol])],
+    [T2, new Set([users.bob])],
+  ]);
+  const access = (board: unknown, user: unknown) => {
+    const team = teamForBoard(board);
+    return typeof user === "string" && team !== undefined &&
+      memberships.get(team)?.has(user);
+  };
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.startsWith("SELECT user_id,csrf_digest")) {
       const name = Object.keys(users).find((n) =>
@@ -64,6 +77,11 @@ async function harness() {
           ? [{ team_id: params[0] === B ? T2 : T1 }]
           : [],
       );
+    if (sql === activeMembershipSql) {
+      if (params.length !== 2) throw new Error("invalid membership query bindings");
+      const [user, board] = params;
+      return ok(access(board, user) ? [{}] : []);
+    }
     if (
       sql.startsWith("SELECT 1 FROM sessions") ||
       sql.startsWith("SELECT id_digest FROM sessions")
@@ -181,6 +199,7 @@ async function harness() {
     subscribe,
     mutate,
     query,
+    revoke: (team: string, user: string) => memberships.get(team)?.delete(user),
     lose: () => {
       generation = null;
       loss();
@@ -195,6 +214,7 @@ describe("real handlers board isolation with synthetic sockets", () => {
   it.each(["create", "text", "position", "color", "legacy"])(
     "commits %s only to source board, ignoring forged body scope",
     async (kind) => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       const h = await harness();
       const a = await h.subscribe(A, "alice"),
         peer = await h.subscribe(A, "dana");
@@ -209,6 +229,13 @@ describe("real handlers board isolation with synthetic sockets", () => {
       expect
         .soft(c.messages, "same-team other-board foreign bytes")
         .toEqual([]);
+      await vi.advanceTimersByTimeAsync(500);
+      for (const [user, board] of [
+        [users.alice, A], [users.dana, A], [users.bob, B], [users.carol, C],
+      ]) {
+        expect(h.query).toHaveBeenCalledWith(activeMembershipSql, [user, board]);
+      }
+      expect([a.closed, peer.closed, b.closed, c.closed]).toEqual([false, false, false, false]);
       const reverse = await h.mutate(B, kind, A);
       expect(reverse.statusCode, reverse.body).toBe(
         kind === "create" ? 201 : 200,
@@ -229,6 +256,7 @@ describe("real handlers board isolation with synthetic sockets", () => {
     },
   );
   it("rejects unauthorized WS admission and never sends to a closed handle", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const h = await harness();
     const denied = await h.subscribe(A, "bob");
     expect(denied.closed).toBe(true);
@@ -239,6 +267,19 @@ describe("real handlers board isolation with synthetic sockets", () => {
     expect(closed.messages).toEqual([]);
     expect(denied.messages).toEqual([]);
     expect(peer.messages).toHaveLength(1);
+
+    const revoked = await h.subscribe(C, "carol");
+    const otherTeam = await h.subscribe(B, "bob");
+    expect(h.revoke(T1, users.carol)).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.query).toHaveBeenCalledWith(activeMembershipSql, [users.carol, C]);
+    expect(revoked.close).toHaveBeenCalledWith(4403, "membership_revoked");
+    expect(peer.closed).toBe(false);
+    expect(otherTeam.closed).toBe(false);
+    expect((await h.mutate(C, "create")).statusCode).toBe(201);
+    expect(revoked.messages).toEqual([]);
+    expect(peer.messages).toHaveLength(1);
+    expect(otherTeam.messages).toEqual([]);
   });
   it.each(["lose", "replace"] as const)(
     "does not revive old sockets after generation %s",

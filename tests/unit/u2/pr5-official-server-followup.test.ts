@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
+import { Script } from "node:vm";
 import ts from "typescript";
-import { expect, it } from "vitest";
+import { immutableProbe } from "./other15-source-probes.js";
+import { beforeAll, expect, it } from "vitest";
 import { board, fixture, link, expectCommitted } from "./pr5-command-fixture.js";
 
 it("journals a connector route edit with omitted endpoint patch and no history dependencies", async () => {
@@ -26,19 +27,28 @@ it("journals a connector route edit with omitted endpoint patch and no history d
 });
 
 // Exercise the actual nested predicate without replacing it with a test replica.
-const source = readFileSync("src/server/app.ts", "utf8");
-const ast = ts.createSourceFile("app.ts", source, ts.ScriptTarget.Latest, true);
-let predicate = "";
-function findPredicate(node: ts.Node) {
-  if (ts.isFunctionDeclaration(node) && node.name?.text === "deliveryAttemptChanged") {
-    predicate = node.getText(ast);
-  }
-  ts.forEachChild(node, findPredicate);
+function prepareDeliveryPredicate() {
+  const path = "src/server/app.ts";
+  return immutableProbe(path, "official-server:delivery-predicate", ts.ScriptKind.TS, ast => {
+    let predicate = "";
+    function findPredicate(node: ts.Node) {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === "deliveryAttemptChanged") {
+        predicate = node.getText(ast);
+      }
+      ts.forEachChild(node, findPredicate);
+    }
+    findPredicate(ast);
+    if (!predicate) throw new Error("Missing actual deliveryAttemptChanged owner");
+    return new Script(ts.transpileModule(`${predicate}\ndeliveryAttemptChanged;`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText);
+  }, () => readFileSync(path));
 }
-findPredicate(ast);
-const changed = runInNewContext(ts.transpileModule(`${predicate}\ndeliveryAttemptChanged;`, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022 },
-}).outputText) as (current: object, delivery: object, reference: object | undefined) => boolean;
+beforeAll(() => { prepareDeliveryPredicate(); });
+function changed(current: object, delivery: object, reference: object | undefined) {
+  const predicate = prepareDeliveryPredicate().runInNewContext() as (current: object, delivery: object, reference: object | undefined) => boolean;
+  return predicate(current, delivery, reference);
+}
 
 it.each([
   ["uncertain", "uncertain", undefined, undefined, undefined, true],

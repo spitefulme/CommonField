@@ -1,4 +1,6 @@
-# Teams Unit 2 source publication
+# Historical Teams Unit 2 source publication
+
+This document and its JSON inventory describe the earlier Unit 2 review only. For v0.3.0 use the [tagged release](https://github.com/spitefulme/CommonField/releases/tag/v0.3.0) and [installation guide](installation.md).
 
 This review branch began by publishing the full deployed Teams source, not only the final mobile editing fix. It now also contains a separately owner-approved application-code and test-quality cleanup. The cleanup candidate is not byte-identical to the live deployment. This is a pull request, not a merge or a new deployment. Physical iPhone/Brave owner acceptance is still pending. Unit 3, workshops and public self-service remain paused/excluded.
 

@@ -197,14 +197,20 @@ export async function acceptTeamsContinuity(
 // Delivery takes a fresh ordered read cut. Perform the synchronous send while
 // the session, membership, epoch, tab and board barriers still cover the cut.
 export type TeamsDeliveryFailure = TeamsOriginDenial | "backpressure_resync";
-type CollaborationRow = { actor_id: string; connection_id: string; display_name: string;
-  object_id: string | null; expires_at: Date | null };
+type CollaborationRow = { actor_id: string; connection_id: string; tab_id: string;
+  session_digest: Buffer; display_name: string; session_remaining_ms: string;
+  object_id: string | null; expires_at: Date | null; lease_remaining_ms: string | null };
+type DeliveryProjection = {
+  readonly connections?: readonly string[];
+  readonly onOverflow?: () => void;
+};
 
 
 export async function deliverTeamsConnection(
   db: Connection, origin: TeamsTabOrigin, connectionId: string, commandProof: string,
   afterCursor: string | null, send: (range: Awaited<ReturnType<typeof readEventRange>> | null,
-    collaboration?: CollaborationRow[]) => TeamsDeliveryFailure | null, connections?: readonly string[],
+    collaboration?: CollaborationRow[]) => TeamsDeliveryFailure | null,
+  { connections, onOverflow: onProjectionOverflow }: DeliveryProjection = {},
 ): Promise<TeamsDeliveryFailure | null> {
   await db.query("BEGIN");
   try {
@@ -224,18 +230,26 @@ export async function deliverTeamsConnection(
     if (!matches(tab.command_digest, commandProof)) return "request_protection_failed";
     const range = afterCursor === null ? null : await readEventRange(db, origin.boardId, afterCursor, board.canvas_event_cursor);
     const collaboration = connections?.length ? (await db.query<CollaborationRow>(
-      `SELECT t.actor_id,t.connection_id,u.display_name,l.object_id,l.expires_at
+      `SELECT t.actor_id,t.connection_id,u.display_name,l.object_id,l.expires_at,t.tab_id,t.session_digest,
+         GREATEST(0,floor(EXTRACT(EPOCH FROM (LEAST(s.absolute_expires_at,s.idle_expires_at)-clock_timestamp()))*1000))::bigint AS session_remaining_ms,
+         CASE WHEN l.object_id IS NOT NULL THEN
+           GREATEST(0,floor(EXTRACT(EPOCH FROM (l.expires_at-clock_timestamp()))*1000))::bigint
+         END AS lease_remaining_ms
        FROM public.canvas_tabs t ${leaseOwnerJoins}
        JOIN public.users u ON u.id=t.actor_id
        LEFT JOIN public.canvas_text_leases l ON l.board_id=t.board_id AND l.tab_id=t.tab_id
          AND l.connection_id=t.connection_id AND l.expires_at>clock_timestamp()
        WHERE t.board_id=$1 AND t.writer_epoch=$2 AND t.connection_id=ANY($3::uuid[])
          AND ${liveLeaseSession}
-       ORDER BY t.connection_id,l.object_id LIMIT 129`, [origin.boardId, origin.writerGeneration, connections],
+       ORDER BY t.connection_id,l.object_id LIMIT 129 FOR SHARE OF t,s,m SKIP LOCKED`, [origin.boardId, origin.writerGeneration, connections],
     )).rows : undefined;
-    if (collaboration && collaboration.length > 128) return "backpressure_resync";
+    // The optional projection has an independent bound. Withhold it on
+    // overflow without discarding the ordered committed range.
+    const overflow = collaboration !== undefined && collaboration.length > 128;
+    if (overflow) onProjectionOverflow?.();
+    const boundedCollaboration = overflow ? [] : collaboration;
     const beforeSend = await checkTeamsOrigin(db, origin);
-    return "denied" in beforeSend ? beforeSend.denied : send(range, collaboration);
+    return "denied" in beforeSend ? beforeSend.denied : send(range, boundedCollaboration);
   } finally {
     await db.query("ROLLBACK");
   }

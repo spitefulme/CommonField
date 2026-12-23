@@ -1182,7 +1182,12 @@ it("retains the same group scale and operation ID while its receipt is unresolve
   }, [], true);
   await openPanel();
   const target = selectStickyGroup();
+  vi.useFakeTimers();
   fireEvent.keyDown(target, { key: "ArrowUp", altKey: true });
+  await act(async () => vi.advanceTimersByTime(499));
+  expect(sent).toHaveLength(0);
+  await act(async () => vi.advanceTimersByTime(1));
+  vi.useRealTimers();
   await screen.findByRole("button", { name: "Retry resize" });
   fireEvent.click(screen.getByRole("button", { name: "History" }));
   expect(screen.getByText("Resized 2 objects")).toBeTruthy();
@@ -2299,6 +2304,16 @@ it.each(["composing", "pending", "unknown"] as const)("separates discard from a 
   expect(writes).toHaveLength(phase === "composing" ? 0 : 1);
 });
 
+function tapStickyObjectTwice(target: HTMLElement) {
+  for (const [type, stamp] of [["pointerdown", 1000], ["pointerup", 1015],
+    ["pointerdown", 1100], ["pointerup", 1115]] as const) {
+    const event = Object.assign(new MouseEvent(type, { bubbles: true, button: 0, clientX: 20, clientY: 30 }),
+      { pointerId: 1, pointerType: "touch", isPrimary: true });
+    Object.defineProperty(event, "timeStamp", { value: stamp });
+    fireEvent(target, event);
+  }
+}
+
 const stickyAdmissionCases = (["double tap", "context Edit text"] as const).flatMap((entry) =>
   (["move", "text conflict", "revocation", "replacement"] as const).map((cut) => ({ entry, cut })),
 );
@@ -2323,17 +2338,17 @@ it.each(stickyAdmissionCases)(
       fireEvent.click(screen.getByRole("menuitem", { name: "Edit text" }));
       expect(screen.queryByRole("dialog", { name: "Note actions" })).toBeNull();
     } else {
-      for (const type of ["pointerdown", "pointerup", "pointerdown", "pointerup"]) {
-        fireEvent(target, Object.assign(new MouseEvent(type, { bubbles: true, button: 0, clientX: 20, clientY: 30 }),
-          { pointerId: 1, pointerType: "touch", isPrimary: true }));
-      }
+      tapStickyObjectTwice(target);
     }
     const dialog = await screen.findByRole("dialog", { name: "Mobile sticky editor" });
     const input = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
     expect(input.readOnly).toBe(false);
     expect(input.value).toBe(note.text);
     expect(document.activeElement).toBe(input);
-    if (cut === "move" || cut === "text conflict") fireEvent.change(input, { target: { value: "Private before lease" } });
+    if (cut === "move" || cut === "text conflict") {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      fireEvent.change(input, { target: { value: "Private before lease" } });
+    }
     expect(resolveAcquire).toBeTypeOf("function");
     if (cut === "revocation") {
       await act(async () => sockets[0]!.frame({ type: "authority.invalidated", reason: "session" }));
@@ -2372,6 +2387,9 @@ it.each(stickyAdmissionCases)(
       expect(screen.queryByRole("dialog", { name: "Mobile sticky editor" })).toBeNull();
       if (cut === "revocation") expect(screen.queryByTestId("canvas")).toBeNull();
       else expect(screen.getByTestId("canvas")).toBeTruthy();
+    }
+    if (cut === "move" || cut === "text conflict") {
+      await act(async () => vi.advanceTimersByTime(499));
     }
     expect(fetch.mock.calls.filter(([path]) => path.endsWith("/leases"))).toHaveLength(1);
     expect(fetch.mock.calls.filter(([path]) => path.endsWith("/commands"))).toHaveLength(0);
@@ -2799,8 +2817,7 @@ it.each(["double-click", "double-tap", "menu"] as const)("UAT45 dedicated editor
   const target = screen.getByRole("button", { name: "Select sticky Current note" });
   if (entry === "menu") { fireEvent.contextMenu(target); fireEvent.click(screen.getByRole("menuitem", { name: "Edit text" })); }
   else if (entry === "double-click") fireEvent.doubleClick(target);
-  else for (const type of ["pointerdown", "pointerup", "pointerdown", "pointerup"]) fireEvent(target,
-    Object.assign(new MouseEvent(type, { bubbles: true, button: 0, clientX: 20, clientY: 30 }), { pointerId: 1, pointerType: "touch", isPrimary: true }));
+  else tapStickyObjectTwice(target);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
   expect(document.activeElement).toBe(input);
   act(() => { visual.height = 330; visual.dispatchEvent(new Event("resize")); input.blur(); });
@@ -2897,4 +2914,1430 @@ it("transport native mobile status preserves the single left-of-actions output",
   expect(status.nextElementSibling).toBe(within(dialog).getByRole("button", { name: "Discard draft" }));
   expect(status.nextElementSibling?.nextElementSibling).toBe(within(dialog).getByRole("button", { name: "Done editing" }));
   expect(document.querySelector(".teams-save-controls")).toBeNull();
+});
+
+it("joins a held snapshot and early contiguous events in one publication without another fetch", async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => { release = resolve; });
+  const fetch = fixture([], (path) => path.endsWith("/snapshot") ? held : undefined);
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  const socket = sockets[0]!;
+  const observed: string[] = [];
+  const observer = new MutationObserver(() => {
+    const title = screen.queryByRole("heading", { name: "Joined board" });
+    if (title) observed.push(document.body.textContent ?? "");
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  try {
+    act(() => {
+      socket.onopen?.();
+      socket.frame(ready);
+      for (const cursor of ["1", "1", "2"]) {
+        socket.frame({ type: "board.committed", event: { contract: "teams-v1", boardId, eventCursor: cursor,
+          upserts: [{ ...note, version: String(Number(cursor) + 1), text: cursor === "1" ? "Intermediate only" : "Joined final" }],
+          deletions: [] } });
+      }
+    });
+    expect(screen.queryByRole("heading", { name: "Joined board" })).toBeNull();
+    release(Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1", board: {
+      boardId, teamId, title: "Joined board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: "0", eventCursor: "0", objects: [{ ...note, version: "1", text: "Raw cut only" }],
+    connectors: [], deleted: [] }));
+    await screen.findByText("Joined final");
+    expect(fetch.mock.calls.filter(([path]) => path.endsWith("/snapshot"))).toHaveLength(1);
+    expect(observed.length).toBeGreaterThan(0);
+    expect(observed.every((text) => text.includes("Joined final") && !text.includes("Intermediate only") &&
+      !text.includes("Raw cut only"))).toBe(true);
+  } finally {
+    observer.disconnect();
+  }
+});
+
+it("backs off an incomplete early recovery cut and publishes the later complete cut once", async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => { release = resolve; });
+  const cut = (cursor: string, text: string) => Response.json({
+    contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Recovery board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: cursor, eventCursor: cursor,
+    objects: [{ ...note, version: "4", text }], connectors: [], deleted: [],
+  });
+  let reads = 0;
+  const fetch = fixture([], (path) => {
+    if (path.endsWith("/snapshot")) return ++reads === 1 ? held : cut("3", "Authoritative recovery");
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  vi.useFakeTimers();
+  const socket = sockets[0]!;
+  await act(async () => {
+    socket.onopen?.();
+    socket.frame(ready);
+    for (const cursor of ["1", "3", "3"]) socket.frame({
+      type: "board.committed", event: { contract: "teams-v1", boardId, eventCursor: cursor,
+        upserts: [{ ...note, version: String(Number(cursor) + 1), text: "Unpublished delta" }], deletions: [] },
+    });
+    release(cut("0", "Unpublished cut"));
+  });
+  expect(reads).toBe(1);
+  expect(screen.queryByRole("heading", { name: "Recovery board" })).toBeNull();
+  await act(async () => vi.advanceTimersByTime(499));
+  expect(reads).toBe(1);
+  await act(async () => vi.advanceTimersByTime(1));
+  expect(reads).toBe(2);
+  expect(screen.getByText("Authoritative recovery")).toBeTruthy();
+  expect(screen.queryByText("Unpublished delta")).toBeNull();
+  expect(fetch.mock.calls.filter(([path]) => path.endsWith("/commands"))).toHaveLength(0);
+});
+
+it("retires the early recovery retry on disposal before its scheduled read", async () => {
+  let reads = 0;
+  fixture([], (path) => {
+    if (path.endsWith("/snapshot")) {
+      reads++;
+      return Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Unpublished cut", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "0", eventCursor: "0", objects: [note], connectors: [], deleted: [] });
+    }
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  vi.useFakeTimers();
+  const socket = sockets[0]!;
+  await act(async () => {
+    socket.onopen?.();
+    socket.frame(ready);
+    socket.frame({ type: "board.committed", event: { contract: "teams-v1", boardId, eventCursor: "3",
+      upserts: [], deletions: [] } });
+  });
+  expect(reads).toBe(1);
+  cleanup();
+  await act(async () => vi.advanceTimersByTime(1_500));
+  expect(reads).toBe(1);
+  expect(socket.close).toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["HTTP 503", "network rejection"] as const)("bounds transient recovery failures (%s) and exposes manual retry", async failure => {
+  let reads = 0;
+  fixture([], path => {
+    if (path.endsWith("/snapshot")) {
+      reads++;
+      return failure === "HTTP 503" ? new Response(null, { status: 503 }) : Promise.reject(new Error("fixture network"));
+    }
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  vi.useFakeTimers();
+  const socket = sockets[0]!;
+  await act(async () => { socket.onopen?.(); socket.frame(ready); });
+  expect(reads).toBe(1);
+  expect(socket.close).not.toHaveBeenCalled();
+  expect(screen.queryByRole("heading", { name: "Canonical board" })).toBeNull();
+  await act(async () => vi.advanceTimersByTime(499));
+  expect(reads).toBe(1);
+  await act(async () => vi.advanceTimersByTime(1));
+  expect(reads).toBe(2);
+  expect(socket.close).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTime(999));
+  expect(reads).toBe(2);
+  await act(async () => vi.advanceTimersByTime(1));
+  expect(reads).toBe(3);
+  expect(socket.close).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "Retry Teams view" })).toBeTruthy();
+  await act(async () => vi.advanceTimersByTime(6_000));
+  expect(reads).toBe(3);
+});
+
+it("qualifies the merged text layout rather than the raw held cut", async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  let reads = 0;
+  fixture([], path => {
+    if (path.endsWith("/snapshot")) { reads++; return held; }
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  const socket = sockets[0]!;
+  act(() => {
+    socket.onopen?.();
+    socket.frame(ready);
+    socket.frame({ type: "board.committed", event: { contract: "teams-v1", boardId, eventCursor: "1",
+      upserts: [{ id: tabId, boardId, kind: "text", text: "A", x: 0, y: 0, width: 100, height: 72,
+        version: "1", fields: [], canonicalLines: [[0, 1]] }], deletions: [] } });
+  });
+  release(Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Unqualified merged board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: "0", eventCursor: "0", objects: [], connectors: [], deleted: [] }));
+  await screen.findByRole("button", { name: "Retry Teams view" });
+  expect(screen.queryByRole("heading", { name: "Unqualified merged board" })).toBeNull();
+  expect(reads).toBe(1);
+});
+
+it.each(["explicit gap", "overflow"] as const)("coalesces a newer %s during a held recovery read", async boundary => {
+  let resolveFirst!: (response: Response) => void;
+  const first = new Promise<Response>(resolve => { resolveFirst = resolve; });
+  const cut = (cursor: string) => Response.json({
+    contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Coalesced recovery board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: cursor, eventCursor: cursor,
+    objects: [{ ...note, text: cursor === "0" ? "Obsolete held cut" : "Current recovered cut" }],
+    connectors: [], deleted: [],
+  });
+  let reads = 0;
+  fixture([], path => {
+    if (path.endsWith("/snapshot")) return ++reads === 1 ? first : cut("130");
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  vi.useFakeTimers();
+  const socket = sockets[0]!;
+  await act(async () => {
+    socket.onopen?.();
+    socket.frame(ready);
+    if (boundary === "overflow") {
+      for (let cursor = 1; cursor <= 130; cursor++) socket.frame({
+        type: "board.committed", event: { contract: "teams-v1", boardId,
+          eventCursor: String(cursor), upserts: [], deletions: [] },
+      });
+    } else {
+      for (const eventCursor of ["128", "129", "130"]) {
+        socket.frame({ type: "resync.required", reason: "gap", eventCursor });
+      }
+    }
+  });
+  expect(reads).toBe(1);
+  await act(async () => resolveFirst(cut("0")));
+  expect(reads).toBe(1);
+  expect(socket.close).not.toHaveBeenCalled();
+  expect(screen.queryByText("Obsolete held cut")).toBeNull();
+  await act(async () => vi.advanceTimersByTime(499));
+  expect(reads).toBe(1);
+  await act(async () => vi.advanceTimersByTime(1));
+  expect(reads).toBe(2);
+  expect(screen.getByText("Current recovered cut")).toBeTruthy();
+  expect(screen.queryByText("Obsolete held cut")).toBeNull();
+});
+
+it("does not extend the original recovery deadline for a newer resync notification", async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  let reads = 0;
+  fixture([], path => {
+    if (path.endsWith("/snapshot")) { reads++; return held; }
+  });
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  vi.useFakeTimers();
+  const socket = sockets[0]!;
+  await act(async () => { socket.onopen?.(); socket.frame(ready); });
+  act(() => vi.advanceTimersByTime(2_000));
+  act(() => socket.frame({ type: "session.pong" }));
+  act(() => vi.advanceTimersByTime(3_500));
+  act(() => socket.frame({ type: "resync.required", reason: "gap", eventCursor: "5" }));
+  expect(reads).toBe(1);
+  act(() => vi.advanceTimersByTime(499));
+  expect(socket.close).not.toHaveBeenCalled();
+  act(() => vi.advanceTimersByTime(1));
+  expect(socket.close).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "Retry Teams view" })).toBeTruthy();
+  await act(async () => release(new Response(null, { status: 503 })));
+  expect(reads).toBe(1);
+});
+
+it("resolves the original committed edit by receipt after an atomic reconnect without resending it", async () => {
+  const savedText = "Recovered commit";
+  const saved = { ...note, text: savedText, version: "3", fields: note.fields.map(field =>
+    field.field === "text" ? { ...field, revision: "3", head: "00000000-0000-4000-8000-000000000093" } : field) };
+  let finishWrite!: (reply: Response) => void;
+  let finishCut!: (reply: Response) => void;
+  const oldReply = new Promise<Response>(resolve => { finishWrite = resolve; });
+  const oldCut = new Promise<Response>(resolve => { finishCut = resolve; });
+  let operationId: string | undefined;
+  let writes = 0, leaseCalls = 0, replacementReads = 0;
+  const cut = (committed: boolean) => Response.json({
+    contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: committed ? "1" : "0", eventCursor: committed ? "1" : "0",
+    objects: [committed ? saved : note], connectors: [], deleted: [],
+  });
+  const fetch = fixture([note], (path, init) => {
+    if (path.endsWith("/leases")) {
+      leaseCalls++;
+      return Response.json(leaseGrant);
+    }
+    if (path.endsWith("/commands")) {
+      writes++;
+      operationId = JSON.parse(String(init?.body)).operationId;
+      return oldReply;
+    }
+    if (path.includes("/receipts/")) {
+      if (path !== "/api/teams/v1/boards/" + boardId + "/receipts/" + operationId)
+        return new Response(null, { status: 404 });
+      return Response.json({ state: "committed", operationId, receiptKind: "object-command",
+        outcome: { status: "committed", operationId, eventCursor: "1", affectedIds: [objectId] } });
+    }
+    if (path.endsWith("/snapshot") && sockets.length > 1) return ++replacementReads === 1 ? oldCut : cut(true);
+  });
+  await openPanel();
+  selectNote();
+  fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+  const draft = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(draft.readOnly).toBe(false));
+  fireEvent.change(draft, { target: { value: savedText } });
+  fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+  await waitFor(() => expect(writes).toBe(1));
+  const originalId = operationId;
+  act(() => sockets[0]!.onclose?.({ code: 1013, reason: "database_unavailable" }));
+  await act(async () => finishWrite(new Response(null, { status: 503 })));
+  fireEvent.click(screen.getByRole("button", { name: "Retry Teams view" }));
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  const replacement = sockets[1]!;
+  act(() => {
+    replacement.onopen?.();
+    replacement.frame({ ...ready, connectionId: "atomic-receipt-connection", commandProof: "atomic-receipt-proof" });
+    for (let i = 0; i < 2; i++) replacement.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "1", upserts: [saved], deletions: [], operationId: originalId,
+    } });
+  });
+  expect(screen.queryByRole("heading", { name: "Canonical board" })).toBeNull();
+  expect(writes).toBe(1);
+  await act(async () => finishCut(cut(false)));
+  await screen.findByRole("button", { name: "Select sticky " + savedText });
+  expect(replacementReads).toBe(1);
+  expect(screen.queryByText("Edit committed")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry edit" }));
+  await screen.findByText("Edit committed");
+  expect(fetch.mock.calls.filter(([path]) => path.includes("/receipts/")).map(([path]) => path.split("/").at(-1)))
+    .toEqual([originalId]);
+  expect(writes).toBe(1);
+  expect(leaseCalls).toBe(1);
+  expect(operationId).toBe(originalId);
+});
+
+it("U3 r648 offers an editable merge after a known rejected text intent and newer committed cut", async () => {
+  const common = "Owners\nAlice";
+  const mine = common + "\nBob";
+  const theirs = common + "\nCarol";
+  const baseNote = { ...note, text: common };
+  const peerHead = { ...textHead, revision: "3", head: "00000000-0000-4000-8000-000000000009" };
+  const peerNote = { ...baseNote, text: theirs, version: "3", fields: [position, size, peerHead] };
+  const writes: Array<Record<string, unknown>> = [];
+  const leases: Array<Record<string, unknown>> = [];
+  let rejected = false;
+  fixture([baseNote], (path, init) => {
+    if (path.endsWith("/leases")) {
+      const body = JSON.parse(String(init?.body));
+      leases.push(body);
+      return body.action === "release" ? new Response(null, { status: 204 }) : Response.json(leaseGrant);
+    }
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      rejected = true;
+      return new Response(null, { status: 409 });
+    }
+    if (rejected && path.endsWith("/snapshot")) {
+      return Response.json({
+        contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "1", eventCursor: "1",
+        objects: [peerNote], connectors: [], deleted: [],
+      });
+    }
+  });
+  await openPanel();
+  const { board, button } = conflictBoardNote(common);
+  fireEvent.click(button);
+  fireEvent.click(conflictEditTextButton(board));
+  const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(input.readOnly).toBe(false));
+  expect(input.value).toBe(common);
+  fireEvent.change(input, { target: { value: mine } });
+  fireEvent.click(conflictSaveTextButton());
+  await screen.findByText("Edit rejected. Refreshing the board.");
+  await screen.findByRole("button", { name: "Select sticky " + theirs });
+  const editor = conflictEditor();
+  const retainedDraft = connectedQueries(editor).getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  expect(retainedDraft.value).toBe(mine);
+  expect(retainedDraft.readOnly).toBe(true);
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({
+    action: { kind: "replace-text", id: objectId, text: mine },
+    preconditions: [textHead],
+    expectedBoardRevision: "4",
+  });
+  const originalWrite = structuredClone(writes[0]);
+  const leaseCount = leases.length;
+
+  // First intended RED: the current authorized comparison must expose the
+  // reviewed explicit merge choice after the proven definite rejection.
+  const merge = connectedQueries(editor).getByRole("button", { name: "Merge versions" });
+  expect(connectedQueries(editor).getByRole("button", { name: "Keep theirs" })).toBeTruthy();
+  expect(connectedQueries(editor).getByRole("button", { name: "Apply mine" })).toBeTruthy();
+  fireEvent.click(merge);
+  const dialog = connectedQueries(editor).getByRole("dialog", { name: "Merge versions" });
+  const currentVersion = within(dialog).getByRole("region", { name: "Current board text" });
+  const localVersion = within(dialog).getByRole("region", { name: "Your draft" });
+  expect(currentVersion.textContent).toContain(theirs);
+  expect(localVersion.textContent).toContain(mine);
+  const proposal = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  expect(proposal.readOnly).toBe(false);
+  expect(proposal.value.split("\n").sort()).toEqual(["Alice", "Bob", "Carol", "Owners"]);
+  fireEvent.change(proposal, { target: { value: proposal.value + "\nDana" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  expect(screen.queryByRole("dialog", { name: "Merge versions" })).toBeNull();
+  expect(connectedQueries(editor).getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).value).toBe(mine);
+  expect(writes).toEqual([originalWrite]);
+  expect(leases).toHaveLength(leaseCount);
+});
+
+function conflictBoardNote(text: string) {
+  const board = screen.getByRole("region", { name: "Canonical board" });
+  const viewports = board.querySelectorAll<HTMLElement>(".teams-snapshot-viewport");
+  expect(viewports).toHaveLength(1);
+  const button = connectedQueries(viewports[0]!).getByRole("button", { name: "Select sticky " + text });
+  return { board, button };
+}
+
+function conflictEditor() {
+  return screen.getByRole("region", { name: "Teams text editor" });
+}
+
+function conflictEditTextButton(board: HTMLElement) {
+  return connectedQueries(connectedQueries(board).getByRole("toolbar", { name: "Board editing" })).getByRole("button", { name: "Edit text" });
+}
+
+function conflictSaveTextButton() {
+  return connectedQueries(conflictEditor()).getByRole("button", { name: "Save text" });
+}
+
+function connectedQueries(container: HTMLElement) {
+  expect(container.isConnected).toBe(true);
+  return {
+    getByRole<T extends HTMLElement = HTMLElement>(...args: Parameters<typeof screen.getByRole>): T {
+      // The original assertion requires a unique accessible match across the
+      // document, even when the control is expected inside this editor.
+      const match = screen.getByRole<T>(...args);
+      expect(container.contains(match)).toBe(true);
+      return match;
+    },
+  };
+}
+
+async function mergeConflictFixture(options: {
+  unknown?: boolean;
+  holdLease?: boolean;
+  incompatible?: boolean;
+  boardShell?: boolean;
+  rejectMerge?: boolean;
+  newerBeforeUnknown?: boolean;
+  newerBeforeRefusal?: string;
+} = {}) {
+  const base = "Owners\nAlice";
+  const mine = options.incompatible ? "Owners\nBob" : base + "\nBob";
+  const theirs = options.incompatible ? "Owners\nCarol" : base + "\nCarol";
+  const peerHead = { ...textHead, revision: "3", head: "00000000-0000-4000-8000-000000000009" };
+  const mergeHead = { ...peerHead, revision: "4", head: "00000000-0000-4000-8000-000000000010" };
+  const nextLease = { ...lease, leaseId: mergeHead.head, token: "merge-lease-fixture" };
+  let object = { ...note, text: base };
+  let cursor = "0";
+  const writes: Array<Record<string, unknown>> = [];
+  const leases: Array<Record<string, unknown>> = [];
+  let resolveLease: ((value: Response) => void) | undefined;
+  let resolveWrite: ((value: Response) => void) | undefined;
+  let resolveOriginal: ((value: Response) => void) | undefined;
+  const snapshot = () => Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: cursor, eventCursor: cursor, objects: [object], connectors: [], deleted: [] });
+  fixture([object], (path, init) => {
+    if (path.endsWith("/leases")) {
+      const body = JSON.parse(String(init?.body));
+      leases.push(body);
+      if (body.action === "release") return new Response(null, { status: 204 });
+      if (leases.length === 1) return Response.json(leaseGrant);
+      if (options.holdLease) return new Promise<Response>(resolve => { resolveLease = resolve; });
+      return Response.json({ ...leaseGrant, proof: nextLease });
+    }
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      if (writes.length === 1) {
+        object = { ...note, text: theirs, version: "3", fields: [position, size, peerHead] };
+        cursor = "1";
+        if (options.newerBeforeUnknown || options.newerBeforeRefusal !== undefined)
+          return new Promise<Response>(resolve => { resolveOriginal = resolve; });
+        return new Response(null, { status: options.unknown ? 503 : 409 });
+      }
+      if (options.rejectMerge) {
+        object = { ...object, text: "Intervening text", version: "4", fields: [position, size, mergeHead] };
+        cursor = "2";
+        return new Response(null, { status: 409 });
+      }
+      return new Promise<Response>(resolve => { resolveWrite = resolve; });
+    }
+    if (path.includes("/receipts/")) return new Response(null, { status: 503 });
+    if (path.endsWith("/snapshot")) return snapshot();
+  }, [], options.boardShell);
+  await openPanel();
+  const { board, button } = conflictBoardNote(base);
+  if (options.boardShell) fireEvent.doubleClick(button);
+  else {
+    fireEvent.click(button);
+    fireEvent.click(conflictEditTextButton(board));
+  }
+  const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(input.readOnly).toBe(false));
+  fireEvent.change(input, { target: { value: mine } });
+  if (options.boardShell) fireEvent.keyDown(input, { key: "Escape" });
+  else fireEvent.click(conflictSaveTextButton());
+  await waitFor(() => expect(writes).toHaveLength(1));
+  if (options.newerBeforeUnknown) {
+    await waitFor(() => expect(resolveOriginal).toBeDefined());
+    fireEvent.change(input, { target: { value: mine + "\nNewer private" } });
+    await act(async () => resolveOriginal!(new Response(null, { status: 503 })));
+  }
+  if (options.newerBeforeRefusal !== undefined) {
+    await waitFor(() => expect(resolveOriginal).toBeDefined());
+    fireEvent.change(input, { target: { value: options.newerBeforeRefusal } });
+    await act(async () => resolveOriginal!(new Response(null, { status: 409 })));
+  }
+  if (options.unknown) await screen.findByRole("button", { name: "Retry edit" });
+  else await screen.findByRole("button", { name: "Select sticky " + theirs });
+  const peerChange = () => {
+    object = { ...object, text: "Intervening text", version: "4", fields: [position, size, mergeHead] };
+    cursor = "2";
+    act(() => sockets[0]!.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: cursor, upserts: [object], deletions: [],
+      operationId: "00000000-0000-4000-8000-000000000011",
+    } }));
+  };
+  const peerDelete = () => {
+    act(() => sockets[0]!.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "2", upserts: [],
+      deletions: [{ id: objectId, boardId, kind: "sticky", revision: "4" }],
+      operationId: "00000000-0000-4000-8000-000000000012",
+    } }));
+  };
+  const confirmLease = async (connectionId = nextLease.connectionId) => {
+    await waitFor(() => expect(resolveLease).toBeDefined());
+    await act(async () => resolveLease!(Response.json({ ...leaseGrant, proof: { ...nextLease, connectionId } })));
+  };
+  const denyLease = async () => {
+    await waitFor(() => expect(resolveLease).toBeDefined());
+    await act(async () => resolveLease!(Response.json({ code: "lease_conflict", ownerDisplayName: "Peer" }, { status: 409 })));
+  };
+  const unrelatedChange = () => {
+    cursor = "2";
+    act(() => sockets[0]!.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: cursor, upserts: [other], deletions: [],
+      operationId: "00000000-0000-4000-8000-000000000083",
+    } }));
+  };
+  const commitMerge = async (text: string) => {
+    await waitFor(() => expect(resolveWrite).toBeDefined());
+    object = { ...object, text, version: "4", fields: [position, size, mergeHead] };
+    cursor = "2";
+    await act(async () => resolveWrite!(Response.json({ status: "committed",
+      operationId: writes[1]!.operationId, eventCursor: cursor, affectedIds: [objectId],
+      historyActionId: mergeHead.head })));
+  };
+  return { writes, leases, mine, theirs, peerHead, nextLease, peerChange, peerDelete, confirmLease, denyLease, unrelatedChange, commitMerge };
+}
+
+it("U3 r648 does not offer replacement during the unknown original outcome (MR03)", async () => {
+  const { writes, leases, mine } = await mergeConflictFixture({ unknown: true });
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).value).toBe(mine);
+  expect(screen.queryByRole("button", { name: "Merge versions" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Apply mine" })).toBeNull();
+  expect(writes).toHaveLength(1);
+  expect(leases).toHaveLength(1);
+  const original = structuredClone(writes[0]);
+  act(() => sockets[0]!.onclose?.({ code: 1013, reason: "database_unavailable" }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry Teams view" }));
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => { sockets[1]!.onopen?.(); sockets[1]!.frame({
+    ...ready, connectionId: "merge-reconnected", commandProof: "merge-reconnected-proof", eventCursor: "1",
+  }); });
+  await screen.findByRole("button", { name: "Select sticky Owners\nAlice\nCarol" });
+  expect(screen.getByRole("button", { name: "Merge versions" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Apply mine" })).toHaveProperty("disabled", true);
+  expect(writes).toEqual([original]);
+  expect(leases).toHaveLength(1);
+});
+
+it("U3 r648 Keep theirs dismisses a newer private draft without settling the unknown original (MR03)", async () => {
+  const { writes, leases, mine } = await mergeConflictFixture({
+    unknown: true, boardShell: true, newerBeforeUnknown: true,
+  });
+  const original = structuredClone(writes[0]);
+  act(() => sockets[0]!.onclose?.({ code: 1013, reason: "database_unavailable" }));
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect board" }));
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => { sockets[1]!.onopen?.(); sockets[1]!.frame({
+    ...ready, connectionId: "merge-reconnected", commandProof: "merge-reconnected-proof", eventCursor: "1",
+  }); });
+  await screen.findByRole("button", { name: "Select sticky Owners\nAlice\nCarol" });
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).value)
+    .toBe(mine + "\nNewer private");
+  const keep = screen.getByRole("button", { name: "Keep theirs" });
+  expect(keep).toHaveProperty("disabled", false);
+  fireEvent.click(keep);
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).value).toBe(mine);
+  expect(screen.getByRole("button", { name: "Merge versions" })).toHaveProperty("disabled", true);
+  expect(writes).toEqual([original]);
+  expect(leases).toHaveLength(1);
+});
+
+it("U3 r648 confirms one new command using the reviewed head and fresh lease (MR04)", async () => {
+  const { writes, leases, peerHead, nextLease, commitMerge } = await mergeConflictFixture();
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  const text = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  const merged = text.value + "\nDana";
+  fireEvent.change(text, { target: { value: merged } });
+  expect(writes).toHaveLength(1);
+  expect(leases).toHaveLength(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save merge" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(leases.map(row => row.action)).toEqual(["acquire", "release", "acquire"]);
+  expect(writes[1]!.operationId).not.toBe(writes[0]!.operationId);
+  expect(writes[1]).toMatchObject({ action: { kind: "replace-text", id: objectId, text: merged },
+    preconditions: [peerHead], expectedBoardRevision: "4", leases: [nextLease] });
+  expect(screen.queryByText("Edit committed")).toBeNull();
+  await commitMerge(merged);
+  await screen.findByText("Edit committed");
+  await waitFor(() => expect(leases.at(-1)).toMatchObject({ action: "release", proof: nextLease }));
+  expect(writes).toHaveLength(2);
+});
+
+it("U3 r648 requires a new review when a peer changes the head during lease acquisition (MR05)", async () => {
+  const { writes, leases, peerChange, confirmLease } = await mergeConflictFixture({ holdLease: true });
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  const proposal = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  const retained = proposal.value + "\nLocal extra";
+  fireEvent.change(proposal, { target: { value: retained } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save merge" }));
+  await waitFor(() => expect(leases.map(row => row.action)).toEqual(["acquire", "release", "acquire"]));
+  peerChange();
+  await confirmLease();
+  await waitFor(() => expect(leases.at(-1)).toMatchObject({ action: "release" }));
+  expect(writes).toHaveLength(1);
+  expect(proposal.value).toBe(retained);
+  expect(within(dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Review latest version" }));
+  expect(proposal.value).toBe(retained);
+  expect(within(dialog).getByRole("region", { name: "Current board text" }).textContent).toContain("Intervening text");
+});
+
+it("U3 r648 purges a comparison and held lease response on confirmed access loss (MR06)", async () => {
+  const { writes, leases, confirmLease } = await mergeConflictFixture({ holdLease: true });
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Proposed merge" }), { target: { value: "Private proposed text" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save merge" }));
+  await waitFor(() => expect(leases.map(row => row.action)).toEqual(["acquire", "release", "acquire"]));
+  act(() => sockets[0]!.frame({ type: "authority.invalidated", reason: "session" }));
+  await confirmLease();
+  expect(screen.queryByRole("dialog", { name: "Merge versions" })).toBeNull();
+  expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull();
+  expect(screen.queryByText("Private proposed text")).toBeNull();
+  expect(writes).toHaveLength(1);
+});
+
+it("U3 r648 requires explicit resolution of incompatible proposal and restores keyboard focus (MR02/MR07)", async () => {
+  const { writes, leases } = await mergeConflictFixture({ incompatible: true });
+  const merge = screen.getByRole("button", { name: "Merge versions" });
+  merge.focus();
+  fireEvent.click(merge);
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  const proposal = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  expect(document.activeElement).toBe(proposal);
+  const save = within(dialog).getByRole("button", { name: "Save merge" });
+  expect(save).toHaveProperty("disabled", true);
+  fireEvent.change(proposal, { target: { value: "Owners\nBob\nCarol" } });
+  expect(save).toHaveProperty("disabled", true);
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "I resolved the conflicting edits" }));
+  expect(save).toHaveProperty("disabled", false);
+  fireEvent.keyDown(proposal, { key: "Enter", isComposing: true });
+  fireEvent.blur(proposal);
+  expect(writes).toHaveLength(1);
+  expect(leases).toHaveLength(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  expect(document.activeElement).toBe(merge);
+});
+
+it.each(["Keep theirs", "Apply mine"] as const)("U3 r648 preserves the explicit %s choice", async choice => {
+  const { writes, leases, mine, theirs, peerHead, commitMerge } = await mergeConflictFixture();
+  fireEvent.click(screen.getByRole("button", { name: choice }));
+  if (choice === "Keep theirs") {
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Text draft" })).toBeNull());
+    expect(writes).toHaveLength(1);
+    expect(leases.at(-1)).toMatchObject({ action: "release", proof: lease });
+    expect(screen.getByRole("button", { name: "Select sticky " + theirs })).toBeTruthy();
+  } else {
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]!.operationId).not.toBe(writes[0]!.operationId);
+    expect(writes[1]).toMatchObject({ action: { kind: "replace-text", id: objectId, text: mine }, preconditions: [peerHead] });
+    await commitMerge(mine);
+    await screen.findByText("Edit committed");
+    expect(writes).toHaveLength(2);
+  }
+});
+
+it("U3 r648 preserves the proposal after a genuine command refusal and requires re-review (MR05)", async () => {
+  const { writes, leases, mine } = await mergeConflictFixture({ rejectMerge: true });
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const proposal = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  const chosen = proposal.value + "\nKeep this";
+  fireEvent.change(proposal, { target: { value: chosen } });
+  fireEvent.click(screen.getByRole("button", { name: "Save merge" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  await screen.findByRole("button", { name: "Select sticky Intervening text" });
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  expect(within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value).toBe(chosen);
+  expect(within(dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  await waitFor(() => expect(leases.at(-1)).toMatchObject({ action: "release" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Review latest version" }));
+  expect(within(dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).value).toBe(mine);
+  expect(writes).toHaveLength(2);
+});
+
+it("U3 r648 preserves the private merge proposal if the target is removed (MR05)", async () => {
+  const { writes, theirs, peerDelete } = await mergeConflictFixture();
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const proposal = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  const chosen = proposal.value + "\nPrivate addition";
+  fireEvent.change(proposal, { target: { value: chosen } });
+  peerDelete();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Select sticky " + theirs })).toBeNull());
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  expect(within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value).toBe(chosen);
+  expect(within(dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  expect(writes).toHaveLength(1);
+});
+
+it("U3 r648 comparison remains keyboard reachable in the narrow sticky editor (MR07)", async () => {
+  vi.stubGlobal("innerWidth", 390);
+  vi.stubGlobal("innerHeight", 844);
+  const { writes, leases } = await mergeConflictFixture({ boardShell: true });
+  const mobile = screen.getByRole("dialog", { name: "Mobile sticky editor" });
+  const merge = within(mobile).getByRole("button", { name: "Merge versions" });
+  fireEvent.click(merge);
+  const dialog = within(mobile).getByRole("dialog", { name: "Merge versions" });
+  const proposal = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" });
+  expect(document.activeElement).toBe(proposal);
+  fireEvent.compositionStart(proposal);
+  fireEvent.keyDown(proposal, { key: "Escape", isComposing: true });
+  expect(within(mobile).getByRole("dialog", { name: "Merge versions" })).toBeTruthy();
+  fireEvent.compositionEnd(proposal);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  expect(document.activeElement).toBe(merge);
+  expect(writes).toHaveLength(1);
+  expect(leases).toHaveLength(1);
+});
+
+async function reviewCreationCut(remote: boolean, composing: boolean) {
+  const writes: Array<{ operationId: string; action: { id: string; text: string; kind: string }; preconditions: unknown[] }> = [];
+  const peerHead = "00000000-0000-4000-8000-000000000080";
+  let acknowledge!: (response: Response) => void;
+  let cut = "0";
+  const created = () => ({ ...note, id: writes[0]!.action.id,
+    text: remote ? "Peer creation edit" : "First sticky", version: remote ? "2" : "1",
+    fields: note.fields.map(field => ({ ...field, id: writes[0]!.action.id,
+      revision: remote && field.field === "text" ? "2" : "1",
+      head: remote && field.field === "text" ? peerHead : head })) });
+  fixture([], (path, init) => {
+    if (path.endsWith("/snapshot") && cut !== "0") return Response.json({
+      contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+      board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+      snapshotRevision: cut, eventCursor: cut, objects: [created()], connectors: [], deleted: [],
+    });
+    if (path.endsWith("/leases")) return Response.json({ ...leaseGrant, objectId: writes[0]!.action.id });
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      if (writes.length === 1) return new Promise<Response>(resolve => { acknowledge = resolve; });
+      return new Promise<Response>(() => {});
+    }
+  }, [], true);
+  await openPanel();
+  fireEvent.click(screen.getByRole("button", { name: "Sticky" }));
+  fireEvent.click(screen.getByTestId("canvas"), { clientX: 240, clientY: 190 });
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Sticky text" });
+  fireEvent.change(input, { target: { value: "First sticky" } });
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.action.kind).toBe("create-sticky");
+  if (composing) fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "Newer private typing" } });
+  cut = remote ? "2" : "1";
+  await act(async () => acknowledge(Response.json({ status: "committed",
+    operationId: writes[0]!.operationId, eventCursor: "1", historyActionId: head, affectedIds: [writes[0]!.action.id] })));
+  const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  expect(editor.value).toBe("Newer private typing");
+  return { writes, editor, created };
+}
+
+it("U3 review F1 preserves the creation baseline across an intervening peer text head", async () => {
+  const { writes, editor } = await reviewCreationCut(true, false);
+  expect(editor.readOnly).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Retry editing" }));
+  await act(async () => Promise.resolve());
+  expect(writes).toHaveLength(1);
+  const comparison = screen.getByRole("region", { name: "Current board text" });
+  expect(comparison.textContent).toContain("Peer creation edit");
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  expect(screen.getByRole("textbox", { name: "Proposed merge" })).toBeTruthy();
+  expect(writes).toHaveLength(1);
+});
+
+it("U3 review F3 treats a composing creation transferred to a new editor as interrupted", async () => {
+  const { writes, editor, created } = await reviewCreationCut(false, true);
+  expect(editor.readOnly).toBe(false);
+  expect(writes).toHaveLength(1);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(1);
+  fireEvent.change(editor, { target: { value: "Deliberate resumed text" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(2);
+  expect(writes[1]!.preconditions).toEqual(created().fields.filter(field => field.field === "text"));
+  expect(writes[1]!.action.text).toBe("Deliberate resumed text");
+});
+
+it.each(["rejected", "committed-then-superseded"] as const)(
+  "U3 review F2 preserves a newer return to the previous text after %s", async resolution => {
+    const writes: Array<{ operationId: string; action: { text: string } }> = [];
+    let settle!: (response: Response) => void;
+    let peer = false;
+    fixture([note], (path, init) => {
+      if (path.endsWith("/leases")) return Response.json(leaseGrant);
+      if (path.endsWith("/commands")) {
+        writes.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>(resolve => { settle = resolve; });
+      }
+      if (peer && path.endsWith("/snapshot")) return Response.json({
+        contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "2", eventCursor: "2", objects: [{ ...note, text: "Peer text", version: "4",
+          fields: [position, size, { ...textHead, revision: "4", head: "00000000-0000-4000-8000-000000000081" }] }],
+        connectors: [], deleted: [],
+      });
+    }, [], true);
+    await openPanel();
+    fireEvent.doubleClick(selectNote());
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+    await waitFor(() => expect(editor.readOnly).toBe(false));
+    fireEvent.change(editor, { target: { value: "Submitted text" } });
+    fireEvent.keyDown(editor, { key: "Escape" });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    fireEvent.change(editor, { target: { value: note.text } });
+    peer = true;
+    await act(async () => settle(resolution === "rejected" ? new Response(null, { status: 409 })
+      : Response.json({ status: "committed", operationId: writes[0]!.operationId, eventCursor: "1",
+        affectedIds: [objectId], historyActionId: "00000000-0000-4000-8000-000000000082" })));
+    await screen.findByRole("button", { name: "Select sticky Peer text" });
+    const retained = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+    expect(retained.value).toBe(note.text);
+    expect(retained.readOnly).toBe(true);
+    expect(screen.getByRole("region", { name: "Current board text" }).textContent).toContain("Peer text");
+    expect(screen.getByRole("button", { name: "Merge versions" })).toBeTruthy();
+    expect(writes).toHaveLength(1);
+  },
+);
+
+it.each(["stale", "hung", "persistent-stale"] as const)("U3 review F4 bounds receipt confirmation with a %s snapshot", async mode => {
+  let writes = 0, reads = 0;
+  let hungSignal: AbortSignal | null | undefined;
+  let resolveHung: ((response: Response) => void) | undefined;
+  fixture([note], (path, init) => {
+    if (path.endsWith("/commands")) {
+      writes++;
+      return Response.json({ status: "committed", operationId: JSON.parse(String(init?.body)).operationId,
+        eventCursor: "1", affectedIds: [objectId], historyActionId: head });
+    }
+    if (path.endsWith("/snapshot") && writes) {
+      reads++;
+      if (mode === "hung" && sockets.length === 1) {
+        hungSignal = init?.signal;
+        return new Promise<Response>(resolve => { resolveHung = resolve; });
+      }
+      if ((mode === "stale" && reads > 1) || sockets.length > 1) return Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "1", eventCursor: "1", objects: [{ ...note, x: 10 }], connectors: [], deleted: [] });
+    }
+  });
+  await openPanel();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const selected = selectNote();
+  await act(async () => { fireEvent.keyDown(selected, { key: "ArrowRight" }); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(writes).toBe(1);
+  expect(reads).toBe(1);
+  expect(screen.getByText("Move pending")).toBeTruthy();
+  if (mode === "stale") {
+    await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+    expect(reads).toBe(2);
+    expect(screen.getByText("Move committed")).toBeTruthy();
+  } else {
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(screen.getByRole("button", { name: "Retry Teams view" })).toBeTruthy();
+    expect(screen.getByText("Move outcome unknown")).toBeTruthy();
+    expect(reads).toBe(mode === "hung" ? 1 : 3);
+    if (mode === "hung") expect(hungSignal?.aborted).toBe(true);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry Teams view" })));
+    await act(async () => { sockets[1]!.onopen?.(); sockets[1]!.frame({
+      ...ready, connectionId: "receipt-reconnected", commandProof: "receipt-reconnected-proof", eventCursor: "1",
+    }); });
+    expect(screen.getByText("Move committed")).toBeTruthy();
+    if (resolveHung) {
+      await act(async () => resolveHung!(Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "0", eventCursor: "0", objects: [note], connectors: [], deleted: [] })));
+      expect(screen.getByText("Move committed")).toBeTruthy();
+    }
+  }
+  expect(writes).toBe(1);
+});
+
+it("U3 review F5 reconnect and Retry editing do not submit an unsent private draft", async () => {
+  const writes: Array<{ action: { text: string } }> = [];
+  fixture([note], (path, init) => {
+    if (path.endsWith("/leases")) return Response.json(sockets.length === 1 ? leaseGrant :
+      { ...leaseGrant, proof: { ...lease, connectionId: "replacement-editor" } });
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 422 });
+    }
+  }, [], true);
+  await openPanel();
+  fireEvent.doubleClick(selectNote());
+  const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(input.readOnly).toBe(false));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  fireEvent.change(input, { target: { value: "Unsent private draft" } });
+  await act(async () => sockets[0]!.onclose?.({ code: 1013 }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(0);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reconnect board" })));
+  await act(async () => { sockets[1]!.onopen?.(); sockets[1]!.frame({
+    ...ready, connectionId: "replacement-editor", commandProof: "replacement-proof",
+  }); });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry editing" })));
+  const resumed = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  expect(resumed.value).toBe("Unsent private draft");
+  expect(resumed.readOnly).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(0);
+  fireEvent.change(resumed, { target: { value: "Deliberate new input" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.action.text).toBe("Deliberate new input");
+});
+
+it("U3 review F16 does not submit intermediate composition from explicit Save text", async () => {
+  const writes: Array<{ action: { text: string } }> = [];
+  fixture([note], (path, init) => {
+    if (path.endsWith("/leases")) return Response.json(leaseGrant);
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 422 });
+    }
+  });
+  await openPanel();
+  selectNote();
+  fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+  const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(input.readOnly).toBe(false));
+  fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "Intermediate IME text" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+  expect(writes).toHaveLength(0);
+  fireEvent.change(input, { target: { value: "Completed IME text" } });
+  fireEvent.compositionEnd(input);
+  fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.action.text).toBe("Completed IME text");
+});
+
+it("U3 review F16 mobile cancellation cannot submit a recovered interrupted composition", async () => {
+  const writes: Array<{ action: { text: string } }> = [];
+  vi.stubGlobal("innerWidth", 390);
+  fixture([note], (path, init) => {
+    if (path.endsWith("/leases")) {
+      const { action } = JSON.parse(String(init?.body));
+      return action === "acquire" ? Response.json(leaseGrant) : new Response(null, { status: 409 });
+    }
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 422 });
+    }
+  }, [], true);
+  await openPanel();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const selected = selectNote();
+  await act(async () => fireEvent.doubleClick(selected));
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  expect(input.readOnly).toBe(false);
+  fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "Interrupted composition" } });
+  for (const elapsed of [2_000, 4_000, 4_000]) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      sockets[0]!.frame({ type: "session.pong" });
+    });
+  }
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" }).readOnly).toBe(true);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry editing" })));
+  const resumed = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  expect(resumed.readOnly).toBe(false);
+  const dialog = screen.getByRole("dialog", { name: "Mobile sticky editor" });
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(0);
+  expect(resumed.value).toBe("Interrupted composition");
+  fireEvent.click(screen.getByRole("button", { name: "Done editing" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.action.text).toBe("Interrupted composition");
+});
+
+it("U3 review F7 keeps an exact text review eligible across unrelated object events", async () => {
+  const { writes, unrelatedChange } = await mergeConflictFixture();
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  const save = within(dialog).getByRole("button", { name: "Save merge" });
+  expect(save).toHaveProperty("disabled", false);
+  unrelatedChange();
+  await screen.findByRole("button", { name: "Select sticky Other note" });
+  expect(save).toHaveProperty("disabled", false);
+  expect(within(dialog).queryByRole("button", { name: "Review latest version" })).toBeNull();
+  // An actual target change remains a separate invalidation. Use the next
+  // ordered cursor (the shared fixture normally emits cursor 2).
+  act(() => sockets[0]!.frame({ type: "board.committed", event: {
+    contract: "teams-v1", boardId, eventCursor: "3", upserts: [{ ...note, text: "New peer text", version: "4",
+      fields: [position, size, { ...textHead, revision: "4", head: "00000000-0000-4000-8000-000000000084" }] }], deletions: [],
+    operationId: "00000000-0000-4000-8000-000000000085",
+  } }));
+  await screen.findByRole("button", { name: "Select sticky New peer text" });
+  expect(save).toHaveProperty("disabled", true);
+  expect(writes).toHaveLength(1);
+});
+
+it("U3 review F14 preserves an edited merge proposal when Apply mine is refused a lease", async () => {
+  const { writes, denyLease } = await mergeConflictFixture({ holdLease: true });
+  const merge = screen.getByRole("button", { name: "Merge versions" });
+  fireEvent.click(merge);
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Proposed merge" }),
+    { target: { value: "Separate custom proposal" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply mine" }));
+  await denyLease();
+  expect(writes).toHaveLength(1);
+  fireEvent.click(merge);
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value)
+    .toBe("Separate custom proposal");
+});
+
+it("U3 review F14 preserves the separate proposal through a racing Apply mine command refusal", async () => {
+  const { writes } = await mergeConflictFixture({ rejectMerge: true });
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  let dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Proposed merge" }),
+    { target: { value: "Separate custom proposal" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to compare" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply mine" }));
+  await screen.findByRole("button", { name: "Select sticky Intervening text" });
+  dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  expect(within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value)
+    .toBe("Separate custom proposal");
+  expect(within(dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  expect(writes).toHaveLength(2);
+});
+
+it.each([
+  ["Owners\nAlice\nCarol", "Your draft already matches the current board text."],
+  [" ", "Your draft is invalid. Edit a merge proposal or keep theirs."],
+] as const)("U3 review F15 explains unavailable Apply mine for %j", async (text, notice) => {
+  const { writes } = await mergeConflictFixture({ boardShell: true, newerBeforeRefusal: text });
+  expect(screen.getByRole("button", { name: "Apply mine" })).toHaveProperty("disabled", true);
+  expect(screen.getByText(notice)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Keep theirs" })).toHaveProperty("disabled", false);
+  expect(screen.getByRole("button", { name: "Merge versions" })).toHaveProperty("disabled", false);
+  expect(writes).toHaveLength(1);
+});
+
+it("U3 review F17 returns focus to the proposal after reviewing a newer head", async () => {
+  const { peerChange } = await mergeConflictFixture();
+  fireEvent.click(screen.getByRole("button", { name: "Merge versions" }));
+  const dialog = screen.getByRole("dialog", { name: "Merge versions" });
+  peerChange();
+  await screen.findByRole("button", { name: "Select sticky Intervening text" });
+  const review = within(dialog).getByRole("button", { name: "Review latest version" });
+  review.focus();
+  fireEvent.click(review);
+  expect(within(dialog).queryByRole("button", { name: "Review latest version" })).toBeNull();
+  expect(document.activeElement).toBe(within(dialog).getByRole("textbox", { name: "Proposed merge" }));
+});
+
+it.each(["move", "resize"] as const)("U3 review F6 explicitly cancels a staged %s across resnapshot", async kind => {
+  let hold = false, writes = 0;
+  let supply!: (response: Response) => void;
+  fixture([note], path => {
+    if (path.endsWith("/snapshot") && hold) return new Promise<Response>(resolve => { supply = resolve; });
+    if (path.endsWith("/commands")) { writes++; return new Response(null, { status: 409 }); }
+  }, [], true);
+  await openPanel();
+  const selected = selectNote();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  fireEvent.keyDown(selected, kind === "move" ? { key: "ArrowRight" } : { key: "ArrowUp", altKey: true });
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saving…");
+  hold = true;
+  await act(async () => sockets[0]!.frame({ type: "resync.required", reason: "gap", eventCursor: "5" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  await act(async () => supply(Response.json({ contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+    board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+    snapshotRevision: "5", eventCursor: "5", objects: [note], connectors: [], deleted: [] })));
+  expect(writes).toBe(0);
+  expect(screen.getByText("The staged change was cancelled while the board refreshed. Apply it again.")).toBeTruthy();
+});
+
+it("U3 review F18 announces an unknown save outcome separately from pending", async () => {
+  fixture([note], path => {
+    if (path.endsWith("/commands") || path.includes("/receipts/")) return new Response(null, { status: 503 });
+  }, [], true);
+  await openPanel();
+  const selected = selectNote();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  fireEvent.keyDown(selected, { key: "ArrowRight" });
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Saving…");
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(screen.getByRole("button", { name: "Retry move" })).toBeTruthy();
+  expect(document.querySelector(".teams-save-controls output")?.textContent).toBe("Save outcome unknown");
+});
+
+it("U3 review F8 an obsolete layout rejection cannot retire a newer valid cut", async () => {
+  fixture([note]);
+  await openPanel();
+  const layouts = await import("../../../src/web/text-layout-v1-entry.js");
+  const shape = await layouts.loadTextLayoutV1();
+  let rejectOld!: (error: Error) => void;
+  const oldProjection = new Promise<Awaited<ReturnType<typeof layouts.loadTextLayoutV1>>>((_, reject) => { rejectOld = reject; });
+  const load = vi.spyOn(layouts, "loadTextLayoutV1")
+    .mockImplementationOnce(() => oldProjection)
+    .mockResolvedValueOnce(shape);
+  const socket = sockets[0]!;
+  const text = { id: tabId, boardId, kind: "text", text: "AAAA", x: 0, y: 0,
+    width: 100, height: 24, version: "1", fields: [], canonicalLines: [[0, 4]] };
+  try {
+    act(() => socket.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "1", upserts: [text], deletions: [],
+      operationId: "00000000-0000-4000-8000-000000000086",
+    } }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    act(() => socket.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "2", upserts: [{ ...text, text: "BBBB", version: "2" }], deletions: [],
+      operationId: "00000000-0000-4000-8000-000000000087",
+    } }));
+    const target = await screen.findByRole("button", { name: "Select text object" });
+    expect(within(target).getByText("BBBB")).toBeTruthy();
+    await act(async () => rejectOld(new Error("old layout unavailable")));
+    expect(screen.getByRole("heading", { name: "Canonical board" })).toBeTruthy();
+    expect(within(target).getByText("BBBB")).toBeTruthy();
+    expect(socket.close).not.toHaveBeenCalled();
+  } finally {
+    load.mockRestore();
+  }
+});
+
+it.each(["lease-released", "receipt-arrived"] as const)(
+  "U3 review F21 retains the original receipt binding until a peer-held retry can settle (%s)", async resolution => {
+    const writes: Array<Record<string, unknown>> = [];
+    const leases: Array<Record<string, unknown>> = [];
+    let finishOriginal!: (response: Response) => void;
+    let resolved = false, committed = false;
+    const replacementLease = { ...lease, connectionId: "review-replacement", token: "review-new-lease" };
+    const commandHead = "00000000-0000-4000-8000-000000000088";
+    const outcome = () => ({ status: "committed", operationId: writes[0]!.operationId,
+      affectedIds: [objectId], eventCursor: "1", historyActionId: commandHead });
+    fixture([note], (path, init) => {
+      if (path.endsWith("/snapshot") && committed) return Response.json({
+        contract: "teams-v1", textLayoutVersion: "TextLayoutV1",
+        board: { boardId, teamId, title: "Canonical board", lifecycle: "live", lifecycleRevision: "4" },
+        snapshotRevision: "1", eventCursor: "1", objects: [{ ...note, text: "Original pending edit", version: "3",
+          fields: [position, size, { ...textHead, revision: "3", head: commandHead }] }], connectors: [], deleted: [],
+      });
+      if (path.endsWith("/leases")) {
+        const body = JSON.parse(String(init?.body));
+        leases.push(body);
+        if (body.action === "release") return new Response(null, { status: 204 });
+        if (body.tabProof === "command-fixture") return Response.json(leaseGrant);
+        if (!resolved) return Response.json({ code: "lease_conflict", ownerDisplayName: "Peer" }, { status: 409 });
+        return Response.json({ ...leaseGrant, proof: replacementLease });
+      }
+      if (path.endsWith("/commands")) {
+        writes.push(JSON.parse(String(init?.body)));
+        if (writes.length === 1) return new Promise<Response>(resolve => { finishOriginal = resolve; });
+        committed = true;
+        return Response.json(outcome());
+      }
+      if (path.includes("/receipts/")) {
+        if (resolved && resolution === "receipt-arrived") {
+          committed = true;
+          return Response.json({ state: "committed", receiptKind: "object-command",
+            operationId: writes[0]!.operationId, outcome: outcome() });
+        }
+        return Response.json({ state: "not-recorded", operationId: writes[0]!.operationId });
+      }
+    });
+    await openPanel();
+    selectNote();
+    fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+    const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+    await waitFor(() => expect(input.readOnly).toBe(false));
+    fireEvent.change(input, { target: { value: "Original pending edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const original = structuredClone(writes[0]);
+    act(() => sockets[0]!.onclose?.({ code: 1013 }));
+    await act(async () => finishOriginal(new Response(null, { status: 503 })));
+    fireEvent.click(screen.getByRole("button", { name: "Retry Teams view" }));
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    act(() => { sockets[1]!.onopen?.(); sockets[1]!.frame({
+      ...ready, connectionId: "review-replacement", commandProof: "review-replacement-proof",
+    }); });
+    await screen.findByRole("heading", { name: "Canonical board" });
+    fireEvent.click(screen.getByRole("button", { name: "Retry edit" }));
+    await screen.findByText("Peer is editing this object.");
+    expect(writes).toEqual([original]);
+    expect(leases).toHaveLength(2);
+    resolved = true;
+    fireEvent.click(screen.getByRole("button", { name: "Retry edit" }));
+    await screen.findByText("Edit committed");
+    await screen.findByRole("button", { name: "Select sticky Original pending edit" });
+    if (resolution === "lease-released") {
+      expect(writes).toEqual([original, { ...original, tabProof: "review-replacement-proof", leases: [replacementLease] }]);
+      expect(leases.filter(row => row.action === "acquire")).toHaveLength(3);
+    } else {
+      expect(writes).toEqual([original]);
+      expect(leases).toHaveLength(2);
+    }
+  },
+);
+
+async function interruptedAlternative(rejectMerge = false) {
+  const control = await mergeConflictFixture({ holdLease: true, rejectMerge });
+  const editor = conflictEditor();
+  fireEvent.click(connectedQueries(editor).getByRole("button", { name: "Merge versions" }));
+  const dialog = connectedQueries(editor).getByRole("dialog", { name: "Merge versions" });
+  fireEvent.change(connectedQueries(dialog).getByRole("textbox", { name: "Proposed merge" }), { target: { value: "Custom proposal" } });
+  fireEvent.click(connectedQueries(dialog).getByRole("button", { name: "Back to compare" }));
+  fireEvent.click(connectedQueries(editor).getByRole("button", { name: "Apply mine" }));
+  await waitFor(() => expect(control.leases.filter(l => l.action === "acquire")).toHaveLength(2));
+  act(() => sockets[0]!.onclose?.({ code: 1013 }));
+  await control.denyLease();
+  fireEvent.click(screen.getByRole("button", { name: "Retry Teams view" }));
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => { sockets[1]!.onopen?.(); sockets[1]!.frame({ ...ready,
+    connectionId: "review-r1-replacement", commandProof: "review-r1-proof", eventCursor: "1",
+  }); });
+  await screen.findByRole("button", { name: "Select sticky " + control.theirs });
+  const resumedEditor = conflictEditor();
+  fireEvent.click(connectedQueries(resumedEditor).getByRole("button", { name: "Merge versions" }));
+  const resumedDialog = connectedQueries(resumedEditor).getByRole("dialog", { name: "Merge versions" });
+  return { ...control, dialog: resumedDialog };
+}
+
+it("U3 follow-up R1 retains a separate proposal across interrupted alternative acquisition", async () => {
+  const control = await interruptedAlternative();
+  expect(connectedQueries(control.dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value).toBe("Custom proposal");
+  expect(connectedQueries(control.dialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+  expect(control.writes).toHaveLength(1);
+});
+
+it("U3 follow-up R2 retains the latest explicitly submitted proposal on a second refusal", async () => {
+  const control = await interruptedAlternative(true);
+  fireEvent.change(connectedQueries(control.dialog).getByRole("textbox", { name: "Proposed merge" }), { target: { value: "New custom proposal" } });
+  fireEvent.click(connectedQueries(control.dialog).getByRole("button", { name: "Review latest version" }));
+  fireEvent.click(connectedQueries(control.dialog).getByRole("button", { name: "Save merge" }));
+  await control.confirmLease("review-r1-replacement");
+  await screen.findByRole("button", { name: "Select sticky Intervening text" });
+  expect(control.writes).toHaveLength(2);
+  expect(control.writes[1]!.action).toMatchObject({ kind: "replace-text", text: "New custom proposal" });
+  const refusedDialog = screen.getByRole("dialog", { name: "Merge versions" });
+  expect(connectedQueries(refusedDialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Proposed merge" }).value).toBe("New custom proposal");
+  expect(connectedQueries(refusedDialog).getByRole("button", { name: "Save merge" })).toHaveProperty("disabled", true);
+});
+
+it.each(["obsolete", "current"] as const)("U3 follow-up R3 fences %s snapshot body failures", async mode => {
+  let writes = 0;
+  let rejectBody!: (error: Error) => void;
+  let operationId = "";
+  fixture([note], (path, init) => {
+    if (path.endsWith("/commands")) {
+      writes++;
+      operationId = JSON.parse(String(init?.body)).operationId;
+      return Response.json({ status: "committed", operationId, eventCursor: "1",
+        affectedIds: [objectId], historyActionId: head });
+    }
+    if (path.endsWith("/snapshot") && writes) {
+      const response = new Response(null, { status: 200 });
+      vi.spyOn(response, "json").mockImplementation(() => new Promise((_, reject) => { rejectBody = reject; }));
+      return response;
+    }
+  });
+  await openPanel();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const selected = selectNote();
+  await act(async () => fireEvent.keyDown(selected, { key: "ArrowRight" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(writes).toBe(1);
+  expect(rejectBody).toBeTypeOf("function");
+  if (mode === "obsolete") {
+    await act(async () => sockets[0]!.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "1", upserts: [{ ...note, x: 10, version: "3",
+        fields: [{ ...position, revision: "3" }, size, textHead] }], deletions: [], operationId,
+    } }));
+    expect(screen.getByText("Move committed")).toBeTruthy();
+  }
+  await act(async () => rejectBody(new DOMException("body aborted", "TimeoutError")));
+  if (mode === "obsolete") {
+    expect(screen.getByRole("heading", { name: "Canonical board" })).toBeTruthy();
+    expect(sockets[0]!.close).not.toHaveBeenCalled();
+  } else {
+    expect(screen.getByRole("button", { name: "Retry Teams view" })).toBeTruthy();
+    expect(sockets[0]!.close).toHaveBeenCalled();
+  }
+  expect(writes).toBe(1);
+});
+
+it.each(["interrupted", "invalid"] as const)("U3 follow-up R4 explains a blocked %s non-shell save", async mode => {
+  let writes = 0;
+  fixture([note], (path) => {
+    if (path.endsWith("/leases")) return Response.json(leaseGrant);
+    if (path.endsWith("/commands")) { writes++; return new Response(null, { status: 422 }); }
+  });
+  await openPanel();
+  selectNote();
+  fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+  const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Text draft" });
+  await waitFor(() => expect(input.readOnly).toBe(false));
+  if (mode === "interrupted") {
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "Intermediate text" } });
+    await act(async () => sockets[0]!.frame({ type: "resync.required", reason: "gap", eventCursor: "0" }));
+    await screen.findByRole("heading", { name: "Canonical board" });
+  } else fireEvent.change(input, { target: { value: " " } });
+  fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+  expect(writes).toBe(0);
+  expect(screen.getByText(mode === "interrupted" ? "Composition was interrupted. Edit the draft before saving." : "Text is invalid. Edit or discard this draft.")).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox", { name: "Text draft" }), { target: { value: "Deliberate valid text" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save text" }));
+  expect(writes).toBe(1);
+});
+
+it("U3 follow-up R5 preserves an unsent creation without replay on reconnect", async () => {
+  const writes: Array<{ action: { text: string } }> = [];
+  fixture([], (path, init) => {
+    if (path.endsWith("/commands")) {
+      writes.push(JSON.parse(String(init?.body))); return new Response(null, { status: 422 });
+    }
+  }, [], true);
+  await openPanel();
+  fireEvent.click(screen.getByRole("button", { name: "Sticky" }));
+  fireEvent.click(screen.getByTestId("canvas"), { clientX: 299, clientY: 199 });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  fireEvent.change(screen.getByRole("textbox", { name: "Sticky text" }), { target: { value: "Private creation" } });
+  await act(async () => sockets[0]!.onclose?.({ code: 1013 }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(0);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reconnect board" })));
+  await act(async () => { sockets[1]!.onopen?.(); sockets[1]!.frame({ ...ready, connectionId: "new-creation-connection", commandProof: "new-proof" }); });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Sticky text" });
+  expect(draft.value).toBe("Private creation");
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+  expect(writes).toHaveLength(0);
+  fireEvent.keyDown(draft, { key: "Escape" });
+  await act(async () => {});
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.action.text).toBe("Private creation");
+});
+
+it("U3 follow-up R3 fences a superseded snapshot layout rejection", async () => {
+  let writes = 0, operationId = "";
+  const moved = { ...note, x: 10, version: "3", fields: [{ ...position, revision: "3" }, size, textHead] };
+  const newText = { id: tabId, boardId, kind: "text", text: "AAAA", x: 0, y: 0,
+    width: 100, height: 24, version: "1", fields: [], canonicalLines: [[0, 4]] };
+  fixture([note], (path, init) => {
+    if (path.endsWith("/commands")) {
+      writes++;
+      operationId = JSON.parse(String(init?.body)).operationId;
+      return Response.json({ status: "committed", operationId, eventCursor: "1",
+        affectedIds: [objectId], historyActionId: head });
+    }
+    if (path.endsWith("/snapshot") && writes) return Response.json({
+      contract: "teams-v1", textLayoutVersion: "TextLayoutV1", board: { boardId, teamId, title: "Canonical board",
+        lifecycle: "live", lifecycleRevision: "4" }, snapshotRevision: "1", eventCursor: "1",
+      objects: [moved, newText], connectors: [], deleted: [],
+    });
+  });
+  await openPanel();
+  const layouts = await import("../../../src/web/text-layout-v1-entry.js");
+  let rejectLayout!: (error: Error) => void;
+  const load = vi.spyOn(layouts, "loadTextLayoutV1").mockImplementationOnce(() =>
+    new Promise((_, reject) => { rejectLayout = reject; }));
+  try {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const selected = selectNote();
+    await act(async () => fireEvent.keyDown(selected, { key: "ArrowRight" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(writes).toBe(1);
+    // The fake debounce clock does not settle the real dynamic module import.
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(rejectLayout).toBeTypeOf("function");
+    await act(async () => sockets[0]!.frame({ type: "board.committed", event: {
+      contract: "teams-v1", boardId, eventCursor: "1", upserts: [moved], deletions: [], operationId,
+    } }));
+    expect(screen.getByText("Move committed")).toBeTruthy();
+    await act(async () => rejectLayout(new Error("obsolete snapshot layout")));
+    expect(screen.getByRole("heading", { name: "Canonical board" })).toBeTruthy();
+    expect(sockets[0]!.close).not.toHaveBeenCalled();
+    expect(writes).toBe(1);
+  } finally { load.mockRestore(); }
+});
+
+it("connected role queries enforce document-wide uniqueness", () => {
+  const local = document.createElement("section");
+  local.innerHTML = '<button>Commit draft</button><div role="alert">Draft retained</div>';
+  document.body.append(local);
+  const queries = connectedQueries(local);
+  expect(queries.getByRole("button", { name: "Commit draft" })).toBe(local.firstElementChild);
+  expect(queries.getByRole("alert")).toBe(local.lastElementChild);
+  const outside = document.createElement("section");
+  outside.innerHTML = local.innerHTML;
+  document.body.append(outside);
+  expect(() => queries.getByRole("button", { name: "Commit draft" })).toThrow(/multiple elements/i);
+  expect(() => queries.getByRole("alert")).toThrow(/multiple elements/i);
+  outside.remove();
+  local.remove();
+
+  const board = document.createElement("section");
+  board.innerHTML = '<div role="toolbar" aria-label="Board editing"><button>Edit text</button></div>';
+  const editor = document.createElement("section");
+  editor.innerHTML = '<div role="region" aria-label="Teams text editor"><button>Save text</button></div>';
+  document.body.append(board, editor);
+  const edit = board.querySelector("button")!;
+  const save = editor.querySelector("button")!;
+  expect(conflictEditTextButton(board)).toBe(edit);
+  expect(conflictSaveTextButton()).toBe(save);
+  const duplicates = document.createElement("section");
+  duplicates.innerHTML = '<button>Edit text</button><button>Save text</button>';
+  document.body.append(duplicates);
+  // Both shared owning actions must reject the same accessible name anywhere
+  // in the document. Soft assertions still fail the test and exercise both.
+  expect.soft(() => conflictEditTextButton(board)).toThrow(/multiple elements/i);
+  expect.soft(() => conflictSaveTextButton()).toThrow(/multiple elements/i);
+  edit.remove();
+  save.remove();
+  expect(() => conflictEditTextButton(board)).toThrow();
+  expect(() => conflictSaveTextButton()).toThrow();
+  duplicates.remove();
+  board.remove();
+  editor.remove();
 });

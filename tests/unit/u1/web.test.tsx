@@ -291,6 +291,44 @@ test("browser state completes bootstrap, login, save, remote update, and conflic
   );
 });
 
+function connectedQueries(container: HTMLElement) {
+  expect(container.isConnected).toBe(true);
+  return {
+    getByRole<T extends HTMLElement = HTMLElement>(...args: Parameters<typeof screen.getByRole>): T {
+      // The original assertion requires a unique accessible match across the
+      // document, even when the control is expected inside this editor.
+      const match = screen.getByRole<T>(...args);
+      expect(container.contains(match)).toBe(true);
+      return match;
+    },
+  };
+}
+
+// One document-wide role/name scan for a synchronous, unchanged DOM cut.
+// Keep Testing Library's own accessible-name and visibility computation, and
+// enforce the same unique match for every original name.
+function namedButtons<const T extends readonly (string | RegExp)[]>(names: T): { [K in keyof T]: HTMLElement } {
+  const matches = names.map(() => new Set<Element>());
+  const visible = screen.getAllByRole("button", {
+    name: (accessibleName, element) => {
+      if (!element) return false;
+      let matched = false;
+      names.forEach((name, index) => {
+        if (typeof name === "string" ? accessibleName === name : name.test(accessibleName)) {
+          matches[index]!.add(element);
+          matched = true;
+        }
+      });
+      return matched;
+    },
+  });
+  return matches.map((candidates, index) => {
+    const buttons = visible.filter((button) => candidates.has(button));
+    expect(buttons, "unique accessible button for " + String(names[index])).toHaveLength(1);
+    return buttons[0]!;
+  }) as { [K in keyof T]: HTMLElement };
+}
+
 test("board exposes spatial tools, one-shot sticky placement, and zoom controls", async () => {
   document.body.innerHTML = '<div id="root"></div>';
   vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -339,19 +377,20 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
     }),
   );
   await app.mount();
-  expect(
-    await screen.findByRole("toolbar", { name: "Board tools" }),
-  ).toBeTruthy();
+  const palette = await screen.findByRole("toolbar", { name: "Board tools" });
+  expect(palette).toBeTruthy();
   expect(screen.queryByRole("toolbar", { name: "Board editing" })).toBeNull();
-  expect(screen.getByRole("button", { name: /Select/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Hand/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Sticky/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Zoom in" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Fit to content" })).toBeTruthy();
+  const [select, hand, sticky, zoomIn, fit] = namedButtons(
+    [/Select/, /Hand/, /Sticky/, "Zoom in", "Fit to content"] as const,
+  );
+  expect(select).toBeTruthy();
+  expect(hand).toBeTruthy();
+  expect(sticky).toBeTruthy();
+  expect(zoomIn).toBeTruthy();
+  expect(fit).toBeTruthy();
   const boardTitle = screen.getByRole("heading", { name: "Team board" });
   expect(boardTitle.classList.contains("board-title-pill")).toBe(true);
   expect(boardTitle.querySelector(".board-title-marker")).toBeTruthy();
-  const palette = screen.getByRole("toolbar", { name: "Board tools" });
   expect(palette.classList.contains("floating-palette")).toBe(true);
   expect(palette.querySelectorAll("svg.tool-icon")).toHaveLength(3);
   expect(screen.getByText("Select", { exact: true }).className).toContain(
@@ -376,7 +415,7 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
         button.querySelector("svg"),
     ),
   ).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: /Sticky/ }));
+  fireEvent.click(sticky);
   const canvas = screen.getByTestId("canvas");
   vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
     x: 0,
@@ -435,9 +474,10 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   fireEvent.click(screen.getByRole("menuitem", { name: "Move note" }));
   fireEvent.keyDown(move, { key: "ArrowRight" });
   fireEvent.keyDown(move, { key: "ArrowDown", shiftKey: true });
-  fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
-  fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
-  fireEvent.click(screen.getByRole("button", { name: "Fit to content" }));
+  const zoomControls = screen.getByRole("group", { name: "Canvas navigation" });
+  fireEvent.click(connectedQueries(zoomControls).getByRole("button", { name: "Zoom in" }));
+  fireEvent.click(connectedQueries(zoomControls).getByRole("button", { name: "Zoom out" }));
+  fireEvent.click(connectedQueries(zoomControls).getByRole("button", { name: "Fit to content" }));
   fireEvent.wheel(screen.getByTestId("canvas"), {
     deltaX: 8,
     deltaY: 12,
@@ -578,15 +618,47 @@ test("board exposes spatial tools, one-shot sticky placement, and zoom controls"
   )!;
   fireEvent.change(committedEditor, { target: { value: "preserve me" } });
   fireEvent.blur(committedEditor);
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Reconcile" })).toBeTruthy(),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Reconcile" }));
+  const reconcile = await waitFor(() => {
+    const button = screen.getByRole("button", { name: "Reconcile" });
+    expect(button).toBeTruthy();
+    return button;
+  });
+  fireEvent.click(reconcile);
   fireEvent.click(screen.getByRole("button", { name: "Retry local draft" }));
 });
 
+// Testing Library can ask JSDOM for a fresh declaration for the same element
+// several times during one role query. Reuse the real computed style only
+// within that synchronous read: no event, React update, or await shares it.
+function withRoleStyleSnapshot<T>(read: () => T): T {
+  const original = window.getComputedStyle;
+  const styles = new WeakMap<Element, CSSStyleDeclaration>();
+  window.getComputedStyle = (element, pseudo) => {
+    if (pseudo) return original.call(window, element, pseudo);
+    const cached = styles.get(element);
+    if (cached) return cached;
+    const style = original.call(window, element);
+    styles.set(element, style);
+    return style;
+  };
+  try {
+    return read();
+  } finally {
+    window.getComputedStyle = original;
+  }
+}
+
 test.each(["retry", "reconnect", "discard", "discard-conflict"] as const)("mobile sticky editing preserves the submitted edit on reconnect (%s)", async (scenario) => {
   const phase = mobileProbe.begin(scenario);
+  const getByRole = (...args: Parameters<typeof screen.getByRole>) =>
+    withRoleStyleSnapshot(() => screen.getByRole(...args));
+  const queryByRole = (...args: Parameters<typeof screen.queryByRole>) =>
+    withRoleStyleSnapshot(() => screen.queryByRole(...args));
+  const inDialog = (dialog: HTMLElement) => ({
+    getByRole<T extends HTMLElement = HTMLElement>(...args: Parameters<typeof screen.getByRole>): T {
+      return withRoleStyleSnapshot(() => connectedQueries(dialog).getByRole<T>(...args));
+    },
+  });
 
   const reconnect = scenario === "reconnect";
   document.body.innerHTML = '<div id="root"></div>';
@@ -689,18 +761,20 @@ await act(async () => {
     await app.mount();
   });
 phase.mark("s0.exit");
-  const note = screen.getByRole("textbox", { name: /Sticky note committed/ });
+  const note = getByRole("textbox", { name: /Sticky note committed/ });
   phase.mark("s1.enter");
 fireEvent.keyDown(note, { key: "F10", shiftKey: true });
 phase.mark("s1.exit");
   phase.mark("s2.enter");
-fireEvent.click(screen.getByRole("menuitem", { name: "Edit note" }));
+fireEvent.click(getByRole("menuitem", { name: "Edit note" }));
 phase.mark("s2.exit");
   phase.mark("s3.enter");
-const editor = await screen.findByRole("textbox", {
+const editor = getByRole("textbox", {
     name: "Edit sticky note",
   });
 phase.mark("s3.exit");
+  const firstDialog = getByRole("dialog", { name: "Mobile sticky editor" });
+  expect(firstDialog.contains(editor)).toBe(true);
   expect(
     document.documentElement.style.getPropertyValue("--visual-viewport-top"),
   ).toBe("80px");
@@ -708,11 +782,10 @@ phase.mark("s3.exit");
     document.documentElement.style.getPropertyValue("--visual-viewport-width"),
   ).toBe("390px");
   expect(
-    screen
-      .getByRole("toolbar", { name: "Board tools", hidden: true })
+    getByRole("toolbar", { name: "Board tools", hidden: true })
       .hasAttribute("inert"),
   ).toBe(true);
-  const commitButton = screen.getByRole("button", {
+  const commitButton = inDialog(firstDialog).getByRole("button", {
     name: "Commit mobile draft",
   });
   commitButton.focus();
@@ -724,51 +797,50 @@ phase.mark("s4.exit");
 fireEvent.change(editor, { target: { value: "do not send" } });
 phase.mark("s5.exit");
   phase.mark("s6.enter");
-fireEvent.click(screen.getByRole("button", { name: "Discard mobile draft" }));
+fireEvent.click(inDialog(firstDialog).getByRole("button", { name: "Discard mobile draft" }));
 phase.mark("s6.exit");
   expect(
     requests
       .filter(({ init }) => init?.method === "PATCH")
       .map(({ path }) => path),
   ).toEqual([]);
-  expect(
-    screen.getByRole("textbox", { name: /Sticky note committed/ }),
-  ).toBeTruthy();
+  const restoredNote = getByRole("textbox", { name: /Sticky note committed/ });
+  expect(restoredNote).toBeTruthy();
 
   phase.mark("s7.enter");
-fireEvent.keyDown(screen.getByRole("textbox", { name: /Sticky note committed/ }), { key: "F10", shiftKey: true });
+fireEvent.keyDown(restoredNote, { key: "F10", shiftKey: true });
 phase.mark("s7.exit");
   phase.mark("s8.enter");
-fireEvent.click(screen.getByRole("menuitem", { name: "Edit note" }));
+fireEvent.click(getByRole("menuitem", { name: "Edit note" }));
 phase.mark("s8.exit");
   phase.mark("s9.enter");
-fireEvent.change(
-    await screen.findByRole("textbox", { name: "Edit sticky note" }),
-    {
-      target: { value: scenario.startsWith("discard") ? "rejected text" : "" },
-    },
-  );
+const reopenedEditor = getByRole("textbox", { name: "Edit sticky note" });
+  const reopenedDialog = getByRole("dialog", { name: "Mobile sticky editor" });
+  expect(reopenedDialog.contains(reopenedEditor)).toBe(true);
+  fireEvent.change(reopenedEditor, {
+    target: { value: scenario.startsWith("discard") ? "rejected text" : "" },
+  });
 phase.mark("s9.exit");
-  const commit = screen.getByRole("button", { name: "Commit mobile draft" });
+  const commit = inDialog(reopenedDialog).getByRole("button", { name: "Commit mobile draft" });
   if (scenario.startsWith("discard")) {
     // The rejection mock resolves immediately. Flush the action before reading its UI.
     phase.mark("s10.enter");
 await act(async () => { fireEvent.click(commit); });
 phase.mark("s10.exit");
     const canonical = scenario === "discard-conflict" ? "server text" : "committed";
-    screen.getByRole("alert");
-    expect((screen.getByRole("textbox", {name: "Edit sticky note"}) as HTMLTextAreaElement).value).toBe("rejected text");
+    inDialog(reopenedDialog).getByRole("alert");
+    expect((inDialog(reopenedDialog).getByRole("textbox", {name: "Edit sticky note"}) as HTMLTextAreaElement).value).toBe("rejected text");
     phase.mark("s11.enter");
-fireEvent.click(screen.getByRole("button", {name: "Discard mobile draft"}));
+fireEvent.click(inDialog(reopenedDialog).getByRole("button", {name: "Discard mobile draft"}));
 phase.mark("s11.exit");
     const boardNote = document.querySelector<HTMLTextAreaElement>("textarea.spatial-sticky")!;
     expect(boardNote.value).toBe(canonical);
-    const move = screen.getByRole("textbox", { name: /^Sticky note/ });
+    const move = getByRole("textbox", { name: /^Sticky note/ });
     phase.mark("s12.enter");
 fireEvent.keyDown(move, { key: "F10", shiftKey: true });
 phase.mark("s12.exit");
     phase.mark("s13.enter");
-fireEvent.click(screen.getByRole("menuitem", { name: "Move note" }));
+fireEvent.click(getByRole("menuitem", { name: "Move note" }));
 phase.mark("s13.exit");
     phase.mark("s14.enter");
 fireEvent.keyDown(move, { key: "ArrowRight" });
@@ -782,23 +854,21 @@ phase.mark("s15.exit");
     phase.mark("return");
 return;
   }
+  // The mocked replies settle inside act; do not poll before React commits them.
   phase.mark("s16.enter");
-fireEvent.click(commit);
+await act(async () => { fireEvent.click(commit); });
 phase.mark("s16.exit");
   phase.mark("s17.enter");
-expect((await screen.findByRole("alert")).textContent).toContain(
+expect(getByRole("alert").textContent).toContain(
     "invalid_text",
   );
 phase.mark("s17.exit");
-  expect(
-    (
-      screen.getByRole("textbox", {
-        name: "Edit sticky note",
-      }) as HTMLTextAreaElement
-    ).value,
-  ).toBe("");
+  const rejectedEditor = inDialog(reopenedDialog).getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Edit sticky note",
+  });
+  expect(rejectedEditor.value).toBe("");
   phase.mark("s18.enter");
-fireEvent.change(screen.getByRole("textbox", { name: "Edit sticky note" }), {
+fireEvent.change(rejectedEditor, {
     target: { value: "mobile draft" },
   });
 phase.mark("s18.exit");
@@ -808,71 +878,68 @@ phase.mark("s18.exit");
     ...(reconnect ? [] : ["version_conflict"]),
   ]) {
     phase.mark("s19.enter");
-fireEvent.click(
-      screen.getByRole("button", { name: "Commit mobile draft" }),
-    );
+await act(async () => {
+      fireEvent.click(
+        inDialog(reopenedDialog).getByRole("button", { name: "Commit mobile draft" }),
+      );
+    });
 phase.mark("s19.exit");
     phase.mark("s20.enter");
-await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain(expectedError),
-    );
+expect(inDialog(reopenedDialog).getByRole("alert").textContent).toContain(expectedError);
 phase.mark("s20.exit");
     expect(
       (
-        screen.getByRole("textbox", {
+        inDialog(reopenedDialog).getByRole("textbox", {
           name: "Edit sticky note",
         }) as HTMLTextAreaElement
       ).value,
     ).toBe("mobile draft");
   }
   if (reconnect) {
-    expect((screen.getByRole("button", { name: "Discard mobile draft" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((inDialog(reopenedDialog).getByRole("button", { name: "Discard mobile draft" }) as HTMLButtonElement).disabled).toBe(true);
     phase.mark("s21.enter");
 await act(async () => window.dispatchEvent(new Event("online")));
 phase.mark("s21.exit");
     const saves = () => requests.filter(({ init }) => init?.method === "PATCH");
     phase.mark("s22.enter");
-await waitFor(() => expect(saves()).toHaveLength(4));
+expect(saves()).toHaveLength(4);
 phase.mark("s22.exit");
     phase.mark("s23.enter");
-fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
+const reconnectedDialog = getByRole("dialog", { name: "Mobile sticky editor" });
+    const replayCommit = inDialog(reconnectedDialog).getByRole("button", { name: "Commit mobile draft" });
 phase.mark("s23.exit");
     phase.mark("s24.enter");
-await act(async () => { await Promise.resolve(); });
+await act(async () => { fireEvent.click(replayCommit); });
 phase.mark("s24.exit");
     expect(saves()).toHaveLength(4);
     phase.mark("s25.enter");
 await act(async () => finishReplay());
 phase.mark("s25.exit");
     phase.mark("s26.enter");
-await waitFor(() => expect(screen.queryByRole("textbox", {name: "Edit sticky note"})).toBeNull());
+expect(queryByRole("textbox", {name: "Edit sticky note"})).toBeNull();
 phase.mark("s26.exit");
     expect(saves()).toHaveLength(4);
     expect(saves()[2]!.init?.body).toBe(saves()[3]!.init?.body);
-    expect((screen.getByRole("textbox", { name: /Sticky note mobile draft/, hidden: true }) as HTMLTextAreaElement).value).toBe("mobile draft");
+    expect((getByRole("textbox", { name: /Sticky note mobile draft/, hidden: true }) as HTMLTextAreaElement).value).toBe("mobile draft");
     phase.mark("return");
 return;
   }
   phase.mark("s27.enter");
-fireEvent.click(screen.getByRole("button", { name: "Commit mobile draft" }));
+await act(async () => {
+  fireEvent.click(inDialog(reopenedDialog).getByRole("button", { name: "Commit mobile draft" }));
+});
 phase.mark("s27.exit");
   phase.mark("s28.enter");
-await waitFor(() =>
-    expect(
-      screen.queryByRole("textbox", { name: "Edit sticky note" }),
-    ).toBeNull(),
-  );
+expect(queryByRole("textbox", { name: "Edit sticky note" })).toBeNull();
 phase.mark("s28.exit");
   phase.mark("s29.enter");
-await waitFor(() =>
-    expect(
-      requests.filter(
-        ({ init }) =>
-          init?.method === "PATCH" &&
-          JSON.parse(String(init.body)).text === "mobile draft",
-      ),
-    ).toHaveLength(4),
-  );
+expect(
+    requests.filter(
+      ({ init }) =>
+        init?.method === "PATCH" &&
+        JSON.parse(String(init.body)).text === "mobile draft",
+    ),
+  ).toHaveLength(4);
 phase.mark("s29.exit");
 
 phase.mark("complete");
@@ -1700,4 +1767,28 @@ test.each(["current", "denied", "malformed"] as const)("ordered legacy entry fen
     else expect(close).toHaveBeenCalledOnce();
   }
   expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+});
+
+test("connected role queries enforce document-wide uniqueness", () => {
+  const local = document.createElement("section");
+  local.innerHTML = '<button>Commit draft</button><div role="alert">Draft retained</div>';
+  document.body.append(local);
+  const queries = connectedQueries(local);
+  expect(queries.getByRole("button", { name: "Commit draft" })).toBe(local.firstElementChild);
+  expect(queries.getByRole("alert")).toBe(local.lastElementChild);
+  const outside = document.createElement("section");
+  outside.innerHTML = local.innerHTML;
+  document.body.append(outside);
+  expect(() => queries.getByRole("button", { name: "Commit draft" })).toThrow(/multiple elements/i);
+  expect(() => queries.getByRole("alert")).toThrow(/multiple elements/i);
+  const readCommit = () => withRoleStyleSnapshot(() => queries.getByRole("button", { name: "Commit draft" }));
+  const computeStyle = window.getComputedStyle;
+  expect(readCommit).toThrow(/multiple elements/i);
+  expect(window.getComputedStyle).toBe(computeStyle);
+  outside.style.display = "none";
+  expect(readCommit()).toBe(local.firstElementChild);
+  outside.style.display = "";
+  expect(readCommit).toThrow(/multiple elements/i);
+  outside.remove();
+  local.remove();
 });
