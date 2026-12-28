@@ -33,9 +33,12 @@ vi.mock("pg", () => ({
       this.role = options.user;
     }
     end = vi.fn();
+    on = vi.fn();
   },
 }));
 vi.mock("node:fs/promises", () => ({ readFile: async () => "a".repeat(64) }));
+// Real schema admission and role grants are exercised separately against PostgreSQL.
+vi.mock("../src/server/installed-schema.js", () => ({ assertInstalledUnit4Schema: async () => {} }));
 // The authority-recovery tests start after the protected record has loaded.
 // Its filesystem and metadata checks have a separate suite.
 vi.mock("../src/server/runtime-config.js", async (importOriginal) => {

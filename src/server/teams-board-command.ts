@@ -1146,7 +1146,7 @@ async function admitCommandTransaction(
   if (!await authority()) return denied;
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`commonfield:canvas-operation:${operationId}`]);
   const { rows: [board] } = await db.query<{ lifecycle_revision: string }>(
-    "SELECT lifecycle_revision FROM public.boards WHERE id=$1 AND team_id=$2 FOR UPDATE", [origin.boardId, origin.teamId],
+    "SELECT lifecycle_revision FROM public.boards WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL FOR UPDATE", [origin.boardId, origin.teamId],
   );
   if (!board || !await current()) return denied;
   const { rows: [prior] } = await db.query<{ actor_id: string; team_id: string; board_id: string; digest_version: number;
@@ -1241,6 +1241,7 @@ async function recordCommand(db: Db, origin: CommandOrigin, command: Command, ac
 
 export async function executeTeamsBoardCommand(
   db: Db, source: CommandOrigin, input: unknown, afterCommit?: (upserts: readonly unknown[], deletions: readonly Deletion[]) => void,
+  beforeCommit?: () => void,
 ): Promise<Result> {
   const parsed = teamsCommand.safeParse(input);
   if (!parsed.success) return conflict;
@@ -1272,6 +1273,7 @@ export async function executeTeamsBoardCommand(
     const outcome = await recordCommand(db, origin, command, actionId, digest, changed, { upserts, deletions });
     if (!await authority() || !await current() || !await leaseCurrent() ||
         !await renewTeamsOriginActivity(db, origin) || !origin.isOriginCurrent()) return denied;
+    beforeCommit?.();
     committing = true;
     await db.query("COMMIT");
     if (!origin.isOriginCurrent()) return denied;

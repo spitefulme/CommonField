@@ -54,7 +54,7 @@ export class GenerationDeliveryRegistry {
     deliver: Delivery,
     boardId: string,
   ): GenerationSubscription {
-    const scope = validBoardId(boardId) ? boardId : null;
+    const scope = validBoardId(boardId) ? boardId.toLowerCase() : null;
     const subscription = {
       generation,
       boardId: scope,
@@ -88,6 +88,7 @@ export class GenerationDeliveryRegistry {
     message: string,
     acknowledge: () => void,
     boardId: string,
+    admitted?: ReadonlySet<GenerationSubscription>,
   ): boolean {
     if (
       typeof generation !== "bigint" ||
@@ -95,14 +96,15 @@ export class GenerationDeliveryRegistry {
       this.generation !== generation
     )
       return false;
+    const scope = boardId.toLowerCase();
     acknowledge();
-    for (const subscription of this.subscriptions.values()) {
+    for (const [handle, subscription] of this.subscriptions) {
       // ACK and send callbacks may synchronously lose or replace authority.
       if (this.generation !== generation) break;
       if (
         subscription.active &&
         subscription.generation === generation &&
-        subscription.boardId === boardId
+        subscription.boardId === scope && (!admitted || admitted.has(handle))
       )
         subscription.deliver(message);
     }

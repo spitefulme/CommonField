@@ -64,7 +64,7 @@ export async function checkTeamsOrigin(client: Connection, origin: TeamsBoardOri
   const membership = await client.query<{ lifecycle_revision: string }>(
         `SELECT b.lifecycle_revision FROM public.memberships m
          JOIN public.boards b ON b.team_id=m.team_id
-         WHERE b.id=$1 AND b.team_id=$2 AND m.user_id=$3 AND m.status='active'
+         WHERE b.id=$1 AND b.team_id=$2 AND m.user_id=$3 AND m.status='active' AND b.deleted_at IS NULL
          FOR SHARE OF m`, [boardId, teamId, actorId],
   );
   if (membership.rowCount !== 1) return { denied: "membership_revoked" };

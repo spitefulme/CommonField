@@ -1,5 +1,7 @@
 import { expireInvitations } from "../access-control/delivery-recovery.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { assertInstalledUnit4Schema } from "./installed-schema.js";
+import { createSocketSessionWatch } from "./socket-session-watch.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import cookie from "@fastify/cookie";
@@ -12,6 +14,7 @@ import type WebSocket from "ws";
 import type { RawData } from "ws";
 import { lockWriterGeneration, type TeamsBoardOrigin, type TeamsOriginDenial } from "./teams-position-authority.js";
 import { notifyAuthorizedBoardCut, readAuthorizedTeamsReceipt, readAuthorizedTeamsSnapshot, readRecentDeletionMarkers } from "./teams-board-state.js";
+import { boardTeam, executeLifecycle, lifecycleCommand, listBoards, lockBoardRole, readLifecycleOutcome } from "./board-lifecycle.js";
 import { canPersistOrderedStickyPosition, executeTeamsBoardCommand, teamsCommand } from "./teams-board-command.js";
 import { createdStickyFields, lockLegacyCanvasWrite, publishLegacyCanvasWrite } from "../collaboration/legacy-canvas-cut.js";
 import { reservedForLegacySticky } from "../collaboration/canvas-group-copies.js";
@@ -55,7 +58,9 @@ const BOOTSTRAP = z
       .transform(value => normalizeBootstrapTeamName(value)!),
   })
   .strict();
-const LOGIN = z.object({ email: z.email(), password: z.string() });
+const LOGIN = z.object({ email: z.string().max(320).trim().pipe(z.email()), password: z.string().max(256) });
+// A discarded random input was hashed with the normal account parameters.
+const dummyLoginHash = "$argon2id$v=19$m=65536,t=3,p=1$qSeori7T1YzJX4ItHREVag$nSzm0U3bmmWglrZxrSLIgVZIOHuiMbeto6ypNpyVm68";
 const legacyLeaseSchema = z.strictObject({
   tabProof: z.string().min(1).max(128),
   proof: z.strictObject({
@@ -63,13 +68,15 @@ const legacyLeaseSchema = z.strictObject({
     connectionId: z.string().min(1).max(128), writerEpoch: z.string().regex(/^[1-9]\d{0,18}$/),
   }),
 });
+const canonicalUuid = z.uuid().transform(id => id.toLowerCase());
 const MUTATION = z.object({
-  operationId: z.uuid(),
+  operationId: canonicalUuid,
   text: z.string(),
   expectedVersion: z.number().int().min(0),
 });
 const SPATIAL_MUTATION = MUTATION.extend({
-  stickyId: z.uuid().optional(),
+  stickyId: canonicalUuid.optional(),
+  legacySpatialTab: z.string().max(112).optional(),
   operationKind: z.enum(["create", "text", "position", "color"]).optional(),
   color: z
     .enum(["yellow", "pink", "blue", "green", "orange", "purple"])
@@ -221,6 +228,8 @@ function socketMessageText(data: RawData): string {
 export function createApp(
   pool: Pool,
   options: {
+    requireInstalledSchema?: boolean;
+    socketSessionPool?: Pick<Pool, "query">;
     bootstrapOperatorRecord?: BootstrapOperatorRecord;
     terminateSubscription?: (socket: ManagedSocket) => Promise<void>;
     isWriterReady?: () => boolean;
@@ -240,6 +249,9 @@ export function createApp(
     publicOrigin?: string;
     invitationEnvelopeKey?: string | Buffer;
     receiptDigestKey?: Buffer;
+    boardRetentionDays?: number;
+    loginAttemptKey?: Buffer;
+    loginLimits?: { identityLimit?: number; identitySeconds?: number; globalLimit?: number; globalSeconds?: number };
     deliveryTransport?: "local_capture" | "smtp";
     deliverInvitation?: (input: {
       messageId: string;
@@ -251,7 +263,23 @@ export function createApp(
   } = {},
 ) {
   const app = Fastify({ logger: false });
+  const sessionWatch = options.socketSessionPool && createSocketSessionWatch(options.socketSessionPool);
+  if (sessionWatch) app.addHook("onClose", async () => { sessionWatch.close(); });
+  if (options.requireInstalledSchema) app.addHook("onReady", async () => assertInstalledUnit4Schema(pool));
   const receiptDigestKey = options.receiptDigestKey?.length === 32 ? Buffer.from(options.receiptDigestKey) : undefined;
+  function spatialTabTag(session: Buffer, boardId: string, revision: string, nonce: string) {
+    return createHmac("sha256", receiptDigestKey!).update("legacy-spatial-tab/v1\0")
+      .update(JSON.stringify([session.toString("hex"), boardId, revision, nonce])).digest();
+  }
+  const boardRetentionDays = options.boardRetentionDays ?? 30;
+  if (!Number.isInteger(boardRetentionDays) || boardRetentionDays < 1 || boardRetentionDays > 30)
+    throw new Error("invalid_board_retention_days");
+  const loginKey = options.loginAttemptKey ? Buffer.from(options.loginAttemptKey) : randomBytes(32);
+  const loginLimits = { identityLimit: 5, identitySeconds: 900, globalLimit: 120, globalSeconds: 60, ...options.loginLimits };
+  if (loginKey.length !== 32 || [loginLimits.identityLimit, loginLimits.identitySeconds, loginLimits.globalLimit, loginLimits.globalSeconds]
+    .some((value, i) => !Number.isInteger(value) || value < 1 || value > [100, 86400, 1000, 3600][i]!))
+    throw new Error("invalid_login_attempt_policy");
+  let activePasswordChecks = 0;
   const generateSecret =
     options.generateSecret ?? (() => randomBytes(32).toString("base64url"));
   const secretRetryAttempts = options.secretRetryAttempts ?? 4;
@@ -312,9 +340,9 @@ export function createApp(
     x: z.number().min(-1_000_000).max(1_000_000),
     y: z.number().min(-1_000_000).max(1_000_000),
   }).nullable() });
-  const closeTeamsConnections = new Map<string, (reason: TeamsDeliveryFailure) => void>();
+  const closeTeamsConnections = new Map<string, (reason: TeamsDeliveryFailure | 'board_not_found') => void>();
   let leaseCleanups = 0;
-  const closeTeams = (match: (connection: TeamsConnection) => boolean, reason: TeamsDeliveryFailure) => {
+  const closeTeams = (match: (connection: TeamsConnection) => boolean, reason: TeamsDeliveryFailure | 'board_not_found') => {
     for (const [key, connection] of teamsConnections)
       if (match(connection)) closeTeamsConnections.get(key)?.(reason);
   };
@@ -331,6 +359,12 @@ export function createApp(
   }
 
   app.addHook("onRequest", async (request) => {
+    // PostgreSQL compares UUID values, but registry and delivery keys are strings.
+    const params = request.params as Record<string, unknown> | undefined;
+    if (params) for (const key of ["teamId", "boardId", "userId", "stickyId", "operationId"]) {
+      const id = canonicalUuid.safeParse(params[key]);
+      if (id.success) params[key] = id.data;
+    }
     if (request.url.startsWith("/api/") && request.url.split("?")[0] !== "/api/ready")
       httpPermits.set(request, capturePermit());
   });
@@ -873,41 +907,57 @@ export function createApp(
     }
   });
   app.post("/api/login", async (request, reply) => {
+    const deny = () => reply.code(401).send({ code: "authentication_denied" });
+    reply.header("Cache-Control", "no-store");
+    if (request.headers.origin !== undefined && !isRequestOriginAllowed(request.headers.origin, publicOrigin)) return deny();
     const parsed = LOGIN.safeParse(request.body);
-    if (!parsed.success)
-      return reply.code(401).send({ code: "authentication_denied" });
-    const result = await pool.query<{ id: string; password_hash: string }>(
-      "SELECT id,password_hash FROM users WHERE email=$1",
-      [normalizeEmail(parsed.data.email)],
-    );
-    if (
-      !result.rows[0] ||
-      !(await argon2.verify(result.rows[0].password_hash, parsed.data.password))
-    ) {
+    if (!parsed.success) return deny();
+    const email = normalizeEmail(parsed.data.email);
+    const bucket = createHmac("sha256", loginKey).update("login-identity/v1\0").update(email).digest();
+    const { rows: [admitted] } = await pool.query<{ admitted: boolean }>(
+      "SELECT public.reserve_login_attempt($1,$2,$3,$4,$5) AS admitted",
+      [bucket, loginLimits.identityLimit, loginLimits.identitySeconds, loginLimits.globalLimit, loginLimits.globalSeconds]);
+    if (!admitted?.admitted || activePasswordChecks >= 8) return deny();
+    activePasswordChecks++;
+    const identity = await (async () => {
+      try {
+        const { rows: [user] } = await pool.query<{ id: string; password_hash: string }>(
+          "SELECT id,password_hash FROM users WHERE email=$1", [email]);
+        return await argon2.verify(user?.password_hash ?? dummyLoginHash, parsed.data.password).catch(() => false) ? user : undefined;
+      } finally { activePasswordChecks--; }
+    })();
+    if (!identity) {
       options.logger?.event("authentication.outcome", { result: "denied" });
-      return reply.code(401).send({ code: "authentication_denied" });
+      return deny();
     }
     const client = await pool.connect();
     let session: string;
     let csrf: string;
-    let board: { rows: { id: string; team_id: string; role: string }[] };
+    let board: { rows: { id: string | null; team_id: string; role: string }[] };
     try {
       if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
+      // A password verified before replacement cannot mint a session after it.
+      const { rows: [current] } = await client.query<{ password_hash: string }>(
+        "SELECT id,password_hash FROM users WHERE id=$1 FOR SHARE", [identity.id]);
+      if (current?.password_hash !== identity.password_hash) {
+        await rollbackUncommitted(client);
+        return deny();
+      }
       const generated = await uniqueSecret("sessions", client);
       session = generated.raw;
       csrf = sessionCsrf(session);
       await client.query(
         "INSERT INTO sessions(id_digest,user_id,csrf_digest,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,now()+interval '12 hours',now()+interval '30 minutes')",
-        [generated.digest, result.rows[0].id, digest(csrf)],
+        [generated.digest, identity.id, digest(csrf)],
       );
       board = await client.query<{
-        id: string;
+        id: string | null;
         team_id: string;
         role: string;
       }>(
-        "SELECT b.id,b.team_id,m.role FROM boards b JOIN memberships m ON m.team_id=b.team_id WHERE m.user_id=$1 AND m.status='active' ORDER BY b.created_at LIMIT 1",
-        [result.rows[0].id],
+        "SELECT b.id,m.team_id AS team_id,m.role FROM memberships m LEFT JOIN boards b ON m.team_id=b.team_id AND b.deleted_at IS NULL WHERE m.user_id=$1 AND m.status='active' ORDER BY b.created_at NULLS LAST,b.id,m.team_id LIMIT 1",
+        [identity.id],
       );
       await commitOwned(client);
     } catch (error) {
@@ -925,11 +975,11 @@ export function createApp(
     });
     options.logger?.event("authentication.outcome", {
       result: "accepted",
-      actorId: result.rows[0].id,
+      actorId: identity.id,
     });
     return {
       csrf,
-      boardId: board.rows[0]?.id,
+      boardId: board.rows[0]?.id ?? undefined,
       teamId: board.rows[0]?.team_id,
       role: board.rows[0]?.role,
     };
@@ -1589,9 +1639,13 @@ export function createApp(
         return reply.code(401).send({ code: "authentication_required" });
       if (!protectedMutation(request, auth, publicOrigin))
         return reply.code(403).send({ code: "request_protection_failed" });
+      const target = canonicalUuid.safeParse(request.params.userId);
+      const team = canonicalUuid.safeParse(request.params.teamId);
+      if (!target.success || !team.success) return reply.code(404).send({ code: "team_not_found" });
       const affectedSubscriptions = () => [...subscriptions.values()]
         .flatMap((set) => [...set])
-        .filter((sub) => sub.userId === request.params.userId && sub.teamId === request.params.teamId);
+        .filter((sub) => sub.userId === target.data && sub.teamId === team.data);
+      let captured: Subscription[] = [];
       const client = await pool.connect();
       try {
         if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
@@ -1635,8 +1689,16 @@ export function createApp(
           await rollbackUncommitted(client);
           return reply.code(401).send({ code: "authentication_required" });
         }
-        for (const sub of affectedSubscriptions()) sub.invalidated = true;
-        await commitOwned(client);
+        captured = affectedSubscriptions();
+        const teams = [...teamsConnections.entries()].filter(([, { origin }]) =>
+          origin.actorId === target.data && origin.teamId === team.data).map(([key]) => closeTeamsConnections.get(key));
+        try { await commitOwned(client); }
+        finally {
+          if (committed.has(client)) {
+            for (const sub of captured) { sub.invalidated = true; pendingTerminations.add(sub); }
+            for (const close of teams) close?.("membership_revoked");
+          }
+        }
         publishDeadline(auth.sessionDigest, renewed);
       } catch (error) {
         await rollbackUncommitted(client);
@@ -1650,19 +1712,21 @@ export function createApp(
         teamId: request.params.teamId,
         targetId: request.params.userId,
       });
-      closeTeams(({ origin }) => origin.actorId === request.params.userId &&
-        origin.teamId === request.params.teamId, "membership_revoked");
-      if (!await closeRevokedSubscriptions(affectedSubscriptions(), request.params.userId, request.params.teamId))
+      if (!await closeRevokedSubscriptions(captured, target.data, team.data))
         return reply.code(503).send({ code: "revocation_termination_pending", retryable: true });
       return reply.code(204).send();
     },
   );
-  app.get("/api/session", async (request, reply) => {
+  app.get<{ Querystring: { team?: string } }>("/api/session", async (request, reply) => {
     const auth = await authenticate(request, pool);
     if (!auth) return reply.code(401).send({ code: "authentication_required" });
+    const selected = z.uuid().optional().safeParse(request.query.team);
+    if (!selected.success) return reply.code(404).send({ code: "team_not_found" });
     const client = await pool.connect();
-    let board: { rows: { id: string; team_id: string; role: string }[] };
+    let board: { rows: { id: string | null; team_id: string; role: string }[] };
     let members: { id: string; email: string; role: string }[] = [];
+    let teams: { teamId: string; name: string; role: string }[] = [];
+    let displayName: string | undefined;
     try {
       if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
         return reply.code(503).send({ code: "writer_ownership_lost" });
@@ -1675,14 +1739,24 @@ export function createApp(
         return reply.code(401).send({ code: "authentication_required" });
       }
       board = await client.query<{
-        id: string;
+        id: string | null;
         team_id: string;
         role: string;
       }>(
-        "SELECT b.id,b.team_id,m.role FROM boards b JOIN memberships m ON m.team_id=b.team_id WHERE m.user_id=$1 AND m.status='active' ORDER BY b.created_at LIMIT 1 FOR UPDATE OF m",
-        [auth.userId],
+        "SELECT b.id,m.team_id AS team_id,m.role FROM memberships m LEFT JOIN boards b ON m.team_id=b.team_id AND b.deleted_at IS NULL WHERE m.user_id=$1 AND m.status='active' AND ($2::uuid IS NULL OR m.team_id=$2) ORDER BY b.created_at NULLS LAST,b.id,m.team_id LIMIT 1 FOR SHARE OF m",
+        [auth.userId, selected.data ?? null],
       );
       const teamId = board.rows[0]?.team_id;
+      if (selected.data && !teamId) {
+        await rollbackUncommitted(client);
+        return reply.code(404).send({ code: "team_not_found" });
+      }
+      const { rows: scopes } = await client.query<{ teamId: string; name: string; role: string; display_name: string }>(
+        `SELECT t.id AS "teamId",t.name,m.role,u.display_name FROM public.memberships m
+         JOIN public.teams t ON t.id=m.team_id JOIN public.users u ON u.id=m.user_id
+         WHERE m.user_id=$1 AND m.status='active' ORDER BY t.name,t.id FOR SHARE OF m`, [auth.userId]);
+      displayName = scopes[0]?.display_name;
+      teams = scopes.map(({ teamId, name, role }) => ({ teamId, name, role }));
       if (teamId) {
         // Capture private roster data while the session and requester
         // membership locks still order this read against revocation.
@@ -1708,24 +1782,29 @@ export function createApp(
         ? await lookupInvitations(auth, teamId, reply, httpPermits.get(request)!)
         : [];
     if (reply.sent) return reply;
+    reply.header("Cache-Control", "no-store");
     return {
       csrf: auth.csrfToken,
       actorId: auth.userId,
-      boardId: board.rows[0]?.id,
+      boardId: board.rows[0]?.id ?? undefined,
       teamId,
       role: board.rows[0]?.role,
       members,
+      teams,
+      displayName,
       invitations,
       deliveryAvailable: Boolean(options.deliverInvitation),
       deliveryTransport: options.deliveryTransport ?? "local_capture",
     };
   });
-  app.get<{ Params: { boardId: string } }>(
+  app.get<{ Params: { boardId: string }; Querystring: { team?: string } }>(
     "/api/boards/:boardId",
     async (request, reply) => {
       const auth = await authenticate(request, pool);
       if (!auth)
         return reply.code(401).send({ code: "authentication_required" });
+      const selected = z.uuid().optional().safeParse(request.query.team);
+      if (!selected.success) return reply.code(404).send({ code: "board_not_found" });
       const client = await pool.connect();
       try {
         if (!(await beginAuthorityTransaction(client, httpPermits.get(request))))
@@ -1739,16 +1818,17 @@ export function createApp(
           return reply.code(401).send({ code: "authentication_required" });
         }
         const result = await client.query(
-          "SELECT b.id,b.name FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
-          [request.params.boardId, auth.userId],
+          `SELECT b.id,b.name FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active'
+           WHERE b.id=$1 AND b.deleted_at IS NULL ${selected.data ? "AND b.team_id=$3" : ""} FOR SHARE OF m,b`,
+          [request.params.boardId, auth.userId, ...(selected.data ? [selected.data] : [])],
         );
         if (!result.rows[0]) {
           await rollbackUncommitted(client);
           return reply.code(404).send({ code: "board_not_found" });
         }
         const row = result.rows[0];
-        const cut = receiptDigestKey ? (await client.query<{ canvas_event_cursor: string }>(
-          "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 FOR SHARE", [request.params.boardId],
+        const cut = receiptDigestKey ? (await client.query<{ canvas_event_cursor: string; lifecycle_revision: string }>(
+          "SELECT canvas_event_cursor,lifecycle_revision FROM public.boards WHERE id=$1 AND deleted_at IS NULL FOR SHARE", [request.params.boardId],
         )).rows[0] : undefined;
         if (receiptDigestKey && !cut) {
           await client.query("ROLLBACK");
@@ -1767,10 +1847,12 @@ export function createApp(
         }));
         if (!(await commitActivity(client, auth, reply))) return reply;
         if (cut) reply.header("Cache-Control", "no-store");
+        const nonce = cut && randomBytes(16).toString("hex");
         return {
           id: row.id,
           name: row.name,
-          ...(cut ? { legacyTextLease: true, eventCursor: cut.canvas_event_cursor, teamsCanvas: "teams-v1" } : {}),
+          ...(cut && nonce ? { legacyTextLease: true, eventCursor: cut.canvas_event_cursor, teamsCanvas: "teams-v1",
+            legacySpatialTab: `${nonce}.${spatialTabTag(auth.sessionDigest, row.id, cut.lifecycle_revision, nonce).toString("hex")}` } : {}),
           stickies,
           sticky: stickies[0] ?? null,
         };
@@ -2043,6 +2125,7 @@ export function createApp(
       reply.code(403).send({ code: "connection_unavailable" });
       return null;
     }
+    const admitted = captureLegacyDelivery(boardId);
     await commitOwned(client);
     publishDeadline(auth.sessionDigest, renewed);
     const outcome = {
@@ -2058,7 +2141,7 @@ export function createApp(
       reply.code(503).send({ code: "writer_ownership_lost" });
       return null;
     }
-    deliverCommittedSticky(boardId, permitGeneration, outcome, data.operationId);
+    deliverCommittedSticky(boardId, permitGeneration, outcome, data.operationId, admitted);
     return outcome;
   }
   async function prepareSpatialTarget(
@@ -2082,6 +2165,15 @@ export function createApp(
       await rollbackUncommitted(client);
       reply.code(409).send({ code: "operation_conflict" });
       return null;
+    }
+    if (receiptDigestKey && operationKind !== "text") {
+      const tab = /^([a-f0-9]{32})\.([a-f0-9]{64})$/.exec(data.legacySpatialTab ?? "");
+      if (!tab || !access.lifecycleRevision || !timingSafeEqual(Buffer.from(tab[2]!, "hex"),
+        spatialTabTag(auth.sessionDigest, request.params.boardId, access.lifecycleRevision, tab[1]!))) {
+        await rollbackUncommitted(client);
+        reply.code(409).send({ code: "board_tab_stale" });
+        return null;
+      }
     }
     if (receiptDigestKey) await lockLegacyCanvasWrite(client, request.params.boardId, data.operationId);
     const receiptRow = await readSpatialReceipt(client, data.operationId);
@@ -2185,28 +2277,36 @@ export function createApp(
       subscription.socket.send(message);
   }
 
+  function captureLegacyDelivery(boardId: string) {
+    const peers = [...(subscriptions.get(boardId.toLowerCase()) ?? [])];
+    const handles = new Set(peers.flatMap(peer => peer.generationSubscription ? [peer.generationSubscription] : []));
+    return { peers, handles };
+  }
+
   function deliverCommittedSticky(
     boardId: string,
     permitGeneration: bigint | null | undefined,
     outcome: { id: string; text: string; version: number; x?: number; y?: number; color?: string },
     operationId?: string,
+    admitted?: ReturnType<typeof captureLegacyDelivery>,
   ) {
     const message = JSON.stringify({
       type: "sticky.committed",
       sticky: outcome,
       ...(receiptDigestKey && operationId ? { operationId } : {}),
     });
-    deliverLegacyFrame(boardId, permitGeneration, message);
+    deliverLegacyFrame(boardId, permitGeneration, message, admitted);
   }
 
-  function deliverLegacyFrame(boardId: string, permitGeneration: bigint | null | undefined, message: string) {
+  function deliverLegacyFrame(boardId: string, permitGeneration: bigint | null | undefined, message: string,
+    admitted = captureLegacyDelivery(boardId)) {
     if (permitGeneration === undefined) {
-      for (const subscription of subscriptions.get(boardId) ?? [])
+      for (const subscription of admitted.peers)
         sendProtected(subscription, message);
       return;
     }
     if (permitGeneration !== null)
-      deliveries.deliver(permitGeneration, message, () => {}, boardId);
+      deliveries.deliver(permitGeneration, message, () => {}, boardId, admitted.handles);
   }
 
   app.put<{ Params: { boardId: string } }>(
@@ -2219,6 +2319,7 @@ export function createApp(
       try {
         permits.set(client, { generation: permitGeneration, nonce: permitNonce });
         committed.delete(client);
+        let admitted: ReturnType<typeof captureLegacyDelivery> | undefined;
         const outcome = await mutate(client, reply, {
           userId: auth.userId,
           boardId: request.params.boardId,
@@ -2228,7 +2329,10 @@ export function createApp(
           writerGeneration: permitGeneration,
           writerNonce: permitNonce,
           sessionDigest: auth.sessionDigest,
-          beforeCommit: options.beforeMutationCommit,
+          beforeCommit: async () => {
+            await options.beforeMutationCommit?.();
+            admitted = captureLegacyDelivery(request.params.boardId);
+          },
           canvasCut: receiptDigestKey !== undefined,
           checkLease,
           commit: commitOwned,
@@ -2242,7 +2346,7 @@ export function createApp(
             return reply.code(503).send({ code: "writer_ownership_lost" });
           const { renewal, replay, ...sticky } = outcome;
           publishDeadline(auth.sessionDigest, renewal);
-          if (!replay) deliverCommittedSticky(request.params.boardId, permitGeneration, sticky, parsed.operationId);
+          if (!replay) deliverCommittedSticky(request.params.boardId, permitGeneration, sticky, parsed.operationId, admitted);
           options.logger?.event("mutation.committed", {
             result: "delivered",
             operationId: parsed.operationId,
@@ -2278,7 +2382,7 @@ export function createApp(
       return;
     }
     const activeMembership = await pool.query(
-      "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2",
+      "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2 AND b.deleted_at IS NULL",
       [auth.userId, boardId],
     );
     if (!activeMembership.rowCount) {
@@ -2323,7 +2427,7 @@ export function createApp(
         return;
       }
       const membership = await client.query(
-        "SELECT 1 FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR UPDATE OF m",
+        "SELECT 1 FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 AND b.deleted_at IS NULL FOR SHARE OF m,b",
         [request.params.boardId, current.userId],
       );
       if (!membership.rowCount) {
@@ -2446,9 +2550,21 @@ export function createApp(
       const client = await pool.connect();
       diagnostic("pool-acquired");
       try {
+        const operationId = z.uuid().safeParse(request.params.operationId);
+        if (action === "receipt" && operationId.success) {
+          const exists = await client.query("SELECT 1 FROM public.board_lifecycle_receipts WHERE operation_id=$1", [operationId.data]);
+          if (exists.rowCount) {
+            return await withLifecycleClient(client, request, reply, false, auth, async () => {
+              const outcome = await readLifecycleOutcome(client, auth.userId, boardId.data.toLowerCase(), operationId.data.toLowerCase());
+              if (!outcome || "code" in outcome) return missingBoard(reply);
+              await commitOwned(client);
+              return reply.header("Cache-Control", "no-store").send(outcome);
+            });
+          }
+        }
         const { rows: [board] } = await client.query<{ team_id: string }>(
           `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
-         WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
+         WHERE b.id=$1 AND m.user_id=$2 AND m.status='active' AND b.deleted_at IS NULL`, [boardId.data, auth.userId],
         );
         if (!board) return reply.code(404).send({ code: "board_not_found" });
         const origin = {
@@ -2456,7 +2572,6 @@ export function createApp(
           sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation), writerNonce: permit.nonce,
           isOriginCurrent: () => ownsPermit(permit),
         };
-        const operationId = z.uuid().safeParse(request.params.operationId);
         let denial: TeamsOriginDenial | undefined;
         const recordDenial = (reason: TeamsOriginDenial) => { denial = reason; };
         let result;
@@ -2477,6 +2592,104 @@ export function createApp(
       }
     } finally { diagnostic("handler-exit"); }
   }
+
+  const boardsCollection = "/api/teams/v1/teams/:teamId/boards";
+  async function withLifecycleSession<T>(request: FastifyRequest, reply: FastifyReply, csrf: boolean,
+    work: (client: PoolClient, auth: Auth) => Promise<T>) {
+    const auth = await authenticate(request, pool);
+    if (!auth) return reply.code(401).send({ code: "authentication_required" });
+    if (csrf && !protectedMutation(request, auth, publicOrigin))
+      return reply.code(403).send({ code: "request_protection_failed" });
+    const client = await pool.connect();
+    try { return await withLifecycleClient(client, request, reply, csrf, auth, () => work(client, auth)); }
+    finally { client.release(); }
+  }
+
+  async function withLifecycleClient<T>(client: PoolClient, request: FastifyRequest, reply: FastifyReply, csrf: boolean,
+    auth: Auth, work: () => Promise<T>) {
+    try {
+      if (!(await beginAuthorityTransaction(client, httpPermits.get(request)))) throw ownershipFailure();
+      await client.query("SET LOCAL transaction_timeout = '2s'");
+      await client.query("SET LOCAL lock_timeout = '1s'");
+      const session = await client.query(`SELECT 1 FROM public.sessions WHERE id_digest=$1 AND user_id=$2
+        AND revoked_at IS NULL AND LEAST(absolute_expires_at,idle_expires_at)>clock_timestamp() FOR ${csrf ? "UPDATE" : "SHARE"}`,
+      [auth.sessionDigest, auth.userId]);
+      if (!session.rowCount) return reply.code(401).send({ code: "authentication_required" });
+      return await work();
+    } catch (error) {
+      if (["55P03", "57014", "40P01", "40001"].includes((error as { code?: string }).code ?? ""))
+        return reply.code(503).send({ code: "operation_outcome_unknown" });
+      throw error;
+    } finally {
+      await rollbackUncommitted(client);
+    }
+  }
+
+  const missingBoard = (reply: FastifyReply) => reply.code(404).send({ code: "board_not_found" });
+  app.get<{ Params: { teamId: string }; Querystring: { includeDeleted?: string } }>(boardsCollection, async (request, reply) => {
+    // Font loading must finish before acquiring the authorized content cut.
+    const auth = await authenticate(request, pool);
+    if (!auth) return reply.code(401).send({ code: "authentication_required" });
+    const layout = await loadTextLayout();
+    const client = await pool.connect();
+    try { return await withLifecycleClient(client, request, reply, false, auth, async () => {
+      const team = z.uuid().safeParse(request.params.teamId);
+      if (!team.success) return missingBoard(reply);
+      const role = await lockBoardRole(client, team.data, auth.userId);
+      const includeDeleted = request.query.includeDeleted === "true";
+      if (!role || (includeDeleted && role !== "administrator")) return missingBoard(reply);
+      if (request.query.includeDeleted !== undefined && !["true", "false"].includes(request.query.includeDeleted))
+        return reply.code(422).send({ code: "invalid_lifecycle" });
+      const boards = await listBoards(client, team.data, includeDeleted, layout);
+      const active = await client.query(`SELECT 1 FROM public.sessions WHERE id_digest=$1 AND user_id=$2
+        AND revoked_at IS NULL AND LEAST(absolute_expires_at,idle_expires_at)>clock_timestamp()`, [auth.sessionDigest, auth.userId]);
+      if (!active.rowCount) return reply.code(401).send({ code: "authentication_required" });
+      // Hand off while the session, membership and selected boards remain locked.
+      return await reply.header("Cache-Control", "no-store").send(boards);
+    }); } finally { client.release(); }
+  });
+
+  function captureDeletedBoardFence(boardId: string) {
+    // Capture while the board lock excludes new handoffs. Do not sweep a
+    // connection established by a later restore after COMMIT was committed.
+    const teamPeers = [...teamsConnections.entries()].filter(([, peer]) => peer.origin.boardId === boardId)
+      .map(([key]) => closeTeamsConnections.get(key));
+    const legacyPeers = [...(subscriptions.get(boardId) ?? [])];
+    return () => {
+      for (const close of teamPeers) close?.("board_not_found");
+      for (const sub of legacyPeers) {
+        sub.invalidated = true;
+        if (sub.generationSubscription) deliveries.unsubscribe(sub.generationSubscription);
+        sub.socket.close(1008, "board_not_found");
+      }
+    };
+  }
+
+  function mutateLifecycle(request: FastifyRequest, reply: FastifyReply, target: string, create: boolean) {
+    return withLifecycleSession(request, reply, true, async (client, auth) => {
+      const targetId = z.uuid().safeParse(target);
+      if (!targetId.success) return missingBoard(reply);
+      const teamId = create ? targetId.data : await boardTeam(client, targetId.data);
+      const role = teamId && await lockBoardRole(client, teamId, auth.userId);
+      if (!teamId || !role || !receiptDigestKey) return missingBoard(reply);
+      const input = lifecycleCommand.safeParse(request.body);
+      if (!input.success || create !== (input.data.action === "create") || (!create && input.data.boardId !== targetId.data.toLowerCase()))
+        return reply.code(422).send({ code: "invalid_lifecycle" });
+      const result = await executeLifecycle(client, input.data, { actorId: auth.userId, teamId, role }, receiptDigestKey, boardRetentionDays);
+      if (result.code !== undefined) return reply.code(result.status).send({ code: result.code });
+      const renewed = await renewSession(client, auth.sessionDigest);
+      if (!renewed.allowed) return reply.code(401).send({ code: "authentication_required" });
+      const fence = result.fence ? captureDeletedBoardFence(input.data.boardId) : undefined;
+      try { await commitOwned(client); }
+      finally { if (committed.has(client)) fence?.(); }
+      publishDeadline(auth.sessionDigest, renewed);
+      return reply.header("Cache-Control", "no-store").code(create && result.outcome.status === "committed" ? 201 : 200).send(result.outcome);
+    });
+  }
+  app.post<{ Params: { teamId: string } }>(boardsCollection, (request, reply) => mutateLifecycle(request, reply, request.params.teamId, true));
+  app.post<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/lifecycle", (request, reply) =>
+    mutateLifecycle(request, reply, request.params.boardId, false));
+
 
   app.get<{ Params: { boardId: string } }>("/api/teams/v1/boards/:boardId/snapshot",
     (request, reply) => teamsBoardRead(request, reply, "snapshot"));
@@ -2549,6 +2762,7 @@ export function createApp(
     if (!receiptDigestKey) return reply.code(503).send({ code: "command_unavailable" });
     const client = await pool.connect();
     let destroy = false;
+    let admitted: ReturnType<typeof captureLegacyDelivery> | undefined;
     try {
       const result = await executeTeamsBoardCommand(client,
         { ...bound.origin, connectionId: bound.connectionId, digestKey: receiptDigestKey,
@@ -2558,7 +2772,7 @@ export function createApp(
               const version = Number(item.revision);
               if (Number.isSafeInteger(version))
                 deliverLegacyFrame(bound.origin.boardId, BigInt(bound.origin.writerGeneration),
-                  JSON.stringify({ type: "sticky.deleted", id: item.id, version }));
+                  JSON.stringify({ type: "sticky.deleted", id: item.id, version }), admitted);
             }
             for (const item of upserts) {
               const parsed = legacyTeamsProjection.safeParse(item);
@@ -2567,9 +2781,9 @@ export function createApp(
               const version = Number(encoded);
               if (Number.isSafeInteger(version))
                 deliverCommittedSticky(bound.origin.boardId, BigInt(bound.origin.writerGeneration),
-                  { id, text, x, y, color: colour, version }, bound.data.operationId);
+                  { id, text, x, y, color: colour, version }, bound.data.operationId, admitted);
             }
-          });
+          }, () => { admitted = captureLegacyDelivery(bound.origin.boardId); });
       if (!bound.origin.isOriginCurrent() || result.status === "denied")
         return reply.code(403).send({ code: "connection_unavailable" });
       if (result.status === "history-expired") {
@@ -2636,7 +2850,9 @@ export function createApp(
     let connectionKey: string | undefined;
     let cursor = "0";
     let dropped = false;
+    let stopSessionWatch: (() => void) | undefined;
     const dropConnection = () => {
+      stopSessionWatch?.();
       if (dropped || !connectionKey || !ready) return;
       dropped = true;
       const closedConnection = ready;
@@ -2792,6 +3008,7 @@ export function createApp(
       if (refresh) presenceFingerprint = undefined;
       const client = await pool.connect();
       try {
+        if (!current()) return;
         const peers = new Map<string, TeamsConnection>();
         let overflow = false;
         for (const peer of teamsConnections.values()) {
@@ -2838,7 +3055,7 @@ export function createApp(
       try {
         const { rows: [board] } = await client.query<{ team_id: string }>(
           `SELECT b.team_id FROM public.boards b JOIN public.memberships m ON b.team_id=m.team_id
-               WHERE b.id=$1 AND m.user_id=$2 AND m.status='active'`, [boardId.data, auth.userId],
+               WHERE b.id=$1 AND m.user_id=$2 AND m.status='active' AND b.deleted_at IS NULL`, [boardId.data, auth.userId],
         );
         if (!board) return finish("board_not_found");
         if (!current()) return finish("writer_ownership_lost");
@@ -2857,6 +3074,7 @@ export function createApp(
           connectionKey = digest(proof.commandProof).toString("hex");
           teamsConnections.set(connectionKey, acceptance);
           closeTeamsConnections.set(connectionKey, finish);
+          stopSessionWatch = sessionWatch?.watch(origin.sessionDigest, finish);
           teamTabs.set(origin.tabId, connectionKey);
           if (!presence.join(presenceConnection(acceptance))) notePresenceDrop("capacity");
           return null;
@@ -2927,9 +3145,12 @@ export function createApp(
     };
     let sessionExpiryTimer: ReturnType<typeof setTimeout> | undefined;
     let hardExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+    const liveness: { stopWatch?: (() => void) | undefined; timer?: ReturnType<typeof setInterval> } = {};
     const currentPermit = () => ownsPermit(permit);
     const invalidate = (code: number, reason: string) => {
       subscription.invalidated = true;
+      liveness.stopWatch?.();
+      clearInterval(liveness.timer);
       clearTimeout(sessionExpiryTimer);
       clearTimeout(hardExpiryTimer);
       set.delete(subscription);
@@ -2993,7 +3214,7 @@ export function createApp(
           return;
         }
         const allowed = await admission.query<{ team_id: string }>(
-          "SELECT 1,b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
+          "SELECT 1,b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 AND b.deleted_at IS NULL FOR SHARE OF m,b",
           [request.params.boardId, auth.userId],
         );
         if (!allowed.rowCount) {
@@ -3028,22 +3249,47 @@ export function createApp(
       invalidate(1013, "writer_ownership_lost");
       return;
     }
+    if (socket.readyState !== 1) { invalidate(1013, "connection_unavailable"); return; }
     subscription.armDeadline(firstDeadline);
-    const expiryTimer = setInterval(() => {
-      closeInactiveSubscription(
-        socket,
-        subscription,
-        set,
-        auth,
-        request.params.boardId,
-      ).catch(socket.close.bind(socket, 1013, "database_unavailable"));
+    liveness.stopWatch = sessionWatch?.watch(auth.sessionDigest, reason => invalidate(teamsSocketCloseCode(reason), reason));
+    let checking = false;
+    liveness.timer = setInterval(() => {
+      if (checking || subscription.invalidated) return;
+      checking = true;
+      closeInactiveSubscription(socket, subscription, set, auth, request.params.boardId)
+        .catch(() => { if (!subscription.invalidated) invalidate(1013, "database_unavailable"); })
+        .finally(() => { checking = false; });
     }, 500);
     const generation = permit.generation;
     if (!subscription.orderedLegacy && generation !== undefined && generation !== null) {
       deliveries.activate(generation);
+      let sending = false;
+      async function deliverCurrent(message: string) {
+        if (subscription.invalidated || !currentPermit()) return;
+        if (sending) { invalidate(1013, "backpressure_resync"); return; }
+        sending = true;
+        let connection: PoolClient | undefined;
+        try {
+          connection = await pool.connect();
+          if (subscription.invalidated || socket.readyState !== 1) return;
+          let denial: TeamsOriginDenial | undefined;
+          const cut = await notifyAuthorizedBoardCut(connection, {
+            actorId: auth.userId, teamId: subscription.teamId, boardId: request.params.boardId,
+            sessionDigest: auth.sessionDigest, writerGeneration: String(permit.generation), writerNonce: permit.nonce ?? "",
+            isOriginCurrent: () => currentPermit() && !subscription.invalidated && socket.readyState === 1,
+          }, () => { sendProtected(subscription, message); }, reason => { denial = reason; });
+          if (cut === null && !subscription.invalidated) {
+            if (denial === "session_invalid") invalidate(4401, denial);
+            else if (denial === "membership_revoked") invalidate(4403, denial);
+            else invalidate(1013, "backpressure_resync");
+          }
+        } catch {
+          if (!subscription.invalidated) invalidate(1013, "database_unavailable");
+        } finally { connection?.release(); sending = false; }
+      }
       subscription.generationSubscription = deliveries.subscribe(
         generation,
-        (message) => { if (currentPermit()) sendProtected(subscription, message); },
+        (message) => { void deliverCurrent(message); },
         request.params.boardId,
       );
     }
@@ -3059,6 +3305,7 @@ export function createApp(
           invalidate(1013, "writer_ownership_lost"); return;
         }
         connection = await pool.connect();
+        if (subscription.invalidated || socket.readyState !== 1) return;
         let denial: TeamsOriginDenial | undefined;
         const outcome = await notifyAuthorizedBoardCut(connection, {
           actorId: auth.userId, teamId: subscription.teamId, boardId: request.params.boardId,
@@ -3104,7 +3351,8 @@ export function createApp(
     socket.on("close", () => {
       subscription.invalidated = true;
       pendingTerminations.delete(subscription);
-      clearInterval(expiryTimer);
+      liveness.stopWatch?.();
+      clearInterval(liveness.timer);
       clearTimeout(sessionExpiryTimer);
       clearTimeout(hardExpiryTimer);
       set.delete(subscription);
@@ -3159,6 +3407,7 @@ async function spatialAccess(
   boardId: string,
 ): Promise<{
   teamId?: string;
+  lifecycleRevision?: string;
   code?: "authentication_required" | "board_not_found";
 }> {
   const activeSession = await client.query(
@@ -3166,12 +3415,12 @@ async function spatialAccess(
     [auth.sessionDigest],
   );
   if (!activeSession.rowCount) return { code: "authentication_required" };
-  const access = await client.query<{ team_id: string }>(
-    "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR SHARE OF m",
+  const access = await client.query<{ team_id: string; lifecycle_revision: string }>(
+    "SELECT b.team_id,b.lifecycle_revision FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 AND b.deleted_at IS NULL FOR SHARE OF m FOR UPDATE OF b",
     [boardId, auth.userId],
   );
   return access.rows[0]
-    ? { teamId: access.rows[0].team_id }
+    ? { teamId: access.rows[0].team_id, lifecycleRevision: access.rows[0].lifecycle_revision }
     : { code: "board_not_found" };
 }
 
@@ -3350,7 +3599,7 @@ async function admitLegacyMutation(
     return null;
   }
   const access = await client.query<{ team_id: string }>(
-    "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 FOR UPDATE OF m",
+    "SELECT b.team_id FROM boards b JOIN memberships m ON m.team_id=b.team_id AND m.user_id=$2 AND m.status='active' WHERE b.id=$1 AND b.deleted_at IS NULL FOR SHARE OF m FOR UPDATE OF b",
     [boardId, userId],
   );
   const teamId = access.rows[0]?.team_id;

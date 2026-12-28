@@ -1,0 +1,291 @@
+import React, { useEffect, useRef, useState } from "react";
+import { z } from "zod";
+import { projectConnectorRoute, type ConnectorObject } from "../board-content/connector-geometry.js";
+import "./board-library.css";
+
+const role = z.enum(["administrator", "member"]);
+export const libraryTeams = z.array(z.object({ teamId: z.uuid(), name: z.string(), role }));
+type Team = z.infer<typeof libraryTeams>[number];
+const miniature = z.object({ id: z.uuid(), x: z.number(), y: z.number(), width: z.number().positive(),
+  height: z.number().positive(), color: z.enum(["yellow", "pink", "blue", "green", "orange", "purple"]).nullable(), text: z.string() });
+const anchorFraction = z.number().min(0).max(1);
+const endpoint = z.object({ kind: z.literal("attached"), objectId: z.uuid(), anchor: z.object({ x: anchorFraction, y: anchorFraction }) });
+const miniatureConnector = z.object({ id: z.uuid(), start: endpoint, end: endpoint,
+  route: z.enum(["straight", "elbow"]), bends: z.array(z.object({ x: z.number(), y: z.number() })).max(8),
+  width: z.union([z.literal(1.5), z.literal(3), z.literal(6)]).nullish() });
+const lists = z.array(z.object({ boardId: z.uuid(), teamId: z.uuid(), title: z.string(),
+  lifecycle: z.enum(["live", "deleted"]), lifecycleRevision: z.string().regex(/^\d+$/), preview: z.array(miniature).max(24).optional(),
+  previewConnectors: z.array(z.unknown()).max(24).optional() }));
+type Board = z.infer<typeof lists>[number];
+const outcome = z.object({ action: z.enum(["create", "rename", "delete", "restore"]), boardId: z.uuid(),
+  operationId: z.uuid(), committedLifecycleRevision: z.string(), outcomeCode: z.literal("applied"), status: z.enum(["committed", "already-committed"]) });
+type Action = z.infer<typeof outcome>["action"];
+type Request = (path: string, init?: RequestInit) => Promise<Response>;
+type Intent = { action: "create"; team: Team } | { action: Exclude<Action, "create">; team: Team; board: Board };
+type Command = { action: Action; boardId: string; operationId: string; title?: string; expectedRevision?: string; confirmedBoardId?: string };
+const colors = { yellow: "#ffe275", pink: "#f6abd5", blue: "#add5fb", green: "#b0eccf", orange: "#ffc58a", purple: "#d4c0f6" };
+const collection = (team: Team) => `/api/teams/v1/teams/${team.teamId}/boards${team.role === "administrator" ? "?includeDeleted=true" : ""}`;
+const boardApi = (boardId: string) => `/api/teams/v1/boards/${boardId}`;
+
+function Preview({ board }: { board: Board }) {
+  const shapes = board.preview;
+  if (!shapes?.length) return <div className="library-preview" aria-hidden="true">No preview available</div>;
+  const objects = new Map<string, ConnectorObject>(shapes.map(s => [s.id, { ...s, boardId: board.boardId,
+    kind: s.color ? "sticky" : "text", status: "live" }]));
+  const routes = (board.previewConnectors ?? []).flatMap(value => {
+    const link = miniatureConnector.safeParse(value);
+    if (!link.success) return [];
+    const points = projectConnectorRoute({ ...link.data, boardId: board.boardId, width: link.data.width ?? undefined }, objects, true);
+    return points ? [{ id: link.data.id, points }] : [];
+  });
+  const bounds = [...routes.flatMap(route => route.points), ...shapes.flatMap(s => [s, { x: s.x + s.width, y: s.y + s.height }])];
+  const left = Math.min(...bounds.map(s => s.x)), top = Math.min(...bounds.map(s => s.y));
+  const width = Math.max(...bounds.map(s => s.x)) - left;
+  const height = Math.max(...bounds.map(s => s.y)) - top;
+  const margin = Math.max(16, Math.max(width, height) * 0.1);
+  return <div className="library-preview" aria-hidden="true"><svg viewBox={`${left - margin} ${top - margin} ${width + margin * 2} ${height + margin * 2}`}>
+    {routes.map(({ id, points }) => <polyline key={id} points={points.map(p => `${p.x},${p.y}`).join(" ")}
+      fill="none" stroke="#697386" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
+    {shapes.map(s => <g key={s.id} transform={`translate(${s.x} ${s.y})`}>
+      {s.color && <rect width={s.width} height={s.height} rx="2" fill={colors[s.color]} />}
+      <svg x={s.color ? 8 : 0} y={s.color ? 8 : 0} width={Math.max(1, s.width - (s.color ? 16 : 0))} height={Math.max(1, s.height - (s.color ? 16 : 0))}>
+        {s.text.split("\n").slice(0, 5).map((line, index) => <text key={index} x="0" y={12 + index * 16} fontSize="13" fill="#161b26">{line}</text>)}
+      </svg>
+    </g>)}
+  </svg></div>;
+}
+
+function BoardCard({ board, team, onAction }: { board: Board; team: Team; onAction: (intent: Intent) => void }) {
+  const [open, setOpen] = useState(false);
+  const card = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => { if (!card.current?.contains(event.target as Node)) setOpen(false); };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault(); setOpen(false); trigger.current?.focus();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
+  }, [open]);
+  const choose = (action: "rename" | "delete") => { setOpen(false); trigger.current?.focus(); onAction({ action, board, team }); };
+  return <article ref={card} className={`library-card${open ? " library-card-open" : ""}`}>
+    <Preview board={board} />
+    <a className="library-card-link" href={`/?team=${team.teamId}&board=${board.boardId}`}>
+      <span>{board.title}</span><svg fill="none" stroke="currentColor" strokeWidth="1.7" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>
+    </a>
+    <button ref={trigger} type="button" className="library-kebab" aria-label={`More actions for ${board.title}`}
+      aria-expanded={open} aria-controls={`actions-${board.boardId}`} onClick={() => setOpen(value => !value)}>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="1.5" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="8" cy="14.5" r="1.4"/></svg>
+    </button>
+    <div className="library-card-menu" id={`actions-${board.boardId}`} hidden={!open}>
+      <button type="button" onClick={() => choose("rename")}>Rename…</button>
+      {team.role === "administrator" && <button type="button" className="library-danger-text" onClick={() => choose("delete")}>Delete board…</button>}
+    </div>
+  </article>;
+}
+
+function Confirmation({ title, message, action, pending, issue, onCancel, onConfirm, onRetry }: {
+  title: string; message: string; action: "delete" | "restore"; pending: boolean; issue: string;
+  onCancel: () => void; onConfirm: () => void; onRetry?: (() => void) | undefined;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    if (typeof node.showModal === "function") node.showModal(); else node.setAttribute("open", "");
+    cancel.current?.focus();
+    return () => { if (node.open && typeof node.close === "function") node.close(); };
+  }, []);
+  return <dialog ref={dialog} className="library-confirm" aria-modal="true" aria-labelledby="library-confirm-title"
+    onCancel={event => { event.preventDefault(); if (!pending) onCancel(); }}>
+    <h2 id="library-confirm-title">{title}</h2><p>{message}</p>
+    {issue && <p className="library-error" role="alert">{issue}</p>}
+    <div className="library-actions">
+      <button ref={cancel} type="button" disabled={pending || Boolean(onRetry)} onClick={onCancel}>Cancel</button>
+      <button type="button" disabled={pending} className={action === "delete" ? "library-danger" : "library-primary"} onClick={onConfirm}>
+        {pending ? "Checking…" : onRetry ? "Check result" : action === "delete" ? "Delete board" : "Restore board"}
+      </button>
+      {onRetry && <button type="button" disabled={pending} onClick={onRetry}>Retry same change</button>}
+    </div>
+  </dialog>;
+}
+
+function validTitle(input: string) {
+  const title = input.trim().normalize("NFC");
+  return title && !/[\p{Cc}\p{Cs}]/u.test(title) && [...title].length <= 100 ? title : null;
+}
+
+function putCommand(intent: Intent, title: string): Command {
+  if (intent.action === "create") return { action: "create", boardId: crypto.randomUUID(), operationId: crypto.randomUUID(), title };
+  const { boardId, lifecycleRevision: expectedRevision } = intent.board;
+  return { action: intent.action, boardId, operationId: crypto.randomUUID(), expectedRevision,
+    ...(intent.action === "rename" ? { title } : { confirmedBoardId: boardId }) };
+}
+
+const knownIssues: Record<number, string> = {
+  401: "Sign in again to continue.", 403: "You no longer have access to this action.", 404: "This board is no longer available.",
+  409: "This board changed. Review the latest boards before trying again.", 410: "This board can no longer be restored.", 422: "Check the board title and try again.",
+};
+const uncertainText = "We couldn’t confirm the result. Check the result before trying another action.";
+
+export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, initialNotice }: {
+  request: Request; teams: Team[]; csrf: string; name?: string | undefined; signOut: () => void; onAuthLost: () => void; initialNotice?: string | undefined;
+}) {
+  const [rows, setRows] = useState<Record<string, Board[]>>({});
+  const [loadErrors, setLoadErrors] = useState<Record<string, boolean>>({});
+  const [deletedTeam, setDeletedTeam] = useState<Team>();
+  const [intent, setIntent] = useState<Intent>();
+  const [draft, setDraft] = useState("");
+  const [notice, setNotice] = useState(initialNotice ?? "");
+  const [issue, setIssue] = useState("");
+  const [pending, setPending] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<Command>();
+  const scope = useRef<AbortController>(null);
+  const active = useRef(false);
+  const focus = useRef<HTMLElement | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const transport = useRef({ request, onAuthLost });
+  useEffect(() => { transport.current = { request, onAuthLost }; }, [request, onAuthLost]);
+  const readBoards = async (team: Team, signal: AbortSignal) => {
+    const response = await transport.current.request(collection(team), { signal });
+    if (signal.aborted) return;
+    if (response.status === 401) { transport.current.onAuthLost(); return; }
+    if (!response.ok) throw new Error("list_unavailable");
+    const boards = lists.parse(await response.json());
+    if (signal.aborted) return;
+    if (boards.some(board => board.teamId !== team.teamId)) throw new Error("list_scope_mismatch");
+    setRows(current => ({ ...current, [team.teamId]: boards }));
+    setLoadErrors(current => ({ ...current, [team.teamId]: false }));
+  };
+  useEffect(() => {
+    const controller = new AbortController(); scope.current = controller;
+    for (const team of teams) void readBoards(team, controller.signal).catch(() => {
+      if (!controller.signal.aborted) setLoadErrors(current => ({ ...current, [team.teamId]: true }));
+    });
+    return () => controller.abort();
+  }, [teams]);
+  function enter(next: Intent) {
+    focus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setIntent(next); setDraft(next.action === "rename" ? next.board.title : ""); setIssue(""); setNotice("");
+  }
+  function leave() {
+    if (active.current) return;
+    setIntent(undefined); setIssue("");
+    requestAnimationFrame(() => (focus.current?.isConnected ? focus.current : heading.current)?.focus());
+  }
+  async function write(checkOnly = false) {
+    if (!intent || active.current || !scope.current || scope.current.signal.aborted) return;
+    const { signal } = scope.current;
+    const needsTitle = intent.action === "create" || intent.action === "rename";
+    const title = validTitle(draft);
+    if (needsTitle && !title && !unconfirmed) { setIssue(draft.trim() ? "Use a title of 1 to 100 characters." : "Enter a title"); return; }
+    const command = unconfirmed ?? putCommand(intent, title ?? "");
+    const url = intent.action === "create" ? `/api/teams/v1/teams/${intent.team.teamId}/boards` : `${boardApi(command.boardId)}/lifecycle`;
+    const fetchWithDeadline = (path: string, init?: RequestInit) => transport.current.request(path, {
+      ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    const bound = (value: unknown) => {
+      const parsed = outcome.safeParse(value);
+      return parsed.success && parsed.data.action === command.action && parsed.data.boardId === command.boardId && parsed.data.operationId === command.operationId;
+    };
+    active.current = true; setPending(true); setIssue("");
+    try {
+      let committed = false;
+      if (!checkOnly) {
+        let response: Response | undefined;
+        try { response = await fetchWithDeadline(url, { method: "POST", headers: { "x-csrf-token": csrf }, body: JSON.stringify(command) }); }
+        catch { /* A transport failure cannot prove rollback. */ }
+        if (signal.aborted) return;
+        if (response?.ok) { try { committed = bound(await response.json()); } catch { /* Reconcile below. */ } }
+        else if (response?.status === 401) { transport.current.onAuthLost(); return; }
+        else if (response && response.status < 500 && !unconfirmed) {
+          setIssue(knownIssues[response.status] ?? "This action is unavailable.");
+          if (response.status === 409 || response.status === 410 || response.status === 404) {
+            await readBoards(intent.team, signal).catch(() => {});
+            setIntent(undefined); setNotice(knownIssues[response.status]!); requestAnimationFrame(() => heading.current?.focus());
+          }
+          return;
+        }
+      }
+      if (!committed) {
+        const receipt = await fetchWithDeadline(`${boardApi(command.boardId)}/receipts/${command.operationId}`);
+        if (receipt.status === 401) { transport.current.onAuthLost(); return; }
+        if (receipt.ok) {
+          const value = await receipt.json();
+          committed = value.state === "committed" && value.receiptKind === "board-lifecycle" && bound(value.outcome);
+        }
+      }
+      if (signal.aborted) return;
+      if (!committed) { setUnconfirmed(command); setIssue(uncertainText); return; }
+      await readBoards(intent.team, signal);
+      if (signal.aborted) return;
+      setUnconfirmed(undefined); setIntent(undefined);
+      if (intent.action === "restore") setDeletedTeam(undefined);
+      setNotice({ create: "Board created.", rename: "Board renamed.", delete: "Board deleted.", restore: "Board restored." }[intent.action]);
+      requestAnimationFrame(() => heading.current?.focus());
+    } catch {
+      if (!signal.aborted) { setUnconfirmed(command); setIssue(uncertainText); }
+    } finally {
+      active.current = false;
+      if (!signal.aborted) setPending(false);
+    }
+  }
+  const form = intent?.action === "create" || intent?.action === "rename" ? intent : undefined;
+  const confirm = intent?.action === "delete" || intent?.action === "restore" ? intent : undefined;
+  const modeTitle = form ? form.action === "create" ? "New board" : "Rename board" : deletedTeam ? "Deleted boards" : "Your boards";
+  return <section className="board-library">
+    <header className="library-header"><div><span className="library-mark" aria-hidden="true" /><strong>Team board</strong>
+      <span className="library-account">{name}</span><button type="button" onClick={signOut}>Sign out</button></div></header>
+    <div className={`library-body${form ? " library-form-body" : ""}`}>
+      <h1 ref={heading} tabIndex={-1}>{modeTitle}</h1>
+      {notice && <p role="status">{notice}</p>}
+      {form ? <form className="library-form" onSubmit={event => { event.preventDefault(); void write(Boolean(unconfirmed)); }}>
+        <p>{form.team.name}</p>
+        <label htmlFor="library-title">Board title</label>
+        <input id="library-title" value={draft} onChange={e => { setDraft(e.target.value); setIssue(""); }} autoFocus
+          aria-invalid={Boolean(issue && !unconfirmed)} aria-describedby={issue ? "library-issue" : undefined} disabled={pending || Boolean(unconfirmed)} />
+        {issue && <p id="library-issue" className="library-error" role="alert">{issue}</p>}
+        <button type="submit" className="library-primary" disabled={pending}>{pending ? "Checking…" : unconfirmed ? "Check result" : form.action === "create" ? "Create board" : "Save title"}</button>
+        {unconfirmed && <button type="button" disabled={pending} onClick={() => { void write(false); }}>Retry same change</button>}
+        <button type="button" disabled={pending || Boolean(unconfirmed)} onClick={leave}>Cancel</button>
+      </form> : deletedTeam ? <section className="library-team">
+        <button type="button" onClick={() => { setDeletedTeam(undefined); requestAnimationFrame(() => heading.current?.focus()); }}>‹ Back to Your boards</button>
+        <h2>{deletedTeam.name}</h2>
+        {(rows[deletedTeam.teamId] ?? []).filter(board => board.lifecycle === "deleted").map(board => <article className="library-deleted" key={board.boardId}>
+          <span>{board.title}</span><button type="button" aria-label={`Restore ${board.title}`} onClick={() => enter({ action: "restore", team: deletedTeam, board })}>Restore…</button>
+        </article>)}
+        {!(rows[deletedTeam.teamId] ?? []).some(board => board.lifecycle === "deleted") && <p>No deleted boards to restore.</p>}
+      </section> : <>
+        {teams.length === 0 && <p>You don’t have access to a team yet.</p>}
+        {teams.map(team => {
+          const boards = rows[team.teamId];
+          const live = boards?.filter(board => board.lifecycle === "live") ?? [];
+          const count = boards?.filter(board => board.lifecycle === "deleted").length ?? 0;
+          const create = () => enter({ action: "create", team });
+          return <section className="library-team" key={team.teamId} aria-label={team.name}>
+            <div className="library-team-heading"><h2>{team.name}</h2>
+              {!!live.length && <button type="button" onClick={create}>+ New board</button>}
+            </div>
+            {loadErrors[team.teamId] ? <><p role="alert">Couldn’t load this team’s boards.</p><button type="button" onClick={() => {
+              if (scope.current) void readBoards(team, scope.current.signal).catch(() => {});
+            }}>Try again</button></> : !boards ? <p role="status">Loading boards…</p> : live.length ?
+              <div className="library-cards">{live.map(board => <BoardCard key={board.boardId} board={board} team={team} onAction={enter} />)}</div> :
+              <div className="library-empty"><p>No boards in this team yet.</p><button type="button" className="library-primary" onClick={create}>+ New board</button></div>}
+            {boards && team.role === "administrator" && count > 0 && <button type="button" className="library-deleted-link" onClick={() => {
+              setDeletedTeam(team); requestAnimationFrame(() => heading.current?.focus());
+            }}>Deleted boards ({count})</button>}
+          </section>;
+        })}
+      </>}
+    </div>
+    {confirm && <Confirmation title={`${confirm.action === "delete" ? "Delete" : "Restore"} “${confirm.board.title}”?`}
+      message={confirm.action === "delete" ? `${confirm.team.name} loses access now. You can restore it from Deleted boards.` : "People with access can open it again."}
+      action={confirm.action === "delete" ? "delete" : "restore"} issue={issue} pending={pending}
+      onCancel={() => { if (!unconfirmed) leave(); }} onConfirm={() => { void write(Boolean(unconfirmed)); }}
+      onRetry={unconfirmed ? () => { void write(false); } : undefined} />}
+  </section>;
+}

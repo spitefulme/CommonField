@@ -86,6 +86,7 @@ function harness(
     )
       return ok([{ id_digest: digest("session") }]);
     if (sql.startsWith("SELECT 1 FROM boards") || sql.startsWith("SELECT 1,b.team_id FROM boards")) return ok([{ team_id: team }]);
+
     if (sql.startsWith("SELECT i.team_id FROM invitations")) return ok([{ team_id: team }]);
     if (sql.startsWith("SELECT id, delivery_status, delivery_attempts")) return ok([{ id: invitationId, delay_ms: "60000", delivery_status: "not_requested", delivery_attempts: 0 }]);
     if (sql.startsWith("WITH due AS")) return ok();
@@ -94,7 +95,8 @@ function harness(
     if (sql.startsWith("SELECT id FROM memberships"))
       return ok([{ id: "membership" }]);
     if (sql.startsWith("SELECT b.team_id")) return ok([{ team_id: team }]);
-    if (sql.startsWith("SELECT b.id,b.team_id"))
+    if (sql.startsWith("SELECT public.reserve_login_attempt")) return ok([{ admitted: true }]);
+    if (sql.startsWith("SELECT b.id,m.team_id"))
       return ok([{ id: board, team_id: team, role: "administrator" }]);
     if (sql.startsWith("SELECT b.id,b.name"))
       return ok([{ id: board, name: "Team board" }]);
@@ -343,7 +345,7 @@ describe("portable application routes", () => {
   it("reads the roster under the requesting member's authorization locks", async () => {
     let locked = false;
     const h = harness((sql) => {
-      if (sql.startsWith("SELECT b.id,b.team_id")) {
+      if (sql.startsWith("SELECT b.id,m.team_id")) {
         locked = true;
         return ok([{ id: board, team_id: team, role: "member" }]);
       }
@@ -359,7 +361,7 @@ describe("portable application routes", () => {
   it("does not expose invitations to ordinary members or query a nonexistent team", async () => {
     for (const rows of [[{ id: board, team_id: team, role: "member" }], []]) {
       const h = harness((sql) =>
-        sql.startsWith("SELECT b.id,b.team_id") ? ok(rows) : undefined,
+        sql.startsWith("SELECT b.id,m.team_id") ? ok(rows) : undefined,
       );
       const r = await h.request("GET", "/api/session");
       expect(r.statusCode).toBe(200);
@@ -1323,8 +1325,21 @@ describe("live websocket authorization and lifecycle", () => {
     "delivers committed mutations to generation %s subscribers",
     async (generation) => {
       const h = harness(
-        () => undefined,
-        generation === undefined ? {} : { writerGeneration: () => generation },
+        (sql, params) => {
+          if (sql === "SET LOCAL transaction_timeout = '2s'" || sql === "SET LOCAL lock_timeout = '1s'") return ok();
+          if (sql.startsWith("SELECT 1 FROM public.sessions")) {
+            expect(params).toEqual([digest("session"), user]); return ok([{}]);
+          }
+          if (sql.startsWith("SELECT b.lifecycle_revision FROM public.memberships")) {
+            expect(params).toEqual([board, team, user]); return ok([{ lifecycle_revision: "0" }]);
+          }
+          if (sql.startsWith("SELECT name,lifecycle_revision,canvas_snapshot_revision,canvas_event_cursor")) {
+            expect(params).toEqual([board, team]);
+            return ok([{ name: "Team board", lifecycle_revision: "0", canvas_snapshot_revision: "0", canvas_event_cursor: "0" }]);
+          }
+          return undefined;
+        },
+        generation === undefined ? {} : { writerGeneration: () => generation, writerNonce: () => "owner" },
       );
       const ws = await connectSocket(h);
       await vi.waitFor(() => expect(ws.messages).toHaveLength(1));

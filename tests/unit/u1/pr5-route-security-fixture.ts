@@ -68,6 +68,8 @@ export function database() {
       } else if (q.startsWith("SELECT b.lifecycle_revision FROM public.memberships")) {
         expect(session).toBe(true); scoped(values, [board, team, actor]);
         member = state.membership; result = answer(member ? [{ lifecycle_revision: "1" }] : []);
+      } else if (q.startsWith("SELECT 1 FROM public.board_lifecycle_receipts")) {
+        scoped(values, [operationId]); result = answer();
       } else if (q.startsWith("SELECT b.team_id FROM public.boards b JOIN public.memberships")) {
         scoped(values, [board, actor]); result = answer(state.board && state.membership ? [{ team_id: team }] : []);
       } else if (q.startsWith("SELECT name,lifecycle_revision,canvas_snapshot_revision,canvas_event_cursor FROM public.boards") || q.startsWith("SELECT canvas_event_cursor FROM public.boards")) {

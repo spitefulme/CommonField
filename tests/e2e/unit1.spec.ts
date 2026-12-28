@@ -1,6 +1,7 @@
 import path from "node:path";
-import { expect, test, type BrowserContext } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { withContexts } from "./contexts.js";
+import { prepareLocalUnit1 } from "./unit1-local.js";
 import { validateBootstrapOperatorRecord } from "../../src/server/runtime-config.js";
 import {
   loadRegistration,
@@ -12,30 +13,41 @@ import {
   type BoundRun,
 } from "../integration/u1/registration.js";
 
-let registered: BoundRun;
-test.beforeAll(async () => {
-  registered = await loadRegistration();
-  await requirePgFinished(registered);
-  await recordPhase(registered, "browser-started");
-});
+type Unit1Fixture = {
+  origin: string; normalizedEmail: string; operatorPassword: string; memberPassword: string;
+  remaining: () => number; start: (action: "start" | "restart") => void | Promise<void>;
+  context: () => Promise<BrowserContext>;
+  directory?: string;
+};
 
-test("registered Unit 1: private bootstrap, two users, persistence and revocation", async ({
-  browser,
-}) => {
-  const run = registered;
+const localSocket = process.env.COMMONFIELD_U1_LOCAL_FIXTURE_SOCKET;
+if (localSocket) {
+  test("isolated Unit 1: private bootstrap, two users, persistence and revocation", async () => {
+    const fixture = await prepareLocalUnit1(localSocket);
+    try { await journey(fixture); } finally { await fixture.close(); }
+  });
+} else {
+  let registered: BoundRun;
+  test.beforeAll(async () => {
+    registered = await loadRegistration();
+    await requirePgFinished(registered);
+    await recordPhase(registered, "browser-started");
+  });
+  test("registered Unit 1: private bootstrap, two users, persistence and revocation", async ({ browser }) => {
+    const { origin, directory } = registered;
+    const { normalizedEmail } = validateBootstrapOperatorRecord(await privateJson(path.join(directory, "operator-record.json")));
+    const [operatorPassword, memberPassword] = await Promise.all(["operator-password", "member-password"].map(async file =>
+      (await privateFile(path.join(directory, file))).replace(/\r?\n$/, "")));
+    if (!operatorPassword || !memberPassword || [...memberPassword].length < 12) throw new Error("u1_disposable_login_required");
+    await journey({ origin, normalizedEmail, operatorPassword, memberPassword,
+      remaining: () => registered.remaining(), start: action => startRegisteredApp(registered, action), context: () => browser.newContext() });
+  });
+}
+
+async function journey(run: Unit1Fixture) {
   test.setTimeout(Math.min(120_000, run.remaining()));
-  const { origin, directory } = run;
-  const { normalizedEmail } = validateBootstrapOperatorRecord(
-    await privateJson(path.join(directory, "operator-record.json")),
-  );
-  const [operatorPassword, memberPassword] = await Promise.all(
-    ["operator-password", "member-password"].map(async (file) =>
-      (await privateFile(path.join(directory, file))).replace(/\r?\n$/, ""),
-    ),
-  );
-  if (!operatorPassword || !memberPassword || [...memberPassword].length < 12)
-    throw new Error("u1_disposable_login_required");
-  startRegisteredApp(run, "start");
+  const { origin, normalizedEmail, operatorPassword, memberPassword } = run;
+  await run.start("start");
   const ready = () =>
     expect
       .poll(
@@ -67,8 +79,17 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
     };
   };
   const memberEmail = "u1-member@example.test";
+  const openLibraryBoard = async (page: Page, boardId: string, teamId: string, capture: string) => {
+    await expect(page.getByRole("heading", { name: "Your boards" })).toBeVisible();
+    await expect(page.getByTestId("canvas")).not.toBeVisible();
+    const boardLink = page.getByRole("link", { name: "Team board", exact: true });
+    await expect(boardLink).toHaveAttribute("href", `/?team=${teamId}&board=${boardId}`);
+    if (run.directory) await page.screenshot({ path: path.join(run.directory, capture) });
+    await boardLink.click();
+    await expect(page.getByTestId("canvas")).toBeVisible();
+  };
   await withContexts(
-    () => browser.newContext(),
+    run.context,
     async (admin, member) => {
       const first = await admin.newPage();
       const second = await member.newPage();
@@ -88,9 +109,10 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
         throw new Error("u1_operator_password_entry_failed");
       }
       await first.getByTestId("login-submit").click();
-      await expect(first.getByTestId("canvas")).toBeVisible();
+      await expect(first.getByRole("heading", { name: "Your boards" })).toBeVisible();
       const initial = await session(admin);
       expect(initial.role).toBe("administrator");
+      await openLibraryBoard(first, initial.boardId, initial.teamId, "unit1-login-library.png");
       const board = `${origin}/api/boards/${initial.boardId}`;
       expect((await member.request.get(board)).status()).toBe(401);
       // Reload after issuing a fresh CSRF token via the API so the rendered client uses its new session state.
@@ -118,8 +140,11 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
         throw new Error("u1_member_password_entry_failed");
       }
       await second.getByTestId("accept-submit").click();
-      await expect(second.getByTestId("canvas")).toBeVisible();
-      expect((await session(member)).role).toBe("member");
+      await expect(second.getByRole("heading", { name: "Your boards" })).toBeVisible();
+      const accepted = await session(member);
+      expect(accepted.role).toBe("member");
+      expect(accepted.boardId).toBe(initial.boardId);
+      await openLibraryBoard(second, accepted.boardId, accepted.teamId, "unit1-invite-library.png");
       await Promise.all([first.reload(), second.reload()]);
       await expect(second.getByTestId("canvas")).toBeVisible();
       const foreignBoard =
@@ -164,7 +189,7 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
       await expect(note(first)).toHaveValue("Unit 1 member update");
       await second.reload();
       await expect(note(second)).toHaveValue("Unit 1 member update");
-      startRegisteredApp(run, "restart");
+      await run.start("restart");
       await ready();
       const connected = second.waitForEvent("websocket", (socket) =>
         socket.url().includes("/ws/boards/"),
@@ -176,14 +201,19 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
       const current = await session(admin);
       const beforeReplay = await admin.request.get(board);
       expect(beforeReplay.status()).toBe(200);
-      const persisted = await beforeReplay.json();
+      const { legacySpatialTab, ...persisted } = await beforeReplay.json();
+      if (legacySpatialTab !== undefined) expect(typeof legacySpatialTab === "string" && legacySpatialTab.length > 0).toBe(true);
       const replay = await admin.request.post(board + "/stickies", {
         headers: { origin, "x-csrf-token": current.csrf },
-        data: originalPayload,
+        data: legacySpatialTab ? { ...originalPayload, legacySpatialTab } : originalPayload,
       });
       expect(replay.status()).toBe(200);
       expect(await replay.json()).toEqual(originalReceipt);
-      expect(await (await admin.request.get(board)).json()).toEqual(persisted);
+      const unchanged = await admin.request.get(board);
+      expect(unchanged.status()).toBe(200);
+      const { legacySpatialTab: reloadedTab, ...savedBoard } = await unchanged.json();
+      expect(Boolean(reloadedTab)).toBe(Boolean(legacySpatialTab));
+      expect(savedBoard).toEqual(persisted);
       const invited = current.members.find(
         ({ email }) => email === memberEmail,
       );
@@ -204,4 +234,4 @@ test("registered Unit 1: private bootstrap, two users, persistence and revocatio
       run.remaining();
     },
   );
-});
+}

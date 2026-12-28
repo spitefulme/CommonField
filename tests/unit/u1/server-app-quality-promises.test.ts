@@ -70,7 +70,7 @@ it("shares an outstanding membership termination, retries rejection, and clears 
   const activeSessionSql =
     "SELECT 1 FROM sessions WHERE id_digest=$1 AND revoked_at IS NULL AND absolute_expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp()";
   const activeMembershipSql =
-    "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2";
+    "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2 AND b.deleted_at IS NULL";
   let membershipRevoked = false;
   let revocationPending = false;
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
