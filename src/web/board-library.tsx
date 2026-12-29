@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { projectConnectorRoute, type ConnectorObject } from "../board-content/connector-geometry.js";
 import "./board-library.css";
@@ -198,6 +198,11 @@ function libraryTitle(form: Intent | undefined, deletedTeam: Team | undefined) {
   return deletedTeam ? "Deleted boards" : "Your boards";
 }
 
+function focusAfterRender(signal: AbortSignal | undefined, target: () => HTMLElement | null) {
+  if (!signal) return;
+  requestAnimationFrame(() => { if (!signal.aborted) target()?.focus(); });
+}
+
 export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, initialNotice }: {
   request: Request; teams: Team[]; csrf: string; name?: string; signOut: () => void; onAuthLost: () => void; initialNotice?: string;
 }) {
@@ -211,11 +216,12 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
   const [pending, setPending] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState<Command>();
   const scope = useRef<AbortController>(null);
+  const scopeTeams = useRef(teams);
   const active = useRef(false);
   const focus = useRef<HTMLElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const transport = useRef({ request, onAuthLost });
-  useEffect(() => { transport.current = { request, onAuthLost }; }, [request, onAuthLost]);
+  useLayoutEffect(() => { transport.current = { request, onAuthLost }; }, [request, onAuthLost]);
   const readBoards = async (team: Team, signal: AbortSignal) => {
     const response = await transport.current.request(collection(team), { signal });
     if (signal.aborted) return;
@@ -227,12 +233,24 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
     setRows(current => ({ ...current, [team.teamId]: boards }));
     setLoadErrors(current => ({ ...current, [team.teamId]: false }));
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController(); scope.current = controller;
+    active.current = false;
+    if (scopeTeams.current !== teams) {
+      scopeTeams.current = teams;
+      focus.current = null;
+      setRows({}); setLoadErrors({}); setDeletedTeam(undefined);
+      setIntent(undefined); setDraft(""); setIssue(""); setNotice("");
+      setUnconfirmed(undefined); setPending(false);
+    }
+    return () => controller.abort();
+  }, [teams]);
+  useEffect(() => {
+    const controller = scope.current;
+    if (!controller) return;
     for (const team of teams) void readBoards(team, controller.signal).catch(() => {
       if (!controller.signal.aborted) setLoadErrors(current => ({ ...current, [team.teamId]: true }));
     });
-    return () => controller.abort();
   }, [teams]);
   function enter(next: Intent) {
     focus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -241,7 +259,7 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
   function leave() {
     if (active.current) return;
     setIntent(undefined); setIssue("");
-    requestAnimationFrame(() => (focus.current?.isConnected ? focus.current : heading.current)?.focus());
+    focusAfterRender(scope.current?.signal, () => focus.current?.isConnected ? focus.current : heading.current);
   }
   async function submitCommand(path: string, command: Command, team: Team, signal: AbortSignal, fetchWithDeadline: Request) {
     let response: Response | undefined;
@@ -258,7 +276,8 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
     setIssue(message);
     if (response.status === 409 || response.status === 410 || response.status === 404) {
       await readBoards(team, signal).catch(() => {});
-      setIntent(undefined); setNotice(message); requestAnimationFrame(() => heading.current?.focus());
+      if (signal.aborted) return "stop";
+      setIntent(undefined); setNotice(message); focusAfterRender(signal, () => heading.current);
     }
     return "stop";
   }
@@ -270,6 +289,7 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
       if (posted !== "check") return posted;
     }
     const receipt = await fetchWithDeadline(`${boardApi(command.boardId)}/receipts/${command.operationId}`);
+    if (signal.aborted) return "stop";
     if (receipt.status === 401) { transport.current.onAuthLost(); return "stop"; }
     if (receipt.ok) {
       const value = await receipt.json();
@@ -297,12 +317,14 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
       setUnconfirmed(undefined); setIntent(undefined);
       if (intent.action === "restore") setDeletedTeam(undefined);
       setNotice({ create: "Board created.", rename: "Board renamed.", delete: "Board deleted.", restore: "Board restored." }[intent.action]);
-      requestAnimationFrame(() => heading.current?.focus());
+      focusAfterRender(signal, () => heading.current);
     } catch {
       if (!signal.aborted) { setUnconfirmed(command); setIssue(uncertainText); }
     } finally {
-      active.current = false;
-      if (!signal.aborted) setPending(false);
+      if (!signal.aborted) {
+        active.current = false;
+        setPending(false);
+      }
     }
   }
   const form = intent?.action === "create" || intent?.action === "rename" ? intent : undefined;
@@ -311,7 +333,7 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
   if (form) body = <BoardForm form={form} draft={draft} issue={issue} pending={pending} checking={Boolean(unconfirmed)}
     onDraft={value => { setDraft(value); setIssue(""); }} onWrite={checkOnly => { void write(checkOnly); }} onCancel={leave} />;
   else if (deletedTeam) body = <section className="library-team">
-        <button type="button" onClick={() => { setDeletedTeam(undefined); requestAnimationFrame(() => heading.current?.focus()); }}>‹ Back to Your boards</button>
+        <button type="button" onClick={() => { setDeletedTeam(undefined); focusAfterRender(scope.current?.signal, () => heading.current); }}>‹ Back to Your boards</button>
         <h2>{deletedTeam.name}</h2>
         {(rows[deletedTeam.teamId] ?? []).filter(board => board.lifecycle === "deleted").map(board => <article className="library-deleted" key={board.boardId}>
           <span>{board.title}</span><button type="button" aria-label={`Restore ${board.title}`} onClick={() => enter({ action: "restore", team: deletedTeam, board })}>Restore…</button>
@@ -323,7 +345,7 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
     {teams.map(team => <TeamBoards key={team.teamId} team={team} boards={rows[team.teamId]} failed={loadErrors[team.teamId]}
       onAction={enter} onRetry={() => {
         if (scope.current) void readBoards(team, scope.current.signal).catch(() => {});
-      }} onDeleted={() => { setDeletedTeam(team); requestAnimationFrame(() => heading.current?.focus()); }} />)}
+      }} onDeleted={() => { setDeletedTeam(team); focusAfterRender(scope.current?.signal, () => heading.current); }} />)}
   </>;
   return <section className="board-library">
     <header className="library-header"><div><span className="library-mark" aria-hidden="true" /><strong>Team board</strong>

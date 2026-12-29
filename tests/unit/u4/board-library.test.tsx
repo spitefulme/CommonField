@@ -21,6 +21,13 @@ function deferredResponse() {
   return { promise, resolve };
 }
 
+async function startRename(title: string, next: string) {
+  fireEvent.click(await screen.findByRole("button", { name: `More actions for ${title}` }));
+  fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: next } });
+  fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+}
+
 afterEach(() => { app.unmount(); cleanup(); vi.unstubAllGlobals(); history.replaceState(null, "", "/"); });
 
 async function enter(role: "member" | "administrator", withBoard = true, loseFirstRename: boolean | "not-committed" = false) {
@@ -114,6 +121,79 @@ it("does not read a receipt for a late failed write after the library scope is r
   expect(send?.signal?.aborted).toBe(true);
   await act(async () => pending.resolve(response({}, 503)));
   expect(request.mock.calls.map(([path]) => path)).toEqual([collection, lifecycle]);
+});
+
+it.each(["retired", "current"])("only reports a receipt 401 for the current scope (%s)", async scope => {
+  const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
+  const replacement = libraryTeams.parse([{ teamId: actor, name: "Replacement team", role: "member" }]);
+  const pending = deferredResponse();
+  const onAuthLost = vi.fn();
+  const replacementAuthLost = vi.fn();
+  const receiptStarted = vi.fn();
+  const request = vi.fn((path: string, init?: RequestInit) => {
+    if (path === collection && !init?.method) return Promise.resolve(response([date]));
+    if (path === `/api/teams/v1/teams/${actor}/boards`) return Promise.resolve(response([]));
+    if (path === lifecycle && init?.method === "POST") return Promise.resolve(response({}, 503));
+    if (path.startsWith(`/api/teams/v1/boards/${board}/receipts/`)) { receiptStarted(init?.signal); return pending.promise; }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  const props = { csrf: "toy-csrf", request, signOut: vi.fn() };
+  const view = render(<BoardLibrary {...props} teams={teams} onAuthLost={onAuthLost} />);
+  await startRename(date.title, "Updated title");
+  await waitFor(() => expect(receiptStarted).toHaveBeenCalledOnce());
+  const signal = receiptStarted.mock.calls[0]?.[0] as AbortSignal;
+  if (scope === "retired") view.rerender(<BoardLibrary {...props} teams={replacement} onAuthLost={replacementAuthLost} />);
+  expect(signal.aborted).toBe(scope === "retired");
+  await act(async () => pending.resolve(response({}, 401)));
+  expect(replacementAuthLost).not.toHaveBeenCalled();
+  expect(onAuthLost).toHaveBeenCalledTimes(scope === "current" ? 1 : 0);
+  if (scope === "retired") {
+    expect(screen.getByRole("heading", { name: "Your boards" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Replacement team" })).toBeTruthy();
+  } else {
+    expect(screen.getByRole("button", { name: "Save title" })).toHaveProperty("disabled", false);
+  }
+});
+
+it("does not let an old conflict refresh clear or unlock a replacement write", async () => {
+  const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
+  const replacement = libraryTeams.parse([{ teamId: actor, name: "Replacement team", role: "member" }]);
+  const nextBoard = "00000000-0000-4000-8000-000000000004";
+  const conflictRead = deferredResponse();
+  const nextWrite = deferredResponse();
+  const onAuthLost = vi.fn();
+  let originalReads = 0;
+  const request = vi.fn((path: string, init?: RequestInit) => {
+    if (path === collection) return ++originalReads === 1 ? Promise.resolve(response([date])) : conflictRead.promise;
+    if (path === lifecycle && init?.method === "POST") return Promise.resolve(response({}, 409));
+    if (path === `/api/teams/v1/teams/${actor}/boards`) return Promise.resolve(response([
+      { ...date, boardId: nextBoard, teamId: actor, title: "Replacement board" },
+    ]));
+    if (path === `/api/teams/v1/boards/${nextBoard}/lifecycle` && init?.method === "POST") return nextWrite.promise;
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  const props = { csrf: "toy-csrf", request, signOut: vi.fn(), onAuthLost };
+  const view = render(<BoardLibrary {...props} teams={teams} />);
+  await startRename(date.title, "Old title");
+  await waitFor(() => expect(originalReads).toBe(2));
+  const staleSignal = request.mock.calls.at(-1)?.[1]?.signal;
+  view.rerender(<BoardLibrary {...props} teams={replacement} />);
+  expect(staleSignal?.aborted).toBe(true);
+  await startRename("Replacement board", "New title");
+  const freshPost = request.mock.calls.at(-1)?.[1];
+  expect(freshPost?.method).toBe("POST");
+  await act(async () => conflictRead.resolve(response({}, 401)));
+  expect(onAuthLost).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox", { name: "Board title" })).toHaveProperty("value", "New title");
+  expect(screen.getByRole("button", { name: "Checking…" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(freshPost?.signal?.aborted).toBe(false);
+  fireEvent.submit(screen.getByRole("textbox", { name: "Board title" }).closest("form")!);
+  expect(request.mock.calls.filter(([path]) => path === `/api/teams/v1/boards/${nextBoard}/lifecycle`)).toHaveLength(1);
+  const command = JSON.parse(String(freshPost?.body));
+  await act(async () => nextWrite.resolve(response({ ...command, committedLifecycleRevision: "2", outcomeCode: "applied", status: "committed" })));
+  expect(await screen.findByRole("status")).toHaveProperty("textContent", "Board renamed.");
 });
 
 it("requires a valid title and creates from the empty workspace", async () => {
