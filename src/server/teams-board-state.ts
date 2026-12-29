@@ -43,7 +43,7 @@ async function withBoardCut<T>(
     if (!await admitted()) return null;
     const { rows: [cut] } = await db.query<Cut>(
       `SELECT name,lifecycle_revision,canvas_snapshot_revision,canvas_event_cursor
-       FROM public.boards WHERE id=$1 AND team_id=$2 FOR SHARE`,
+       FROM public.boards WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL FOR SHARE`,
       [origin.boardId, origin.teamId],
     );
     if (!cut) return null;

@@ -14,13 +14,14 @@ const A = id(1),
   note = id(6);
 const users = { alice: id(10), dana: id(11), bob: id(12), carol: id(13) };
 const activeMembershipSql =
-  "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2";
+  "SELECT 1 FROM memberships m JOIN boards b ON b.team_id=m.team_id WHERE m.user_id=$1 AND m.status='active' AND b.id=$2 AND b.deleted_at IS NULL";
 const origin = "https://board.example.test";
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const ok = (rows: object[] = []) => ({ rows, rowCount: rows.length });
 class Socket extends EventEmitter {
   messages: string[] = [];
   closed = false;
+  get readyState() { return this.closed ? 3 : 1; }
   send = vi.fn((m: string) => {
     if (this.closed) throw new Error("send_after_close");
     this.messages.push(m);
@@ -43,6 +44,7 @@ async function harness() {
   let loss: () => void = () => {};
   let current: object[] = [];
   let committed = false;
+  let pendingWrite = false;
   const teamForBoard = (board: unknown) =>
     board === B ? T2 : board === A || board === C ? T1 : undefined;
   const memberships = new Map([
@@ -64,6 +66,15 @@ async function harness() {
       );
     }
     if (sql.startsWith("SELECT pg_advisory_xact_lock_shared")) return ok();
+    if (sql === "SET LOCAL transaction_timeout = '2s'" || sql === "SET LOCAL lock_timeout = '1s'") return ok();
+    if (sql.startsWith("SELECT 1 FROM public.sessions")) {
+      const identity = Object.entries(users).find(([name]) => digest(name).equals(params[0] as Buffer));
+      return ok(identity?.[1] === params[1] ? [{}] : []);
+    }
+    if (sql.startsWith("SELECT b.lifecycle_revision FROM public.memberships"))
+      return ok(teamForBoard(params[0]) === params[1] && access(params[0], params[2]) ? [{ lifecycle_revision: "0" }] : []);
+    if (sql.startsWith("SELECT name,lifecycle_revision,canvas_snapshot_revision,canvas_event_cursor"))
+      return ok(teamForBoard(params[0]) === params[1] ? [{ name: "Board", lifecycle_revision: "0", canvas_snapshot_revision: "0", canvas_event_cursor: "0" }] : []);
     if (sql.includes("FROM writer_epoch"))
       return ok([{ generation: "17", owner_nonce: "owner" }]);
     if (sql.startsWith("SELECT GREATEST")) return ok([{ delay_ms: "60000" }]);
@@ -95,20 +106,14 @@ async function harness() {
     if (sql.startsWith("SELECT request_digest")) return ok();
     if (sql.startsWith("UPDATE sessions"))
       return ok([{ deadline_version: "2" }]);
-    if (sql === "BEGIN") {
-      committed = false;
-      return ok();
-    }
+    if (sql === "BEGIN") return ok();
     if (sql === "COMMIT") {
-      committed = true;
+      if (pendingWrite) committed = true;
+      pendingWrite = false;
       return ok();
     }
-    if (
-      sql === "ROLLBACK" ||
-      sql.startsWith("INSERT INTO") ||
-      sql.startsWith("UPDATE stickies")
-    )
-      return ok();
+    if (sql === "ROLLBACK") { pendingWrite = false; return ok(); }
+    if (sql.startsWith("INSERT INTO") || sql.startsWith("UPDATE stickies")) { pendingWrite = true; return ok(); }
     throw new Error(`Unexpected SQL: ${sql}`);
   });
   const app = createApp(
@@ -159,6 +164,7 @@ async function harness() {
     return socket;
   }
   const mutate = (boardId: string, kind: string, forge = B) => {
+    committed = false;
     current =
       kind === "create" || kind === "legacy"
         ? []
@@ -222,8 +228,7 @@ describe("real handlers board isolation with synthetic sockets", () => {
         c = await h.subscribe(C, "carol");
       const r = await h.mutate(A, kind);
       expect(r.statusCode, r.body).toBe(kind === "create" ? 201 : 200);
-      expect(a.messages).toHaveLength(1);
-      expect(peer.messages).toEqual(a.messages);
+      await vi.waitFor(() => { expect(a.messages).toHaveLength(1); expect(peer.messages).toEqual(a.messages); });
       expect(JSON.parse(a.messages[0]!).sticky).toEqual(r.json());
       expect.soft(b.messages, "cross-team foreign bytes").toEqual([]);
       expect
@@ -240,14 +245,14 @@ describe("real handlers board isolation with synthetic sockets", () => {
       expect(reverse.statusCode, reverse.body).toBe(
         kind === "create" ? 201 : 200,
       );
-      expect(b.messages.at(-1)).toContain("SOURCE_PRIVATE");
+      await vi.waitFor(() => expect(b.messages.at(-1)).toContain("SOURCE_PRIVATE"));
       expect.soft(a.messages).toHaveLength(1);
       expect.soft(c.messages).toEqual([]);
       const sameTeam = await h.mutate(C, kind, A);
       expect(sameTeam.statusCode, sameTeam.body).toBe(
         kind === "create" ? 201 : 200,
       );
-      expect(c.messages.at(-1)).toContain("SOURCE_PRIVATE");
+      await vi.waitFor(() => expect(c.messages.at(-1)).toContain("SOURCE_PRIVATE"));
       expect.soft(a.messages).toHaveLength(1);
       expect.soft(b.messages).toHaveLength(1);
       for (const [sql, params] of h.query.mock.calls)
@@ -264,9 +269,9 @@ describe("real handlers board isolation with synthetic sockets", () => {
     closed.close();
     const peer = await h.subscribe(A, "dana");
     expect((await h.mutate(A, "create")).statusCode).toBe(201);
+    await vi.waitFor(() => expect(peer.messages).toHaveLength(1));
     expect(closed.messages).toEqual([]);
     expect(denied.messages).toEqual([]);
-    expect(peer.messages).toHaveLength(1);
 
     const revoked = await h.subscribe(C, "carol");
     const otherTeam = await h.subscribe(B, "bob");

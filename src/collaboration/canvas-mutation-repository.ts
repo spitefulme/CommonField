@@ -159,7 +159,7 @@ export async function commitPositionGroup<C extends Connection>(
     await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       `commonfield:canvas-operation:${operationId}`,
     ]);
-    const board = await db.query("SELECT id FROM public.boards WHERE id=$1 AND team_id=$2 FOR UPDATE", scope);
+    const board = await db.query("SELECT id FROM public.boards WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL FOR UPDATE", scope);
     if (board.rowCount !== 1) return await finish({ status: "denied" });
 
     const prior = (await db.query<Receipt>(

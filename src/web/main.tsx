@@ -1,5 +1,6 @@
 import { flushSync } from "react-dom";
 import { boardCameraKey, clearBoardCamera } from "./navigation-policy.js";
+import { BoardLibrary, libraryTeams } from "./board-library.js";
 import { ToolIcon } from "./board-tool-icon.js";
 import { LegacyLeaseAuthorityLost, LegacyLeaseUnavailable, withLegacyTextLease } from "./legacy-text-lease.js";
 import React, { useEffect, useRef, useState } from "react";
@@ -256,7 +257,7 @@ function startLegacyBoardConnection({
   setDraft,
   intentionalSocketClose,
 }: {
-  mode: "login" | "bootstrap" | "invite" | "board";
+  mode: "login" | "bootstrap" | "invite" | "board" | "library";
   boardId: string;
   useCanonicalBoard: boolean;
   orderedLegacyBoard: React.RefObject<string | null>;
@@ -794,8 +795,10 @@ function startLegacyBoardConnection({
 }
 
 type LoadedLegacyBoard = {
+  name?: string;
   teamsCanvas?: string;
   legacyTextLease?: boolean;
+  legacySpatialTab?: string;
   eventCursor?: unknown;
   stickies?: Sticky[];
   sticky?: Sticky;
@@ -911,8 +914,20 @@ function invitationSendLabel(sending: boolean) {
   return sending ? "Sending…" : "Send invitation";
 }
 
+function boardShellClass(ownScreenOpen: boolean, inviteOpen: boolean, hasLibrary: boolean) {
+  const shell = shellClassName(ownScreenOpen, inviteOpen);
+  return hasLibrary ? `${shell} has-library` : shell;
+}
+
+function BoardShellTitle({ hasLibrary, canonical, title }: { hasLibrary: boolean; canonical: boolean; title: string }) {
+  return <h2 id="board-title" className="board-title-pill" aria-hidden={hasLibrary && canonical ? true : undefined}>
+    <span className="board-title-marker" aria-hidden="true" />
+    {hasLibrary ? title : " Team board"}
+  </h2>;
+}
+
 function App() {
-  const [mode, setMode] = useState<"login" | "bootstrap" | "invite" | "board">(
+  const [mode, setMode] = useState<"login" | "bootstrap" | "invite" | "board" | "library">(
     () => (location.pathname === "/bootstrap" ? "bootstrap" : "login"),
   );
   const [email, setEmail] = useState("");
@@ -922,6 +937,10 @@ function App() {
   const [csrf, setCsrf] = useState("");
   const [boardId, setBoardId] = useState("");
   const [actorId, setActorId] = useState("");
+  const [boardTitle, setBoardTitle] = useState("");
+  const [library, setLibrary] = useState<{
+    teams: z.infer<typeof libraryTeams>; displayName: string | undefined; notice: string | undefined;
+  }>();
 
   const [teamId, setTeamId] = useState("");
   const cameraKey = getShellCameraKey(actorId, teamId, boardId);
@@ -1187,6 +1206,7 @@ function App() {
     setRestoreFailed(false);
     clearBoardCamera(cameraKey);
     setActorId("");
+    setLibrary(undefined);
     entryGeneration.current++;
     intentionalSocketClose.current = true;
     clearSpatialScope();
@@ -1211,7 +1231,10 @@ function App() {
     setStatus("You no longer have access to this workspace.");
     return false;
   };
+  const legacySpatialTab = useRef<{ boardId: string; proof: string } | undefined>(undefined);
   const installLoadedLegacyBoard = (id: string, body: LoadedLegacyBoard) => {
+    legacySpatialTab.current = body.legacySpatialTab ? { boardId: id, proof: body.legacySpatialTab } : undefined;
+    setBoardTitle(body.name ?? "");
     const canonical =
       body.teamsCanvas === "teams-v1" &&
       body.legacyTextLease === true &&
@@ -1240,13 +1263,17 @@ function App() {
         y: (innerHeight - 60) / 2 - notes[0]!.y - 100,
       });
   };
-  const load = async (id: string, currentEntry: () => boolean, signal?: AbortSignal) => {
+  const load = async (id: string, currentEntry: () => boolean, signal?: AbortSignal, scopeTeam?: string) => {
     if (!currentEntry()) return false;
     if (typeof id !== "string" || !id) return denyBoard();
-    const r = await request(`/api/boards/${id}`, signal ? { signal } : {});
+    const teamQuery = scopeTeam ? `?team=${scopeTeam}` : "";
+    const r = await request(`/api/boards/${id}${teamQuery}`, signal ? { signal } : {});
     if (!currentEntry()) return false;
     if (!r.ok) {
-      if ([401, 403, 404].includes(r.status)) return denyBoard();
+      if ([401, 403, 404].includes(r.status)) {
+        if (scopeTeam && r.status === 404) return false;
+        return denyBoard();
+      }
       setStatus("Could not load this workspace. Please try again.");
       return false;
     }
@@ -1257,6 +1284,54 @@ function App() {
     }
     return true;
   };
+  const readLocation = () => {
+    const params = new URLSearchParams(location.search);
+    const selectedBoard = z.uuid().safeParse(params.get("board"));
+    const selectedTeam = z.uuid().safeParse(params.get("team"));
+    return selectedBoard.success && selectedTeam.success ? { boardId: selectedBoard.data, teamId: selectedTeam.data } : undefined;
+  };
+  type EntryBody = { actorId?: string; boardId?: string; teamId?: string; role?: string; csrf?: string;
+    members?: MemberRow[]; invitations?: Parameters<typeof invitationRow>[0][];
+    deliveryAvailable?: boolean; deliveryTransport?: string; teams?: unknown; displayName?: string };
+  function openLibrary(teams: z.infer<typeof libraryTeams>, displayName: string | undefined, missingSelection: boolean) {
+    setBoardId("");
+    setLibrary({ teams, displayName, notice: missingSelection ? "This board is no longer available." : undefined });
+    if (missingSelection) history.replaceState(null, "", "/");
+    setMode("library");
+  }
+  async function enterWorkspace(body: EntryBody, currentEntry: () => boolean, success: string, signal?: AbortSignal) {
+    if (!currentEntry()) return false;
+    const directory = libraryTeams.safeParse(body.teams);
+    const selected = directory.success ? readLocation() : undefined;
+    if (!directory.success && !body.boardId) return denyBoard();
+    const scope = selected && directory.success ? directory.data.find(team => team.teamId === selected.teamId) : undefined;
+    const id = directory.success ? scope && selected?.boardId : body.boardId;
+    setActorId(typeof body.actorId === "string" ? body.actorId : "");
+    setBoardId(id || "");
+    setTeamId(body.teamId ?? "");
+    setRole(body.role ?? "");
+    setCsrf(body.csrf ?? "");
+    setMembers(body.members ?? []);
+    setInvitations((body.invitations ?? []).map(invitationRow));
+    setDeliveryAvailable(body.deliveryAvailable === true);
+    setDeliveryTransport(body.deliveryTransport === "smtp" ? "smtp" : "local_capture");
+    if (directory.success) setLibrary({ teams: directory.data, displayName: body.displayName, notice: undefined });
+    if (id && await load(id, currentEntry, signal, scope?.teamId) && currentEntry()) {
+      intentionalSocketClose.current = false;
+      setMode("board"); setStatus(success); return true;
+    }
+    if (directory.success && currentEntry()) {
+      openLibrary(directory.data, body.displayName, Boolean(selected));
+      return true;
+    }
+    return false;
+  }
+  async function readWorkspaceSession(signal?: AbortSignal) {
+    const target = readLocation();
+    const init = signal ? { signal } : undefined;
+    const scoped = await request(target ? `/api/session?team=${target.teamId}` : "/api/session", init);
+    return target && scoped.status === 404 ? request("/api/session", init) : scoped;
+  }
   useEffect(() => {
     const generation = entryGeneration.current;
     const read = new AbortController();
@@ -1269,7 +1344,7 @@ function App() {
     };
     void (async () => {
       try {
-        const r = await request("/api/session", { signal: read.signal });
+        const r = await readWorkspaceSession(read.signal);
         if (!currentEntry()) return;
         if (!r.ok) {
           if (r.status === 403 || r.status === 404) denyBoard();
@@ -1278,29 +1353,7 @@ function App() {
         }
         const body = await r.json();
         if (!currentEntry()) return;
-        if (!body.boardId) {
-          denyBoard();
-          return;
-        }
-        setActorId(typeof body.actorId === "string" ? body.actorId : "");
-        setBoardId(body.boardId);
-        setTeamId(body.teamId ?? "");
-        setRole(body.role ?? "");
-        setCsrf(body.csrf ?? "");
-        setMembers(body.members ?? []);
-        setInvitations((body.invitations ?? []).map(invitationRow));
-        setDeliveryAvailable(body.deliveryAvailable === true);
-        setDeliveryTransport(
-          body.deliveryTransport === "smtp" ? "smtp" : "local_capture",
-        );
-        if (!await load(body.boardId, currentEntry, read.signal)) {
-          retryableFailure();
-          return;
-        }
-        if (currentEntry()) {
-          setMode("board");
-          setStatus("Session restored");
-        }
+        if (!await enterWorkspace(body, currentEntry, "Session restored", read.signal)) retryableFailure();
       } catch {
         retryableFailure();
       }
@@ -1357,24 +1410,11 @@ function App() {
     const body = await r.json();
     if (!currentEntry()) return;
     intentionalSocketClose.current = false;
-    const session = await request("/api/session");
+    const session = await readWorkspaceSession();
     const current = session.ok ? await session.json() : body;
     if (!currentEntry()) return;
-    setActorId(typeof current.actorId === "string" ? current.actorId : "");
-    setCsrf(current.csrf ?? body.csrf);
-    setBoardId(current.boardId ?? body.boardId);
-    setTeamId(current.teamId ?? body.teamId ?? "");
-    setRole(current.role ?? body.role ?? "");
-    setMembers(current.members ?? []);
-    setInvitations((current.invitations ?? []).map(invitationRow));
-    setDeliveryAvailable(current.deliveryAvailable === true);
-    setDeliveryTransport(
-      current.deliveryTransport === "smtp" ? "smtp" : "local_capture",
-    );
-    if (await load(current.boardId ?? body.boardId, currentEntry) && currentEntry()) {
-      setMode("board");
-      setStatus("Signed in");
-    }
+    await enterWorkspace({ ...current, csrf: current.csrf ?? body.csrf, teamId: current.teamId ?? body.teamId,
+      boardId: current.boardId ?? body.boardId, role: current.role ?? body.role }, currentEntry, "Signed in");
   };
   const invite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1467,6 +1507,7 @@ function App() {
       return;
     }
     denyBoard();
+    if (readLocation()) history.replaceState(null, "", "/");
     setStatus("Signed out");
   };
   const acceptInvitation = async (e: React.FormEvent) => {
@@ -1483,25 +1524,10 @@ function App() {
     if (!currentEntry()) return;
     if (!response.ok) return setStatus(body.code);
     setAcceptToken("");
-    const session = await request("/api/session");
+    const session = await readWorkspaceSession();
     const current = await session.json();
     if (!currentEntry()) return;
-    setActorId(typeof current.actorId === "string" ? current.actorId : "");
-    setCsrf(current.csrf ?? body.csrf);
-    setBoardId(current.boardId);
-    setTeamId(current.teamId);
-    setRole(current.role);
-    setMembers(current.members ?? []);
-    setInvitations((current.invitations ?? []).map(invitationRow));
-    setDeliveryAvailable(current.deliveryAvailable === true);
-    setDeliveryTransport(
-      current.deliveryTransport === "smtp" ? "smtp" : "local_capture",
-    );
-    if (await load(current.boardId, currentEntry) && currentEntry()) {
-      intentionalSocketClose.current = false;
-      setMode("board");
-      setStatus("Invitation accepted");
-    }
+    await enterWorkspace({ ...current, csrf: current.csrf ?? body.csrf }, currentEntry, "Invitation accepted");
   };
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1915,6 +1941,29 @@ function App() {
       mobileBaseline,
     });
   };
+  function newSpatialSubmission(note: Sticky, creating: boolean, operationKind: SpatialOperationKind, mobileBaseline: string | undefined) {
+    return {
+      boardId,
+      note: { ...note },
+      creating,
+      kind: operationKind,
+      mobileBaseline,
+      path: creating
+        ? `/api/boards/${boardId}/stickies`
+        : `/api/boards/${boardId}/stickies/${note.id}`,
+      method: creating ? "POST" : "PATCH",
+      body: JSON.stringify({
+        operationId: crypto.randomUUID(),
+        operationKind,
+        ...(operationKind !== "text" && legacySpatialTab.current?.boardId === boardId ? { legacySpatialTab: legacySpatialTab.current.proof } : {}),
+        text: note.text,
+        x: note.x,
+        y: note.y,
+        color: note.color,
+        expectedVersion: creating ? 0 : note.version,
+      }),
+    };
+  }
   const prepareSpatialSubmission = (
     note: Sticky,
     creating: boolean,
@@ -1966,26 +2015,7 @@ function App() {
       setStatus("Check the original pending save before retrying.");
       return;
     }
-    const submission = pending ?? {
-      boardId,
-      note: { ...note },
-      creating,
-      kind: operationKind,
-      mobileBaseline,
-      path: creating
-        ? `/api/boards/${boardId}/stickies`
-        : `/api/boards/${boardId}/stickies/${note.id}`,
-      method: creating ? "POST" : "PATCH",
-      body: JSON.stringify({
-        operationId: crypto.randomUUID(),
-        operationKind,
-        text: note.text,
-        x: note.x,
-        y: note.y,
-        color: note.color,
-        expectedVersion: creating ? 0 : note.version,
-      }),
-    };
+    const submission = pending ?? newSpatialSubmission(note, creating, operationKind, mobileBaseline);
     submittedSpatial.current.set(key, submission);
     const dispatchedVersions = deliveredLegacyNotes.current;
     return {
@@ -2020,6 +2050,13 @@ function App() {
       ({ response, body } = await dispatchSpatialSubmission(submission, scope, pending, replayOnly));
     } catch (error) {
       return handleSpatialTransportFailure(error, scope, pending, key, note);
+    }
+    if (body.code === "board_tab_stale") {
+      if (spatialScope.current === scope) {
+        submittedSpatial.current.delete(key);
+        setStatus("This board changed. Reopen it before editing again.");
+      }
+      return;
     }
     return applySpatialReceipt({ scope, response, body, note, key, submission, ordered, replayOnly, dispatchedVersions, durable, pending, operationKind, mobileBaseline });
   };
@@ -2533,7 +2570,9 @@ function App() {
   }, [mode]);
   return (
     <main className={`app-shell mode-${mode}`}>
-      {mode !== "board" && (
+      {mode === "library" && library && <BoardLibrary request={request} teams={library.teams} csrf={csrf}
+        name={library.displayName ?? ""} initialNotice={library.notice ?? ""} signOut={() => { void logout(); }} onAuthLost={denyBoard} />}
+      {mode !== "board" && mode !== "library" && (
         <section className="auth-shell">
           <div className="auth-card">
             <header className="auth-brand">
@@ -2685,16 +2724,14 @@ function App() {
       )}
       {mode === "board" && (
         <section
-          className={shellClassName(ownScreenOpen, inviteOpen)}
+          className={boardShellClass(ownScreenOpen, inviteOpen, Boolean(library))}
           aria-labelledby="board-title"
         >
           <output className="sr-only" aria-live="polite">
             {status}
           </output>
-          <h2 id="board-title" className="board-title-pill">
-            <span className="board-title-marker" aria-hidden="true" />
-            {" Team board"}
-          </h2>
+          {library && <a href="/" className="u4-library-return">← Your boards</a>}
+          <BoardShellTitle hasLibrary={Boolean(library)} canonical={useCanonicalBoard} title={boardTitle} />
           {!useCanonicalBoard && <p className="sr-only">
             Committed version:{" "}
             <output data-testid="version">{sticky?.version ?? 0}</output>
@@ -3513,6 +3550,31 @@ function App() {
                 </header>
                 <TeamAccessPanel
                   members={members}
+                  {...(library && role === "administrator" ? { removal: {
+                    teamName: library.teams.find(team => team.teamId === teamId)?.name ?? "This team",
+                    revoke: async id => {
+                      const response = await request(`/api/teams/${teamId}/members/${id}`, {
+                        method: "DELETE", headers: { "x-csrf-token": csrf }, body: "{}",
+                      });
+                      if (response.status === 409 && (await response.json()).code === "last_administrator") return "last_administrator";
+                      if (response.status === 401) denyBoard();
+                      if (!response.ok) throw new Error("membership_removal_unconfirmed");
+                      return "removed";
+                    },
+                    refresh: async () => {
+                      const generation = entryGeneration.current;
+                      const response = await request(`/api/session?team=${teamId}`);
+                      if (generation !== entryGeneration.current) return;
+                      if (response.status === 401) { denyBoard(); return; }
+                      if (response.status === 404) { location.assign("/"); return; }
+                      if (!response.ok) throw new Error("roster_unavailable");
+                      const fresh = await response.json();
+                      if (generation !== entryGeneration.current || fresh.teamId !== teamId) return;
+                      setMembers(fresh.members ?? []);
+                      setRole(fresh.role ?? "");
+                      setInvitations((fresh.invitations ?? []).map(invitationRow));
+                    },
+                  } } : {})}
                   invitations={invitations}
                   deliveryAvailable={deliveryAvailable}
                   deliveryTransport={deliveryTransport}

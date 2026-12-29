@@ -72,7 +72,7 @@ printf '%s\\n' docker "$*"
     for(const origin of ['http://board.example.com','https://board.example.com/','https://board.example.com/path','https://user@board.example.com','https://board.example.com?x=1','null','*']) expect(isAllowedPublicOrigin(origin)).toBe(false);
   });
   it('ships all ordered migrations and commits checksums with schema changes',()=>{
-    expect(readdirSync('migrations').filter(n=>n.endsWith('.sql')).sort().map(n=>n.slice(0,3))).toEqual(['001','002','003','004','005','006','007','008','009','010','011','012','013','014','015','016','017','018','019','020','021','022','023','024']);
+    expect(readdirSync('migrations').filter(n=>n.endsWith('.sql')).sort().map(n=>n.slice(0,3))).toEqual(['001','002','003','004','005','006','007','008','009','010','011','012','013','014','015','016','017','018','019','020','021','022','023','024','025','026']);
     const runner=read('docker/migrate.mjs');
     expect(runner).toContain('migration_checksum_mismatch');
     expect(runner).toContain('pg_advisory_lock');

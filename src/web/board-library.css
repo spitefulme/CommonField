@@ -1,0 +1,71 @@
+.app-shell.mode-library{max-width:none;padding:0;margin:0}
+.board-library{min-height:100dvh;background:#f5f7fa;color:#161b26;--library-line:#dce1e9;--library-action:#1753c1;font-family:inherit}
+.board-library button{border:1px solid var(--library-line);border-radius:9px;min-height:44px;padding:8px 14px;background:#fff;color:inherit;font:inherit;cursor:pointer}
+.board-library :is(a,button,input):focus-visible{outline:2px solid #161b26;outline-offset:3px}
+.board-library button:disabled{opacity:.55;cursor:not-allowed}
+.library-header{background:#fff;border-bottom:1px solid var(--library-line)}
+.library-header>div{max-width:1008px;margin:auto;display:flex;align-items:center;gap:10px;padding:9px 24px;min-height:64px}
+.library-header strong{font-size:16px;white-space:nowrap}
+.library-mark{width:14px;height:14px;border-radius:4px;background:#285dcc;flex:none}
+.library-account{margin-inline-start:auto;color:#454e5c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.library-body{width:min(960px,calc(100% - 48px));margin-inline:auto;padding:44px 0 60px}
+.library-body h1{font-size:30px;line-height:1.2;margin:0 0 26px;font-weight:650;outline-offset:3px}
+.library-team{margin-block:0 30px}
+.library-team-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.library-team h2{font-size:18px;margin:0;overflow-wrap:anywhere}
+.library-team-heading button{flex:none}
+.library-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;align-items:start}
+.library-card{position:relative;isolation:isolate;border:1px solid var(--library-line);border-radius:16px;background:#fff;min-width:0}
+.library-card-open{z-index:2}
+.library-preview{height:159px;border-radius:15px 15px 0 0;background:#ebeff4;display:grid;place-items:center;overflow:hidden;color:#4a5363;font-size:14px}
+.library-preview svg{width:100%;height:100%;min-height:0}
+.library-card-link{display:flex;min-height:63px;align-items:center;justify-content:space-between;padding:12px 18px;gap:10px;color:inherit;text-decoration:none;font-size:17px;line-height:1.3}
+.library-card-link::after{content:"";position:absolute;inset:0;border-radius:inherit}
+.library-card-link:focus-visible{outline:none!important}
+.library-card-link:focus-visible::after{outline:2px solid #161b26;outline-offset:2px}
+.library-card-link span{overflow-wrap:anywhere}
+.library-card-link svg{width:16px;height:16px;flex:none;color:#384356}
+.board-library .library-kebab{position:absolute;z-index:1;inset:9px 9px auto auto;width:44px;height:44px;border-radius:50%;display:grid;place-items:center;padding:0;background:rgba(255,255,255,.86);color:#161b26;border:0;box-shadow:inset 0 0 0 1px rgba(22,27,38,.14)}
+.library-kebab svg{width:16px;height:16px;fill:currentColor}
+.board-library .library-kebab:is([aria-expanded=true],:focus-visible){box-shadow:inset 0 0 0 2px #161b26;outline:none}
+.library-card-menu{position:absolute;z-index:2;top:59px;right:9px;width:min(176px,calc(100% - 18px));border:1px solid var(--library-line);border-radius:12px;background:#fff;padding:6px;box-shadow:0 10px 24px #161b2629}
+.library-card-menu[hidden]{display:none}
+.board-library .library-card-menu button{display:block;width:100%;text-align:left;border:0;padding-inline:10px}
+.library-card-menu button:hover{background:#edf1f7}
+.board-library .library-danger-text,.library-error{color:#a61b22}
+.library-empty,.library-deleted{background:#fff;border:1px solid var(--library-line);border-radius:12px;padding:16px}
+.library-empty p{margin:0 0 12px}
+.library-deleted{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;overflow-wrap:anywhere}
+.library-deleted-link{margin-top:14px}
+.board-library .library-primary{background:var(--library-action);color:#fff;border-color:var(--library-action)}
+.board-library .library-danger{background:#a61b22;border-color:#a61b22;color:#fff}
+.library-form-body{width:min(540px,calc(100% - 48px))}
+.library-form{display:grid;gap:10px}
+.library-form p{margin:0 0 10px}
+.library-form label{font-weight:550}
+.library-form input{border:1px solid #a8b2c1;border-radius:8px;min-height:48px;padding:8px 12px;font:inherit}
+.library-form input[aria-invalid=true]{border-color:#a61b22}
+.library-confirm{max-width:min(448px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid var(--library-line);border-radius:16px;color:inherit;box-shadow:0 12px 40px #161b2640}
+.library-confirm::backdrop{background:#161b2660}
+.library-confirm h2{margin:0;font-size:20px;overflow-wrap:anywhere}
+.library-confirm p{line-height:1.5}
+.library-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.u4-library-return{position:absolute;z-index:10;top:68px;left:16px;padding:10px 12px;border:1px solid #dce1e9;border-radius:8px;background:#fff;color:#161b26;text-decoration:none}
+.board-shell.has-library .composer-footer .composer-management-access{display:inline-block;position:static;width:auto;height:auto;min-height:44px;overflow:visible;padding:0 12px;clip:auto}
+@media(max-width:900px){.library-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){
+  .library-header>div{padding-inline:16px;min-height:56px}
+  .library-account{font-size:0}
+  .library-body,.library-form-body{width:calc(100% - 32px);padding-top:26px}
+  .library-body h1{font-size:26px;margin-bottom:22px}
+  .library-cards{grid-template-columns:1fr;gap:10px}
+  .library-card{min-height:64px;border-radius:12px;display:grid;grid-template-columns:68px minmax(0,1fr) 54px;align-items:center}
+  .library-preview{width:56px;height:40px;margin-inline-start:10px;border-radius:5px;font-size:8px;text-align:center}
+  .library-card-link{min-width:0;min-height:62px;padding:8px 6px 8px 8px;font-size:16px}
+  .board-library .library-kebab{position:relative;top:auto;right:auto;justify-self:center;align-self:end;margin-block-end:8px;background:#fff;border-radius:9px;box-shadow:inset 0 0 0 1px var(--library-line)}
+  .library-kebab svg{transform:rotate(90deg)}
+  /* Reserve a row when open. The menu starts in the 8px lower title padding,
+     leaving 4px below the trigger without covering the title or next card. */
+  .library-card-menu{position:relative;inset:auto;grid-column:1/-1;justify-self:end;margin:-4px 5px 8px 0}
+  .u4-library-return{top:54px;left:8px;line-height:20px;padding:5px 6px;font-size:12px}
+}

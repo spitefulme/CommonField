@@ -49,4 +49,14 @@ describe("generation-aware delivery drain", () => {
     expect(send).not.toHaveBeenCalled();
     registry.unsubscribe({ generation: 9n, boardId, active: true });
   });
+
+  it("routes a committed frame once across equivalent UUID spellings", () => {
+    const registry = new GenerationDeliveryRegistry();
+    registry.activate(9n);
+    const send = vi.fn();
+    const id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    registry.subscribe(9n, send, id.toUpperCase());
+    registry.deliver(9n, "committed", vi.fn(), id);
+    expect(send).toHaveBeenCalledExactlyOnceWith("committed");
+  });
 });

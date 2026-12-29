@@ -48,7 +48,7 @@ async function underBoard<T, Origin extends TeamsBoardOrigin>(
     await db.query("SET LOCAL lock_timeout = '1s'");
     if (await admitted(renewSession)) {
       const { rows: [board] } = await db.query<{ canvas_event_cursor: string }>(
-        "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 AND team_id=$2 FOR UPDATE",
+        "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL FOR UPDATE",
         [origin.boardId, origin.teamId],
       );
       if (board) {
@@ -219,7 +219,7 @@ export async function deliverTeamsConnection(
     const admission = await checkTeamsOrigin(db, origin);
     if ("denied" in admission) return admission.denied;
     const { rows: [board] } = await db.query<{ canvas_event_cursor: string }>(
-      "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 AND team_id=$2 FOR SHARE",
+      "SELECT canvas_event_cursor FROM public.boards WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL FOR SHARE",
       [origin.boardId, origin.teamId],
     );
     if (!board) return "membership_revoked";

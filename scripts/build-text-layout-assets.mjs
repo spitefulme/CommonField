@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { URL } from "node:url";
 import woff2 from "wawoff2";
 
@@ -29,3 +30,17 @@ for (const [subset, decoded] of assets)
   await writeFile(new URL(`${subset}.ttf`, target), decoded);
 await copyFile(new URL("LICENSE", origin), new URL("LICENSE", target));
 await copyFile(new URL("../src/web/lucide-LICENSE.txt", import.meta.url), new URL("../dist/web/lucide-LICENSE.txt", import.meta.url));
+
+const licenses = new URL("../dist/web/licenses/", import.meta.url);
+await mkdir(licenses, { recursive: true });
+await copyFile(new URL("../LICENSE", import.meta.url), new URL("commonfield-AGPL.txt", licenses));
+const require = createRequire(import.meta.url);
+const browserLicenses = ["react", "react-dom", "zod", "unicode-segmenter", "@cto.af/linebreak"].map(name =>
+  [name, new URL(`../node_modules/${name}/LICENSE`, import.meta.url)]);
+const reactDomRequire = createRequire(require.resolve("react-dom"));
+browserLicenses.push(["scheduler", reactDomRequire.resolve("scheduler/package.json").replace(/package\.json$/, "LICENSE")]);
+// unicode-trie-runtime 3.2.9 omits the license from npm. Retain the exact text
+// from the package's npm gitHead e82d02e5c6f6e5d6e6d66bd75ac0bb2cb397abef.
+browserLicenses.push(["@cto.af/unicode-trie-runtime", new URL("./licenses/unicode-trie-LICENSE.txt", import.meta.url)]);
+const browserNotices = await Promise.all(browserLicenses.map(async ([name, file]) => `${name}\n${await readFile(file, "utf8")}`));
+await writeFile(new URL("browser-dependencies.txt", licenses), browserNotices.join("\n\n"));

@@ -65,8 +65,8 @@ async function run(
 }
 
 describe("existing installation migration preflight", () => {
-  it("accepts the complete schema24 ledger with no DDL, grants or ledger writes", async () => {
-    expect(packaged).toHaveLength(24);
+  it("accepts the complete schema26 ledger with no DDL, grants or ledger writes", async () => {
+    expect(packaged).toHaveLength(26);
     const result = await run(packaged);
     expect(result.exit).toBe(0);
     expect(result.queries).toEqual([
@@ -85,7 +85,7 @@ describe("existing installation migration preflight", () => {
       : mode === "older" ? packaged.slice(0, -1)
       : mode === "gap" ? packaged.filter((_, i) => i !== 2)
       : mode === "checksum" ? packaged.map((row, i) => i === 0 ? { ...row, sha256: "0".repeat(64) } : row)
-      : [...packaged, { name: "025_future.sql", sha256: "a".repeat(64) }];
+      : [...packaged, { name: "027_future.sql", sha256: "a".repeat(64) }];
     const result = await run(ledger);
     expect(result.exit).toBe(1);
     expect(result.queries.every(sql => sql.startsWith("SELECT"))).toBe(true);
@@ -115,15 +115,25 @@ describe("existing installation migration preflight", () => {
   it("initializes a fresh empty database with every packaged migration exactly once", async () => {
     const result = await run(null, []);
     expect(result.exit).toBe(0);
-    expect(result.queries.filter(sql => sql === "BEGIN")).toHaveLength(24);
-    expect(result.queries.filter(sql => sql === "COMMIT")).toHaveLength(24);
+    expect(result.queries.filter(sql => sql === "BEGIN")).toHaveLength(26);
+    expect(result.queries.filter(sql => sql === "COMMIT")).toHaveLength(26);
     expect(mock.query.mock.calls.filter(call => call[0] === "INSERT INTO public.schema_migrations(name,sha256) VALUES($1,$2)")
       .map(call => call[1])).toEqual(packaged.map(row => [row.name, row.sha256]));
     expect(result.queries.find(sql => sql.startsWith("CREATE TABLE public.schema_migrations"))).toBeDefined();
     expect(mock.end).toHaveBeenCalledOnce();
   });
 
-  it("ordinary schema24 migration replay refreshes existing grants without SQL or ledger inserts", async () => {
+  it("upgrades the matching schema24 prefix with only the two Unit 4 migrations", async () => {
+    const result = await run(packaged.slice(0, 24), []);
+    expect(result.exit).toBe(0);
+    expect(result.queries.filter(sql => sql === "BEGIN")).toHaveLength(2);
+    expect(result.queries.filter(sql => sql === "COMMIT")).toHaveLength(2);
+    expect(mock.query.mock.calls.filter(call => call[0] === "INSERT INTO public.schema_migrations(name,sha256) VALUES($1,$2)").map(call => call[1])).toEqual([
+      ["025_board_lifecycle.sql", packaged[24]!.sha256], ["026_login_attempt_limits.sql", packaged[25]!.sha256],
+    ]);
+  });
+
+  it("ordinary schema26 migration replay refreshes existing grants without SQL or ledger inserts", async () => {
     const result = await run(packaged, []);
     expect(result.exit).toBe(0);
     expect(result.queries).not.toContain("BEGIN");

@@ -1,0 +1,19 @@
+.board-about {
+  box-sizing: border-box;
+  width: min(400px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 20px;
+  overflow: auto;
+  border: 1px solid #e2e5ea;
+  border-radius: 12px;
+  color: #161b26;
+  background: white;
+}
+
+.board-about::backdrop { background: rgb(22 27 38 / 24%); }
+.board-about h2 { margin: 0; font-size: 18px; }
+.board-about ul { padding-inline-start: 20px; }
+.board-about li + li { margin-top: 8px; }
+.board-about a { color: #1d4ed8; }
+.board-about form { text-align: end; }
+.board-about button { min-width: 64px; min-height: 44px; }

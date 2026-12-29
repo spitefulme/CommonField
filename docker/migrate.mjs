@@ -55,6 +55,7 @@ try {
       if(!/^[a-z_]+$/.test(tablename)) throw new Error('invalid_table');
       await db.query(`GRANT SELECT,INSERT,UPDATE,DELETE ON ${tablename} TO commonfield_app`);
     }
+    await db.query('GRANT SELECT (name, sha256) ON public.schema_migrations TO commonfield_app');
     await db.query('GRANT SELECT ON writer_epoch TO commonfield_app');
     await db.query('GRANT SELECT,UPDATE ON writer_epoch TO commonfield_writer');
     await db.query('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO commonfield_app');

@@ -11,7 +11,7 @@ const target=proxyQA?'https://qa-proxy:8443':'http://127.0.0.1:4173';
 // Self-signed acceptance is restricted to this explicit disposable QA path.
 const transport=proxyQA?async(url,options)=>new Promise((resolve,reject)=>{
  const req=https.request(url,{...options,servername:"localhost",headers:{...options.headers,host:"localhost:8443"},rejectUnauthorized:false},res=>{
-   let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,headers:{get:name=>Array.isArray(res.headers[name])?res.headers[name][0]:res.headers[name]},text:async()=>body,json:async()=>JSON.parse(body)}));
+   let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,headers:{get:name=>(Array.isArray(res.headers[name])?res.headers[name][0]:res.headers[name])??null},text:async()=>body,json:async()=>JSON.parse(body)}));
  });req.on('error',reject);req.end(options.body);
 }):fetch;
 let cookie='',csrf='';
@@ -51,9 +51,12 @@ try {
  const session=await login.json();csrf=session.csrf;
  const renewed=await request('/api/session');assert.equal(renewed.status,200);csrf=(await renewed.json()).csrf;
  const board=await request(`/api/boards/${session.boardId}`);assert.equal(board.status,200);
+ const {legacySpatialTab}=await board.json();
+ assert.ok(typeof legacySpatialTab==='string' && /^[a-f0-9]{32}\.[a-f0-9]{64}$/.test(legacySpatialTab),'board returned no valid spatial tab proof');
  const payload={operationId:randomUUID(),text:'Portable install smoke',expectedVersion:0,x:100,y:100,color:'blue'};
- assert.equal((await request(`/api/boards/${session.boardId}/stickies`,'POST',payload,true)).status,403);
- const sticky=await request(`/api/boards/${session.boardId}/stickies`,'POST',payload);assert.equal(sticky.status,201);
+ assert.equal((await request(`/api/boards/${session.boardId}/stickies`,'POST',{...payload,legacySpatialTab},true)).status,403);
+ assert.equal((await request(`/api/boards/${session.boardId}/stickies`,'POST',payload)).status,409);
+ const sticky=await request(`/api/boards/${session.boardId}/stickies`,'POST',{...payload,legacySpatialTab});assert.equal(sticky.status,201);
  const saved=await sticky.json();assert.ok(JSON.stringify(saved).includes('Portable install smoke'));
  const wsResult=(offered)=>new Promise((resolve,reject)=>{
    const ws=new WebSocket(`${target.replace(/^http/,'ws')}/ws/boards/${session.boardId}`,[`commonfield-csrf.${csrf}`],{...(proxyQA?{rejectUnauthorized:false,servername:"localhost"}:{}),headers:{cookie,origin:offered,...(proxyQA?{host:"localhost:8443"}:{})}});
