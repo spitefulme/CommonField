@@ -119,27 +119,63 @@ export async function readLifecycleOutcome(db: PoolClient, actorId: string, boar
   return { operationId, state: "committed" as const, receiptKind: "board-lifecycle" as const, outcome: project(row, true) };
 }
 
+type LifecycleScope = { actorId: string; teamId: string; role: TeamRole };
+
+function rejectLifecycleCommand(command: Command, role: TeamRole) {
+  if (adminAction(command.action) && role !== "administrator") return missing;
+  if ("confirmedBoardId" in command && command.confirmedBoardId !== command.boardId)
+    return { status: 422, code: "invalid_lifecycle" } as const;
+  return undefined;
+}
+
+function lifecycleDigest(command: Command, scope: LifecycleScope, key: Buffer) {
+  return createHmac("sha256", key).update(JSON.stringify(["board-lifecycle/v1", scope.actorId, scope.teamId,
+    command.action, command.operationId, command.boardId, "expectedRevision" in command ? command.expectedRevision : null,
+    "title" in command ? command.title : null, "confirmedBoardId" in command ? command.confirmedBoardId : null])).digest();
+}
+
+function replayLifecycleReceipt(board: Board | undefined, receipt: Receipt, command: Command, scope: LifecycleScope, digest: Buffer) {
+  const { actorId, teamId, role } = scope;
+  if (!board || board.purged_at || (board.deleted_at && (!board.retained || role !== "administrator")) ||
+      receipt.actor_id !== actorId || receipt.team_id !== teamId || receipt.board_id !== command.boardId ||
+      (adminAction(receipt.action) && role !== "administrator")) return missing;
+  return timingSafeEqual(receipt.request_digest, digest) ? { outcome: project(receipt, true), fence: false } : conflict;
+}
+
+type Update = Exclude<Command, { action: "create" }>;
+function rejectLifecycleUpdate(board: Board | undefined, command: Update, role: TeamRole) {
+  if (!board || board.purged_at) return missing;
+  if (command.action === "restore" && board.deleted_at && !board.retained) return unavailable;
+  if (board.deleted_at && (role !== "administrator" || command.action === "rename")) return missing;
+  if (board.lifecycle_revision !== command.expectedRevision || (!!board.deleted_at !== (command.action === "restore"))) return conflict;
+  return undefined;
+}
+
+function updateLifecycleBoard(db: PoolClient, command: Update, retentionDays: number) {
+  const { action, boardId } = command;
+  if (action === "rename") return db.query<{ lifecycle_revision: string }>(
+    "UPDATE public.boards SET name=$2,lifecycle_revision=lifecycle_revision+1 WHERE id=$1 RETURNING lifecycle_revision", [boardId, command.title]);
+  if (action === "delete") return db.query<{ lifecycle_revision: string }>(`WITH cut AS (SELECT clock_timestamp() AS at)
+    UPDATE public.boards SET deleted_at=cut.at,restore_until=cut.at+($2::int * interval '24 hours'),lifecycle_revision=lifecycle_revision+1
+    FROM cut WHERE id=$1 RETURNING lifecycle_revision`, [boardId, retentionDays]);
+  return db.query<{ lifecycle_revision: string }>(`UPDATE public.boards SET deleted_at=NULL,restore_until=NULL,lifecycle_revision=lifecycle_revision+1
+    WHERE id=$1 AND restore_until>clock_timestamp() RETURNING lifecycle_revision`, [boardId]);
+}
+
 // Caller holds current session/member authority. The operation lock is shared
 // by retries even before a create has a board row. The board lock orders every
 // other lifecycle transition with content edits and subscription delivery.
 export async function executeLifecycle(db: PoolClient, command: Command,
-  scope: { actorId: string; teamId: string; role: TeamRole }, key: Buffer, retentionDays: number) {
+  scope: LifecycleScope, key: Buffer, retentionDays: number) {
   const { action, operationId, boardId } = command;
   const { actorId, teamId, role } = scope;
-  if (adminAction(action) && role !== "administrator") return missing;
-  if ("confirmedBoardId" in command && command.confirmedBoardId !== boardId) return { status: 422, code: "invalid_lifecycle" } as const;
+  const denied = rejectLifecycleCommand(command, role);
+  if (denied) return denied;
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended('commonfield:board-lifecycle:' || $1,0))", [operationId]);
   const board = await lockBoard(db, boardId, teamId, true);
-  const digest = createHmac("sha256", key).update(JSON.stringify(["board-lifecycle/v1", actorId, teamId,
-    action, operationId, boardId, "expectedRevision" in command ? command.expectedRevision : null,
-    "title" in command ? command.title : null, "confirmedBoardId" in command ? command.confirmedBoardId : null])).digest();
+  const digest = lifecycleDigest(command, scope, key);
   const receipt = await loadReceipt(db, operationId);
-  if (receipt) {
-    if (!board || board.purged_at || (board.deleted_at && (!board.retained || role !== "administrator")) ||
-        receipt.actor_id !== actorId || receipt.team_id !== teamId || receipt.board_id !== boardId ||
-        (adminAction(receipt.action) && role !== "administrator")) return missing;
-    return timingSafeEqual(receipt.request_digest, digest) ? { outcome: project(receipt, true), fence: false } : conflict;
-  }
+  if (receipt) return replayLifecycleReceipt(board, receipt, command, scope, digest);
   let committedRevision: string;
   if (action === "create") {
     if (board) return conflict;
@@ -148,17 +184,9 @@ export async function executeLifecycle(db: PoolClient, command: Command,
     if (!created.rowCount) return missing;
     committedRevision = "1";
   } else {
-    if (!board || board.purged_at) return missing;
-    if (action === "restore" && board.deleted_at && !board.retained) return unavailable;
-    if (board.deleted_at && (role !== "administrator" || action === "rename")) return missing;
-    if (board.lifecycle_revision !== command.expectedRevision || (!!board.deleted_at !== (action === "restore"))) return conflict;
-    const update = action === "rename" ? await db.query<{ lifecycle_revision: string }>(
-      "UPDATE public.boards SET name=$2,lifecycle_revision=lifecycle_revision+1 WHERE id=$1 RETURNING lifecycle_revision", [boardId, command.title]) :
-      action === "delete" ? await db.query<{ lifecycle_revision: string }>(`WITH cut AS (SELECT clock_timestamp() AS at)
-        UPDATE public.boards SET deleted_at=cut.at,restore_until=cut.at+($2::int * interval '24 hours'),lifecycle_revision=lifecycle_revision+1
-        FROM cut WHERE id=$1 RETURNING lifecycle_revision`, [boardId, retentionDays]) :
-      await db.query<{ lifecycle_revision: string }>(`UPDATE public.boards SET deleted_at=NULL,restore_until=NULL,lifecycle_revision=lifecycle_revision+1
-        WHERE id=$1 AND restore_until>clock_timestamp() RETURNING lifecycle_revision`, [boardId]);
+    const refusal = rejectLifecycleUpdate(board, command, role);
+    if (refusal) return refusal;
+    const update = await updateLifecycleBoard(db, command, retentionDays);
     if (!update.rows[0]) return unavailable;
     committedRevision = update.rows[0].lifecycle_revision;
     if (adminAction(action)) {

@@ -9,8 +9,9 @@ let packaged: Promise<string[]> | undefined;
 // and proves it can resolve the feature's writable relations and executable ABI.
 export async function assertInstalledUnit4Schema(pool: Pick<Pool, "query">) {
   try {
-    const expected = await (packaged ??= Promise.all(names.map(async name =>
-      createHash("sha256").update(await readFile(`migrations/${name}`)).digest("hex"))));
+    packaged ??= Promise.all(names.map(async name =>
+      createHash("sha256").update(await readFile(`migrations/${name}`)).digest("hex")));
+    const expected = await packaged;
     const installed = await pool.query<{ name: string; sha256: string }>(
       "SELECT name,sha256 FROM public.schema_migrations WHERE name=ANY($1::text[]) ORDER BY name", [names]);
     if (installed.rows.length !== names.length || installed.rows.some((row, i) => row.name !== names[i] || row.sha256 !== expected[i]))

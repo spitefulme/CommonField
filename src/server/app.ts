@@ -1735,7 +1735,7 @@ export function createApp(
         [auth.sessionDigest],
       );
       if (!session.rowCount) {
-        if (!committed.has(client)) await client.query("ROLLBACK");
+        await rollbackUncommitted(client);
         return reply.code(401).send({ code: "authentication_required" });
       }
       board = await client.query<{
@@ -1797,6 +1797,13 @@ export function createApp(
       deliveryTransport: options.deliveryTransport ?? "local_capture",
     };
   });
+  type LegacyBoardCut = { canvas_event_cursor: string; lifecycle_revision: string };
+  function legacyBoardCutFields(cut: LegacyBoardCut | undefined, sessionDigest: Buffer, boardId: string) {
+    if (!cut) return {};
+    const nonce = randomBytes(16).toString("hex");
+    return { legacyTextLease: true, eventCursor: cut.canvas_event_cursor, teamsCanvas: "teams-v1",
+      legacySpatialTab: `${nonce}.${spatialTabTag(sessionDigest, boardId, cut.lifecycle_revision, nonce).toString("hex")}` };
+  }
   app.get<{ Params: { boardId: string }; Querystring: { team?: string } }>(
     "/api/boards/:boardId",
     async (request, reply) => {
@@ -1827,7 +1834,7 @@ export function createApp(
           return reply.code(404).send({ code: "board_not_found" });
         }
         const row = result.rows[0];
-        const cut = receiptDigestKey ? (await client.query<{ canvas_event_cursor: string; lifecycle_revision: string }>(
+        const cut = receiptDigestKey ? (await client.query<LegacyBoardCut>(
           "SELECT canvas_event_cursor,lifecycle_revision FROM public.boards WHERE id=$1 AND deleted_at IS NULL FOR SHARE", [request.params.boardId],
         )).rows[0] : undefined;
         if (receiptDigestKey && !cut) {
@@ -1847,12 +1854,10 @@ export function createApp(
         }));
         if (!(await commitActivity(client, auth, reply))) return reply;
         if (cut) reply.header("Cache-Control", "no-store");
-        const nonce = cut && randomBytes(16).toString("hex");
         return {
           id: row.id,
           name: row.name,
-          ...(cut && nonce ? { legacyTextLease: true, eventCursor: cut.canvas_event_cursor, teamsCanvas: "teams-v1",
-            legacySpatialTab: `${nonce}.${spatialTabTag(auth.sessionDigest, row.id, cut.lifecycle_revision, nonce).toString("hex")}` } : {}),
+          ...legacyBoardCutFields(cut, auth.sessionDigest, row.id),
           stickies,
           sticky: stickies[0] ?? null,
         };
@@ -2526,6 +2531,10 @@ export function createApp(
     }
   }
 
+  function snapshotCutDiagnostic(layout: Awaited<ReturnType<typeof loadTextLayout>>) {
+    return layout ? "cut-start" : "cut-start-no-layout";
+  }
+
   async function teamsBoardRead(
     request: FastifyRequest<{ Params: { boardId: string; operationId?: string } }>,
     reply: FastifyReply,
@@ -2578,7 +2587,7 @@ export function createApp(
         if (action === "snapshot") {
           diagnostic("layout-start");
           const layout = await loadTextLayout();
-          diagnostic(layout ? "cut-start" : "cut-start-no-layout");
+          diagnostic(snapshotCutDiagnostic(layout));
           result = await readAuthorizedTeamsSnapshot(client, origin, layout, recordDenial);
           recordSnapshotPresenceRefresh(request, result, denial, permit, origin);
         } else if (action === "tab") {
@@ -2676,7 +2685,7 @@ export function createApp(
       if (!input.success || create !== (input.data.action === "create") || (!create && input.data.boardId !== targetId.data.toLowerCase()))
         return reply.code(422).send({ code: "invalid_lifecycle" });
       const result = await executeLifecycle(client, input.data, { actorId: auth.userId, teamId, role }, receiptDigestKey, boardRetentionDays);
-      if (result.code !== undefined) return reply.code(result.status).send({ code: result.code });
+      if ("code" in result) return reply.code(result.status).send({ code: result.code });
       const renewed = await renewSession(client, auth.sessionDigest);
       if (!renewed.allowed) return reply.code(401).send({ code: "authentication_required" });
       const fence = result.fence ? captureDeletedBoardFence(input.data.boardId) : undefined;
@@ -3145,7 +3154,7 @@ export function createApp(
     };
     let sessionExpiryTimer: ReturnType<typeof setTimeout> | undefined;
     let hardExpiryTimer: ReturnType<typeof setTimeout> | undefined;
-    const liveness: { stopWatch?: (() => void) | undefined; timer?: ReturnType<typeof setInterval> } = {};
+    const liveness: { stopWatch: (() => void) | undefined; timer?: ReturnType<typeof setInterval> } = { stopWatch: undefined };
     const currentPermit = () => ownsPermit(permit);
     const invalidate = (code: number, reason: string) => {
       subscription.invalidated = true;
