@@ -10,7 +10,7 @@ This is a source release for self-hosting. Run one application replica. Keep the
 
 Copyright (C) 2026 Guillermo Moreno.
 
-CommonField is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) and [NOTICE](NOTICE). Modified network services must offer their users the corresponding source under section 13. Third-party dependencies and assets retain their own licences and notices, including the Lucide notice in `src/web/lucide-LICENSE.txt`.
+CommonField is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) and [NOTICE](NOTICE). On a board, open **More → About CommonField** for source and licence links. Modified network services must offer their users the source corresponding to their running version under section 13. Third-party dependencies and assets retain their own licences and notices, including [HarfBuzz and harfbuzzjs](src/web/public/licenses/harfbuzz-notices.txt) and [Lucide](src/web/lucide-LICENSE.txt). The HarfBuzz notice is the aggregate from the verified v2 build-source companion, with trailing whitespace normalized; it includes the retained Unicode and toolchain notices.
 
 ## Local installation
 

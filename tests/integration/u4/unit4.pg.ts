@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Pool } from "pg";
 import argon2 from "argon2";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { chromium, expect as browserExpect } from "@playwright/test";
+import { chromium, expect as browserExpect, type Locator, type Page } from "@playwright/test";
 import type { WebSocket } from "ws";
 import { createApp } from "../../../src/server/app.js";
 
@@ -22,6 +22,88 @@ const origin = "http://127.0.0.1:4412";
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const oldPassword = "Toy account password original";
 const database = "commonfield_u4_fixture";
+
+async function exerciseBoardAbout(page: Page, evidence: string) {
+  const more = page.getByRole("button", { name: "More", exact: true });
+  const menu = page.getByRole("menu", { name: "More actions" });
+  const about = menu.getByRole("menuitem", { name: "About CommonField", exact: true });
+  const dialog = page.getByRole("dialog", { name: "About CommonField", exact: true });
+  const source = page.getByRole("link", { name: "Source code", exact: true });
+  const close = dialog.getByRole("button", { name: "Close", exact: true });
+  const boardUrl = page.url();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await browserExpect(source).toHaveCount(0);
+  await more.focus();
+  await page.keyboard.press("ArrowDown");
+  await browserExpect(menu.getByRole("menuitem", { name: "Invite a member" })).toBeVisible();
+  await browserExpect(menu.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+  await browserExpect(about).toBeVisible({ timeout: 3000 });
+  await page.keyboard.press("End");
+  await browserExpect(about).toBeFocused();
+  await page.keyboard.press("Enter");
+  await browserExpect(dialog).toBeVisible();
+  await browserExpect(menu).toHaveCount(0);
+  await browserExpect(source).toHaveAttribute("href", "https://github.com/spitefulme/CommonField");
+  await browserExpect(source).toBeFocused();
+  await verifyAboutNotices(dialog, page);
+  await page.screenshot({ path: join(evidence, "about-1440.png") });
+  await page.keyboard.press("Escape");
+  await browserExpect(dialog).toHaveCount(0);
+  await browserExpect(more).toBeFocused();
+  await browserExpect(source).toHaveCount(0);
+
+  await page.setViewportSize({ width: 320, height: 650 });
+  const touch = await page.context().newCDPSession(page);
+  try {
+    await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    for (const target of [more, about]) {
+      await browserExpect(target).toBeVisible();
+      const box = await target.boundingBox();
+      if (!box) throw new Error("Mobile board action is not visible");
+      await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+      await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
+  } finally {
+    await touch.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await touch.detach();
+  }
+  await browserExpect(dialog).toBeVisible();
+  const box = await dialog.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(320);
+  expect(box!.y + box!.height).toBeLessThanOrEqual(650);
+  await page.screenshot({ path: join(evidence, "about-320.png") });
+  await close.click();
+  await browserExpect(dialog).toHaveCount(0);
+  await browserExpect(more).toBeFocused();
+  expect(page.url()).toBe(boardUrl);
+  await page.setViewportSize({ width: 320, height: 844 });
+}
+
+async function verifyAboutNotices(dialog: Locator, page: Page) {
+  const notices = [
+    ["AGPL license", "GNU AFFERO GENERAL PUBLIC LICENSE"],
+    ["HarfBuzz and harfbuzzjs notices", "The harfbuzzjs project authors"],
+    ["Inter font license", "SIL OPEN FONT LICENSE"],
+    ["Lucide icon license", "Lucide"],
+    ["Other browser dependency notices", "unicode-segmenter"],
+  ] as const;
+  for (const [name, text] of notices) {
+    const link = dialog.getByRole("link", { name, exact: true });
+    await page.keyboard.press("Tab");
+    await browserExpect(link).toBeFocused();
+    const href = await link.getAttribute("href");
+    expect(href).toMatch(/^\//);
+    const response = await page.request.get(`${origin}${href}`);
+    expect(response.ok()).toBe(true);
+    expect(response.headers()["content-type"]).not.toContain("text/html");
+    expect(await response.text()).toContain(text);
+  }
+  await page.keyboard.press("Tab");
+  await browserExpect(dialog.getByRole("button", { name: "Close", exact: true })).toBeFocused();
+}
 
 // Never use ambient database settings. This suite requires a fresh, Unix-only fixture.
 describe("Unit 4 isolated PostgreSQL", () => {
@@ -729,6 +811,7 @@ describe("Unit 4 isolated PostgreSQL", () => {
         await Promise.all([page.waitForURL(`**/?team=${teamId}&board=${secondId}`),
           page.mouse.click(secondPreview.x + secondPreview.width / 2, secondPreview.y + secondPreview.height / 2)]);
         await browserExpect(page.locator("#board-title")).toHaveText(secondTitle);
+        await exerciseBoardAbout(page, evidence);
         await page.goBack();
         await browserExpect(link).toBeVisible();
         let cancellations = 0;

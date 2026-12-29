@@ -45,6 +45,7 @@ import {
   type TextLayoutV1,
 } from "../board-content/text-layout-v1.js";
 import { BoardActionMenu, LineChoice } from "./teams-board-menu.js";
+import { BoardAbout } from "./board-about.js";
 import {
   FittedStickyText,
   stickyFitBorder,
@@ -870,6 +871,7 @@ function SnapshotCanvas({
   const [drawerFilter, setDrawerFilter] = useState("");
   const [pickingTarget, setPickingTarget] = useState(false);
   const drawerEntry = useRef<HTMLButtonElement>(null);
+  const aboutDialog = useRef<HTMLDialogElement>(null);
   const moreTouch = useRef<{ id: number; x: number; y: number } | undefined>(
     undefined,
   );
@@ -5110,6 +5112,12 @@ function SnapshotCanvas({
                   <ToolIcon name="sign-out" /> Sign out
                 </button>
               )}
+              <button type="button" role="menuitem" onClick={() => {
+                setMoreOpen(false);
+                aboutDialog.current?.showModal();
+              }}>
+                About CommonField
+              </button>
             </BoardActionMenu>
           )}
           {boardShell && drawerOpen && !inviteOpen && (
@@ -5714,7 +5722,10 @@ function SnapshotCanvas({
       )}
     </section>
   );
-  return renderScene();
+  return <>
+    {renderScene()}
+    {boardShell && live && <BoardAbout ref={aboutDialog} onClose={() => drawerEntry.current?.focus()} />}
+  </>;
 }
 
 // A new board/team gets a new view-local selection and viewport. Snapshot
