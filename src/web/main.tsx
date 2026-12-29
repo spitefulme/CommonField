@@ -914,6 +914,18 @@ function invitationSendLabel(sending: boolean) {
   return sending ? "Sending…" : "Send invitation";
 }
 
+function boardShellClass(ownScreenOpen: boolean, inviteOpen: boolean, hasLibrary: boolean) {
+  const shell = shellClassName(ownScreenOpen, inviteOpen);
+  return hasLibrary ? `${shell} has-library` : shell;
+}
+
+function BoardShellTitle({ hasLibrary, canonical, title }: { hasLibrary: boolean; canonical: boolean; title: string }) {
+  return <h2 id="board-title" className="board-title-pill" aria-hidden={hasLibrary && canonical ? true : undefined}>
+    <span className="board-title-marker" aria-hidden="true" />
+    {hasLibrary ? title : " Team board"}
+  </h2>;
+}
+
 function App() {
   const [mode, setMode] = useState<"login" | "bootstrap" | "invite" | "board" | "library">(
     () => (location.pathname === "/bootstrap" ? "bootstrap" : "login"),
@@ -927,7 +939,7 @@ function App() {
   const [actorId, setActorId] = useState("");
   const [boardTitle, setBoardTitle] = useState("");
   const [library, setLibrary] = useState<{
-    teams: z.infer<typeof libraryTeams>; displayName?: string | undefined; notice?: string | undefined;
+    teams: z.infer<typeof libraryTeams>; displayName: string | undefined; notice: string | undefined;
   }>();
 
   const [teamId, setTeamId] = useState("");
@@ -1254,7 +1266,8 @@ function App() {
   const load = async (id: string, currentEntry: () => boolean, signal?: AbortSignal, scopeTeam?: string) => {
     if (!currentEntry()) return false;
     if (typeof id !== "string" || !id) return denyBoard();
-    const r = await request(`/api/boards/${id}${scopeTeam ? `?team=${scopeTeam}` : ""}`, signal ? { signal } : {});
+    const teamQuery = scopeTeam ? `?team=${scopeTeam}` : "";
+    const r = await request(`/api/boards/${id}${teamQuery}`, signal ? { signal } : {});
     if (!currentEntry()) return false;
     if (!r.ok) {
       if ([401, 403, 404].includes(r.status)) {
@@ -1280,6 +1293,12 @@ function App() {
   type EntryBody = { actorId?: string; boardId?: string; teamId?: string; role?: string; csrf?: string;
     members?: MemberRow[]; invitations?: Parameters<typeof invitationRow>[0][];
     deliveryAvailable?: boolean; deliveryTransport?: string; teams?: unknown; displayName?: string };
+  function openLibrary(teams: z.infer<typeof libraryTeams>, displayName: string | undefined, missingSelection: boolean) {
+    setBoardId("");
+    setLibrary({ teams, displayName, notice: missingSelection ? "This board is no longer available." : undefined });
+    if (missingSelection) history.replaceState(null, "", "/");
+    setMode("library");
+  }
   async function enterWorkspace(body: EntryBody, currentEntry: () => boolean, success: string, signal?: AbortSignal) {
     if (!currentEntry()) return false;
     const directory = libraryTeams.safeParse(body.teams);
@@ -1296,17 +1315,13 @@ function App() {
     setInvitations((body.invitations ?? []).map(invitationRow));
     setDeliveryAvailable(body.deliveryAvailable === true);
     setDeliveryTransport(body.deliveryTransport === "smtp" ? "smtp" : "local_capture");
-    if (directory.success) setLibrary({ teams: directory.data, displayName: body.displayName });
+    if (directory.success) setLibrary({ teams: directory.data, displayName: body.displayName, notice: undefined });
     if (id && await load(id, currentEntry, signal, scope?.teamId) && currentEntry()) {
       intentionalSocketClose.current = false;
       setMode("board"); setStatus(success); return true;
     }
     if (directory.success && currentEntry()) {
-      setBoardId("");
-      setLibrary({ teams: directory.data, displayName: body.displayName,
-        notice: selected ? "This board is no longer available." : undefined });
-      if (selected) history.replaceState(null, "", "/");
-      setMode("library");
+      openLibrary(directory.data, body.displayName, Boolean(selected));
       return true;
     }
     return false;
@@ -1926,6 +1941,29 @@ function App() {
       mobileBaseline,
     });
   };
+  function newSpatialSubmission(note: Sticky, creating: boolean, operationKind: SpatialOperationKind, mobileBaseline: string | undefined) {
+    return {
+      boardId,
+      note: { ...note },
+      creating,
+      kind: operationKind,
+      mobileBaseline,
+      path: creating
+        ? `/api/boards/${boardId}/stickies`
+        : `/api/boards/${boardId}/stickies/${note.id}`,
+      method: creating ? "POST" : "PATCH",
+      body: JSON.stringify({
+        operationId: crypto.randomUUID(),
+        operationKind,
+        ...(operationKind !== "text" && legacySpatialTab.current?.boardId === boardId ? { legacySpatialTab: legacySpatialTab.current.proof } : {}),
+        text: note.text,
+        x: note.x,
+        y: note.y,
+        color: note.color,
+        expectedVersion: creating ? 0 : note.version,
+      }),
+    };
+  }
   const prepareSpatialSubmission = (
     note: Sticky,
     creating: boolean,
@@ -1977,27 +2015,7 @@ function App() {
       setStatus("Check the original pending save before retrying.");
       return;
     }
-    const submission = pending ?? {
-      boardId,
-      note: { ...note },
-      creating,
-      kind: operationKind,
-      mobileBaseline,
-      path: creating
-        ? `/api/boards/${boardId}/stickies`
-        : `/api/boards/${boardId}/stickies/${note.id}`,
-      method: creating ? "POST" : "PATCH",
-      body: JSON.stringify({
-        operationId: crypto.randomUUID(),
-        operationKind,
-        ...(operationKind !== "text" && legacySpatialTab.current?.boardId === boardId ? { legacySpatialTab: legacySpatialTab.current.proof } : {}),
-        text: note.text,
-        x: note.x,
-        y: note.y,
-        color: note.color,
-        expectedVersion: creating ? 0 : note.version,
-      }),
-    };
+    const submission = pending ?? newSpatialSubmission(note, creating, operationKind, mobileBaseline);
     submittedSpatial.current.set(key, submission);
     const dispatchedVersions = deliveredLegacyNotes.current;
     return {
@@ -2553,7 +2571,7 @@ function App() {
   return (
     <main className={`app-shell mode-${mode}`}>
       {mode === "library" && library && <BoardLibrary request={request} teams={library.teams} csrf={csrf}
-        name={library.displayName} initialNotice={library.notice} signOut={() => { void logout(); }} onAuthLost={denyBoard} />}
+        name={library.displayName ?? ""} initialNotice={library.notice ?? ""} signOut={() => { void logout(); }} onAuthLost={denyBoard} />}
       {mode !== "board" && mode !== "library" && (
         <section className="auth-shell">
           <div className="auth-card">
@@ -2706,17 +2724,14 @@ function App() {
       )}
       {mode === "board" && (
         <section
-          className={`${shellClassName(ownScreenOpen, inviteOpen)}${library ? " has-library" : ""}`}
+          className={boardShellClass(ownScreenOpen, inviteOpen, Boolean(library))}
           aria-labelledby="board-title"
         >
           <output className="sr-only" aria-live="polite">
             {status}
           </output>
           {library && <a href="/" className="u4-library-return">← Your boards</a>}
-          <h2 id="board-title" className="board-title-pill" aria-hidden={library && useCanonicalBoard ? true : undefined}>
-            <span className="board-title-marker" aria-hidden="true" />
-            {library ? boardTitle : " Team board"}
-          </h2>
+          <BoardShellTitle hasLibrary={Boolean(library)} canonical={useCanonicalBoard} title={boardTitle} />
           {!useCanonicalBoard && <p className="sr-only">
             Committed version:{" "}
             <output data-testid="version">{sticky?.version ?? 0}</output>
@@ -3535,7 +3550,7 @@ function App() {
                 </header>
                 <TeamAccessPanel
                   members={members}
-                  removal={library && role === "administrator" ? {
+                  {...(library && role === "administrator" ? { removal: {
                     teamName: library.teams.find(team => team.teamId === teamId)?.name ?? "This team",
                     revoke: async id => {
                       const response = await request(`/api/teams/${teamId}/members/${id}`, {
@@ -3559,7 +3574,7 @@ function App() {
                       setRole(fresh.role ?? "");
                       setInvitations((fresh.invitations ?? []).map(invitationRow));
                     },
-                  } : undefined}
+                  } } : {})}
                   invitations={invitations}
                   deliveryAvailable={deliveryAvailable}
                   deliveryTransport={deliveryTransport}

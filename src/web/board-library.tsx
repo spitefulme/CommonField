@@ -27,6 +27,18 @@ const colors = { yellow: "#ffe275", pink: "#f6abd5", blue: "#add5fb", green: "#b
 const collection = (team: Team) => `/api/teams/v1/teams/${team.teamId}/boards${team.role === "administrator" ? "?includeDeleted=true" : ""}`;
 const boardApi = (boardId: string) => `/api/teams/v1/boards/${boardId}`;
 
+function previewTextLines(text: string) {
+  const occurrences = new Map<string, number>();
+  let y = 12;
+  return text.split("\n").slice(0, 5).map(line => {
+    const occurrence = (occurrences.get(line) ?? 0) + 1;
+    occurrences.set(line, occurrence);
+    const label = { key: `${occurrence}:${line}`, y, line };
+    y += 16;
+    return label;
+  });
+}
+
 function Preview({ board }: { board: Board }) {
   const shapes = board.preview;
   if (!shapes?.length) return <div className="library-preview" aria-hidden="true">No preview available</div>;
@@ -49,7 +61,7 @@ function Preview({ board }: { board: Board }) {
     {shapes.map(s => <g key={s.id} transform={`translate(${s.x} ${s.y})`}>
       {s.color && <rect width={s.width} height={s.height} rx="2" fill={colors[s.color]} />}
       <svg x={s.color ? 8 : 0} y={s.color ? 8 : 0} width={Math.max(1, s.width - (s.color ? 16 : 0))} height={Math.max(1, s.height - (s.color ? 16 : 0))}>
-        {s.text.split("\n").slice(0, 5).map((line, index) => <text key={index} x="0" y={12 + index * 16} fontSize="13" fill="#161b26">{line}</text>)}
+        {previewTextLines(s.text).map(({ key, y, line }) => <text key={key} x="0" y={y} fontSize="13" fill="#161b26">{line}</text>)}
       </svg>
     </g>)}
   </svg></div>;
@@ -89,7 +101,7 @@ function BoardCard({ board, team, onAction }: { board: Board; team: Team; onActi
 
 function Confirmation({ title, message, action, pending, issue, onCancel, onConfirm, onRetry }: {
   title: string; message: string; action: "delete" | "restore"; pending: boolean; issue: string;
-  onCancel: () => void; onConfirm: () => void; onRetry?: (() => void) | undefined;
+  onCancel: () => void; onConfirm: () => void; onRetry: (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
@@ -100,6 +112,7 @@ function Confirmation({ title, message, action, pending, issue, onCancel, onConf
     cancel.current?.focus();
     return () => { if (node.open && typeof node.close === "function") node.close(); };
   }, []);
+  const actionLabel = action === "delete" ? "Delete board" : "Restore board";
   return <dialog ref={dialog} className="library-confirm" aria-modal="true" aria-labelledby="library-confirm-title"
     onCancel={event => { event.preventDefault(); if (!pending) onCancel(); }}>
     <h2 id="library-confirm-title">{title}</h2><p>{message}</p>
@@ -107,7 +120,7 @@ function Confirmation({ title, message, action, pending, issue, onCancel, onConf
     <div className="library-actions">
       <button ref={cancel} type="button" disabled={pending || Boolean(onRetry)} onClick={onCancel}>Cancel</button>
       <button type="button" disabled={pending} className={action === "delete" ? "library-danger" : "library-primary"} onClick={onConfirm}>
-        {pending ? "Checking…" : onRetry ? "Check result" : action === "delete" ? "Delete board" : "Restore board"}
+        {writeLabel(pending, Boolean(onRetry), actionLabel)}
       </button>
       {onRetry && <button type="button" disabled={pending} onClick={onRetry}>Retry same change</button>}
     </div>
@@ -132,8 +145,61 @@ const knownIssues: Record<number, string> = {
 };
 const uncertainText = "We couldn’t confirm the result. Check the result before trying another action.";
 
+function writeLabel(pending: boolean, checking: boolean, actionLabel: string) {
+  if (pending) return "Checking…";
+  return checking ? "Check result" : actionLabel;
+}
+
+function boundOutcome(value: unknown, command: Command) {
+  const parsed = outcome.safeParse(value);
+  return parsed.success && parsed.data.action === command.action && parsed.data.boardId === command.boardId && parsed.data.operationId === command.operationId;
+}
+
+function BoardForm({ form, draft, issue, pending, checking, onDraft, onWrite, onCancel }: {
+  form: Intent; draft: string; issue: string; pending: boolean; checking: boolean;
+  onDraft: (value: string) => void; onWrite: (checkOnly: boolean) => void; onCancel: () => void;
+}) {
+  const actionLabel = form.action === "create" ? "Create board" : "Save title";
+  return <form className="library-form" onSubmit={event => { event.preventDefault(); onWrite(checking); }}>
+    <p>{form.team.name}</p>
+    <label htmlFor="library-title">Board title</label>
+    <input id="library-title" value={draft} onChange={event => onDraft(event.target.value)} autoFocus
+      aria-invalid={Boolean(issue && !checking)} aria-describedby={issue ? "library-issue" : undefined} disabled={pending || checking} />
+    {issue && <p id="library-issue" className="library-error" role="alert">{issue}</p>}
+    <button type="submit" className="library-primary" disabled={pending}>{writeLabel(pending, checking, actionLabel)}</button>
+    {checking && <button type="button" disabled={pending} onClick={() => onWrite(false)}>Retry same change</button>}
+    <button type="button" disabled={pending || checking} onClick={onCancel}>Cancel</button>
+  </form>;
+}
+
+function TeamBoards({ team, boards, failed, onAction, onRetry, onDeleted }: {
+  team: Team; boards: Board[] | undefined; failed: boolean | undefined;
+  onAction: (intent: Intent) => void; onRetry: () => void; onDeleted: () => void;
+}) {
+  const live = boards?.filter(board => board.lifecycle === "live") ?? [];
+  const count = boards?.filter(board => board.lifecycle === "deleted").length ?? 0;
+  const create = () => onAction({ action: "create", team });
+  let content;
+  if (failed) content = <><p role="alert">Couldn’t load this team’s boards.</p><button type="button" onClick={onRetry}>Try again</button></>;
+  else if (!boards) content = <p><output>Loading boards…</output></p>;
+  else if (live.length) content = <div className="library-cards">{live.map(board => <BoardCard key={board.boardId} board={board} team={team} onAction={onAction} />)}</div>;
+  else content = <div className="library-empty"><p>No boards in this team yet.</p><button type="button" className="library-primary" onClick={create}>+ New board</button></div>;
+  return <section className="library-team" aria-label={team.name}>
+    <div className="library-team-heading"><h2>{team.name}</h2>
+      {!!live.length && <button type="button" onClick={create}>+ New board</button>}
+    </div>
+    {content}
+    {boards && team.role === "administrator" && count > 0 && <button type="button" className="library-deleted-link" onClick={onDeleted}>Deleted boards ({count})</button>}
+  </section>;
+}
+
+function libraryTitle(form: Intent | undefined, deletedTeam: Team | undefined) {
+  if (form) return form.action === "create" ? "New board" : "Rename board";
+  return deletedTeam ? "Deleted boards" : "Your boards";
+}
+
 export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, initialNotice }: {
-  request: Request; teams: Team[]; csrf: string; name?: string | undefined; signOut: () => void; onAuthLost: () => void; initialNotice?: string | undefined;
+  request: Request; teams: Team[]; csrf: string; name?: string; signOut: () => void; onAuthLost: () => void; initialNotice?: string;
 }) {
   const [rows, setRows] = useState<Record<string, Board[]>>({});
   const [loadErrors, setLoadErrors] = useState<Record<string, boolean>>({});
@@ -177,6 +243,40 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
     setIntent(undefined); setIssue("");
     requestAnimationFrame(() => (focus.current?.isConnected ? focus.current : heading.current)?.focus());
   }
+  async function submitCommand(path: string, command: Command, team: Team, signal: AbortSignal, fetchWithDeadline: Request) {
+    let response: Response | undefined;
+    try { response = await fetchWithDeadline(path, { method: "POST", headers: { "x-csrf-token": csrf }, body: JSON.stringify(command) }); }
+    catch { /* A transport failure cannot prove rollback. */ }
+    if (signal.aborted) return "stop";
+    if (response?.ok) {
+      try { return boundOutcome(await response.json(), command) ? "committed" : "check"; }
+      catch { return "check"; }
+    }
+    if (response?.status === 401) { transport.current.onAuthLost(); return "stop"; }
+    if (!response || response.status >= 500 || unconfirmed) return "check";
+    const message = knownIssues[response.status] ?? "This action is unavailable.";
+    setIssue(message);
+    if (response.status === 409 || response.status === 410 || response.status === 404) {
+      await readBoards(team, signal).catch(() => {});
+      setIntent(undefined); setNotice(message); requestAnimationFrame(() => heading.current?.focus());
+    }
+    return "stop";
+  }
+  async function resolveCommand(checkOnly: boolean, command: Command, next: Intent, signal: AbortSignal, fetchWithDeadline: Request) {
+    if (!checkOnly) {
+      const path = next.action === "create" ? `/api/teams/v1/teams/${next.team.teamId}/boards` : `${boardApi(command.boardId)}/lifecycle`;
+      const posted = await submitCommand(path, command, next.team, signal, fetchWithDeadline);
+      if (signal.aborted) return "stop";
+      if (posted !== "check") return posted;
+    }
+    const receipt = await fetchWithDeadline(`${boardApi(command.boardId)}/receipts/${command.operationId}`);
+    if (receipt.status === 401) { transport.current.onAuthLost(); return "stop"; }
+    if (receipt.ok) {
+      const value = await receipt.json();
+      if (value.state === "committed" && value.receiptKind === "board-lifecycle" && boundOutcome(value.outcome, command)) return "committed";
+    }
+    return "check";
+  }
   async function write(checkOnly = false) {
     if (!intent || active.current || !scope.current || scope.current.signal.aborted) return;
     const { signal } = scope.current;
@@ -184,43 +284,14 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
     const title = validTitle(draft);
     if (needsTitle && !title && !unconfirmed) { setIssue(draft.trim() ? "Use a title of 1 to 100 characters." : "Enter a title"); return; }
     const command = unconfirmed ?? putCommand(intent, title ?? "");
-    const url = intent.action === "create" ? `/api/teams/v1/teams/${intent.team.teamId}/boards` : `${boardApi(command.boardId)}/lifecycle`;
     const fetchWithDeadline = (path: string, init?: RequestInit) => transport.current.request(path, {
       ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
-    const bound = (value: unknown) => {
-      const parsed = outcome.safeParse(value);
-      return parsed.success && parsed.data.action === command.action && parsed.data.boardId === command.boardId && parsed.data.operationId === command.operationId;
-    };
     active.current = true; setPending(true); setIssue("");
     try {
-      let committed = false;
-      if (!checkOnly) {
-        let response: Response | undefined;
-        try { response = await fetchWithDeadline(url, { method: "POST", headers: { "x-csrf-token": csrf }, body: JSON.stringify(command) }); }
-        catch { /* A transport failure cannot prove rollback. */ }
-        if (signal.aborted) return;
-        if (response?.ok) { try { committed = bound(await response.json()); } catch { /* Reconcile below. */ } }
-        else if (response?.status === 401) { transport.current.onAuthLost(); return; }
-        else if (response && response.status < 500 && !unconfirmed) {
-          setIssue(knownIssues[response.status] ?? "This action is unavailable.");
-          if (response.status === 409 || response.status === 410 || response.status === 404) {
-            await readBoards(intent.team, signal).catch(() => {});
-            setIntent(undefined); setNotice(knownIssues[response.status]!); requestAnimationFrame(() => heading.current?.focus());
-          }
-          return;
-        }
-      }
-      if (!committed) {
-        const receipt = await fetchWithDeadline(`${boardApi(command.boardId)}/receipts/${command.operationId}`);
-        if (receipt.status === 401) { transport.current.onAuthLost(); return; }
-        if (receipt.ok) {
-          const value = await receipt.json();
-          committed = value.state === "committed" && value.receiptKind === "board-lifecycle" && bound(value.outcome);
-        }
-      }
-      if (signal.aborted) return;
-      if (!committed) { setUnconfirmed(command); setIssue(uncertainText); return; }
+      const result = await resolveCommand(checkOnly, command, intent, signal, fetchWithDeadline);
+      if (result === "stop" || signal.aborted) return;
+      if (result !== "committed") { setUnconfirmed(command); setIssue(uncertainText); return; }
       await readBoards(intent.team, signal);
       if (signal.aborted) return;
       setUnconfirmed(undefined); setIntent(undefined);
@@ -236,51 +307,31 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
   }
   const form = intent?.action === "create" || intent?.action === "rename" ? intent : undefined;
   const confirm = intent?.action === "delete" || intent?.action === "restore" ? intent : undefined;
-  const modeTitle = form ? form.action === "create" ? "New board" : "Rename board" : deletedTeam ? "Deleted boards" : "Your boards";
-  return <section className="board-library">
-    <header className="library-header"><div><span className="library-mark" aria-hidden="true" /><strong>Team board</strong>
-      <span className="library-account">{name}</span><button type="button" onClick={signOut}>Sign out</button></div></header>
-    <div className={`library-body${form ? " library-form-body" : ""}`}>
-      <h1 ref={heading} tabIndex={-1}>{modeTitle}</h1>
-      {notice && <p role="status">{notice}</p>}
-      {form ? <form className="library-form" onSubmit={event => { event.preventDefault(); void write(Boolean(unconfirmed)); }}>
-        <p>{form.team.name}</p>
-        <label htmlFor="library-title">Board title</label>
-        <input id="library-title" value={draft} onChange={e => { setDraft(e.target.value); setIssue(""); }} autoFocus
-          aria-invalid={Boolean(issue && !unconfirmed)} aria-describedby={issue ? "library-issue" : undefined} disabled={pending || Boolean(unconfirmed)} />
-        {issue && <p id="library-issue" className="library-error" role="alert">{issue}</p>}
-        <button type="submit" className="library-primary" disabled={pending}>{pending ? "Checking…" : unconfirmed ? "Check result" : form.action === "create" ? "Create board" : "Save title"}</button>
-        {unconfirmed && <button type="button" disabled={pending} onClick={() => { void write(false); }}>Retry same change</button>}
-        <button type="button" disabled={pending || Boolean(unconfirmed)} onClick={leave}>Cancel</button>
-      </form> : deletedTeam ? <section className="library-team">
+  let body;
+  if (form) body = <BoardForm form={form} draft={draft} issue={issue} pending={pending} checking={Boolean(unconfirmed)}
+    onDraft={value => { setDraft(value); setIssue(""); }} onWrite={checkOnly => { void write(checkOnly); }} onCancel={leave} />;
+  else if (deletedTeam) body = <section className="library-team">
         <button type="button" onClick={() => { setDeletedTeam(undefined); requestAnimationFrame(() => heading.current?.focus()); }}>‹ Back to Your boards</button>
         <h2>{deletedTeam.name}</h2>
         {(rows[deletedTeam.teamId] ?? []).filter(board => board.lifecycle === "deleted").map(board => <article className="library-deleted" key={board.boardId}>
           <span>{board.title}</span><button type="button" aria-label={`Restore ${board.title}`} onClick={() => enter({ action: "restore", team: deletedTeam, board })}>Restore…</button>
         </article>)}
         {!(rows[deletedTeam.teamId] ?? []).some(board => board.lifecycle === "deleted") && <p>No deleted boards to restore.</p>}
-      </section> : <>
-        {teams.length === 0 && <p>You don’t have access to a team yet.</p>}
-        {teams.map(team => {
-          const boards = rows[team.teamId];
-          const live = boards?.filter(board => board.lifecycle === "live") ?? [];
-          const count = boards?.filter(board => board.lifecycle === "deleted").length ?? 0;
-          const create = () => enter({ action: "create", team });
-          return <section className="library-team" key={team.teamId} aria-label={team.name}>
-            <div className="library-team-heading"><h2>{team.name}</h2>
-              {!!live.length && <button type="button" onClick={create}>+ New board</button>}
-            </div>
-            {loadErrors[team.teamId] ? <><p role="alert">Couldn’t load this team’s boards.</p><button type="button" onClick={() => {
-              if (scope.current) void readBoards(team, scope.current.signal).catch(() => {});
-            }}>Try again</button></> : !boards ? <p role="status">Loading boards…</p> : live.length ?
-              <div className="library-cards">{live.map(board => <BoardCard key={board.boardId} board={board} team={team} onAction={enter} />)}</div> :
-              <div className="library-empty"><p>No boards in this team yet.</p><button type="button" className="library-primary" onClick={create}>+ New board</button></div>}
-            {boards && team.role === "administrator" && count > 0 && <button type="button" className="library-deleted-link" onClick={() => {
-              setDeletedTeam(team); requestAnimationFrame(() => heading.current?.focus());
-            }}>Deleted boards ({count})</button>}
-          </section>;
-        })}
-      </>}
+      </section>;
+  else body = <>
+    {teams.length === 0 && <p>You don’t have access to a team yet.</p>}
+    {teams.map(team => <TeamBoards key={team.teamId} team={team} boards={rows[team.teamId]} failed={loadErrors[team.teamId]}
+      onAction={enter} onRetry={() => {
+        if (scope.current) void readBoards(team, scope.current.signal).catch(() => {});
+      }} onDeleted={() => { setDeletedTeam(team); requestAnimationFrame(() => heading.current?.focus()); }} />)}
+  </>;
+  return <section className="board-library">
+    <header className="library-header"><div><span className="library-mark" aria-hidden="true" /><strong>Team board</strong>
+      <span className="library-account">{name}</span><button type="button" onClick={signOut}>Sign out</button></div></header>
+    <div className={`library-body${form ? " library-form-body" : ""}`}>
+      <h1 ref={heading} tabIndex={-1}>{libraryTitle(form, deletedTeam)}</h1>
+      {notice && <p><output>{notice}</output></p>}
+      {body}
     </div>
     {confirm && <Confirmation title={`${confirm.action === "delete" ? "Delete" : "Restore"} “${confirm.board.title}”?`}
       message={confirm.action === "delete" ? `${confirm.team.name} loses access now. You can restore it from Deleted boards.` : "People with access can open it again."}

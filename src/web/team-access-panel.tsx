@@ -14,10 +14,17 @@ export type InvitationRow = MemberRow & {
 };
 
 type Removal = { teamName: string; revoke: (id: string) => Promise<"removed" | "last_administrator">; refresh: () => Promise<void> };
+type RemovalStatus = "ready" | "last_administrator" | "unsure";
 
-function MemberAccessRows({ members, removal }: { members: MemberRow[]; removal?: Removal | undefined }) {
+function removalCopy(status: RemovalStatus, email: string, teamName: string) {
+  if (status === "ready") return { heading: `Revoke access for ${email}?`, message: `${email} will lose access to ${teamName}.` };
+  if (status === "last_administrator") return { heading: "Access wasn’t changed", message: `${teamName} needs at least one administrator.` };
+  return { heading: "Access change unconfirmed", message: "Refresh members before trying another action." };
+}
+
+function MemberAccessRows({ members, removal }: { members: MemberRow[]; removal: Removal | undefined }) {
   const [target, setTarget] = useState<MemberRow>();
-  const [status, setStatus] = useState<"ready" | "last_administrator" | "unsure">("ready");
+  const [status, setStatus] = useState<RemovalStatus>("ready");
   const [pending, setPending] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const anchor = useRef<HTMLButtonElement | null>(null);
@@ -48,6 +55,8 @@ function MemberAccessRows({ members, removal }: { members: MemberRow[]; removal?
     } catch { setBlocked(true); setStatus("unsure"); }
     finally { busy.current = false; setPending(false); if (done) dismiss(); }
   }
+  const copy = removal && target ? removalCopy(status, target.email, removal.teamName) : undefined;
+  const actionLabel = status === "ready" ? "Revoke" : "Refresh members";
   return <div className="access-list">
     <h3>Members</h3>
     {members.map(member => <article className="access-row" key={member.id}>
@@ -61,15 +70,14 @@ function MemberAccessRows({ members, removal }: { members: MemberRow[]; removal?
     {removal && blocked && !target && <button type="button" onClick={async () => {
       try { await removal.refresh(); setBlocked(false); } catch { /* Refresh remains available. */ }
     }}>Refresh members</button>}
-    {removal && target && <dialog ref={dialog} className="library-confirm" aria-modal="true" aria-labelledby="member-revoke-title"
+    {copy && <dialog ref={dialog} className="library-confirm" aria-modal="true" aria-labelledby="member-revoke-title"
       onCancel={event => { event.preventDefault(); dismiss(); }}>
-      <h3 id="member-revoke-title">{status === "ready" ? `Revoke access for ${target.email}?` : status === "last_administrator" ? "Access wasn’t changed" : "Access change unconfirmed"}</h3>
-      <p role={status === "ready" ? undefined : "alert"}>{status === "ready" ? `${target.email} will lose access to ${removal.teamName}.` :
-        status === "last_administrator" ? `${removal.teamName} needs at least one administrator.` : "Refresh members before trying another action."}</p>
+      <h3 id="member-revoke-title">{copy.heading}</h3>
+      <p role={status === "ready" ? undefined : "alert"}>{copy.message}</p>
       <div className="library-actions">
         <button type="button" disabled={pending} onClick={dismiss}>{status === "ready" ? "Cancel" : "Close"}</button>
         <button type="button" disabled={pending} onClick={() => { void perform(status !== "ready"); }}>
-          {pending ? "Checking…" : status === "ready" ? "Revoke" : "Refresh members"}
+          {pending ? "Checking…" : actionLabel}
         </button>
       </div>
     </dialog>}
@@ -100,7 +108,7 @@ export function TeamAccessPanel(
     onCopy(url: string): void;
     onSend(id: string, confirmAttempt?: NonNullable<InvitationRow["currentAttempt"]>): void | Promise<void>;
     onRevoke(id: string): void | Promise<void>;
-    removal?: Removal | undefined;
+    removal?: Removal;
   }>,
 ) {
   const [pending, setPending] = useState<Record<string, "send" | "revoke">>({});

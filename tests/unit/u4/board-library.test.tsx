@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { appEntryFixture } from "../u1/app-entry-fixture.js";
+import { BoardLibrary, libraryTeams } from "../../../src/web/board-library.js";
 import { TeamAccessPanel } from "../../../src/web/team-access-panel.js";
 
 const app = appEntryFixture();
@@ -13,6 +14,12 @@ const collection = `/api/teams/v1/teams/${teamId}/boards`;
 const lifecycle = `/api/teams/v1/boards/${board}/lifecycle`;
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const date = { boardId: board, teamId, title: "Synthetic research", lifecycle: "live", lifecycleRevision: "1" };
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>(ready => { resolve = ready; });
+  return { promise, resolve };
+}
 
 afterEach(() => { app.unmount(); cleanup(); vi.unstubAllGlobals(); history.replaceState(null, "", "/"); });
 
@@ -73,6 +80,42 @@ it("lists boards with one open link and independently dismissible overflow for m
   expect(document.activeElement).toBe(overflow);
 });
 
+it("announces loading in the team region and keeps duplicate preview lines at their own offsets", async () => {
+  const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
+  const pending = deferredResponse();
+  render(<BoardLibrary teams={teams} csrf="toy-csrf" request={() => pending.promise} signOut={vi.fn()} onAuthLost={vi.fn()} />);
+  const team = screen.getByRole("region", { name: "Synthetic team" });
+  expect(within(team).getByRole("status").textContent).toBe("Loading boards…");
+  await act(async () => pending.resolve(response([{ ...date,
+    preview: [{ id: actor, x: 12, y: -3, width: 160, height: 120, color: "yellow", text: "Same\nSame\n\nTail\nLast\nHidden" }],
+  }])));
+  expect(within(team).queryByRole("status")).toBeNull();
+  expect([...team.querySelectorAll("svg text")].map(line => [line.textContent, line.getAttribute("y")])).toEqual([
+    ["Same", "12"], ["Same", "28"], ["", "44"], ["Tail", "60"], ["Last", "76"],
+  ]);
+});
+
+it("does not read a receipt for a late failed write after the library scope is retired", async () => {
+  const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
+  const pending = deferredResponse();
+  const request = vi.fn((path: string, init?: RequestInit) => {
+    if (path === collection && !init?.method) return Promise.resolve(response([date]));
+    if (path === lifecycle && init?.method === "POST") return pending.promise;
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  const view = render(<BoardLibrary teams={teams} csrf="toy-csrf" request={request} signOut={vi.fn()} onAuthLost={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "More actions for Synthetic research" }));
+  fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "Retired title" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+  const send = request.mock.calls.find(([path]) => path === lifecycle)?.[1];
+  expect(send?.method).toBe("POST");
+  view.unmount();
+  expect(send?.signal?.aborted).toBe(true);
+  await act(async () => pending.resolve(response({}, 503)));
+  expect(request.mock.calls.map(([path]) => path)).toEqual([collection, lifecycle]);
+});
+
 it("requires a valid title and creates from the empty workspace", async () => {
   const fetch = await enter("member", false);
   fireEvent.click(await screen.findByRole("button", { name: /New board/ }));
@@ -82,6 +125,7 @@ it("requires a valid title and creates from the empty workspace", async () => {
   fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "First workspace" } });
   fireEvent.click(screen.getByRole("button", { name: "Create board" }));
   expect(await screen.findByRole("link", { name: "First workspace" })).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("Board created.");
 });
 
 it("cancels named deletion without writes, then deletes and restores the same board", async () => {
