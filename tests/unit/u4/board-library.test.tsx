@@ -30,11 +30,11 @@ async function startRename(title: string, next: string) {
 
 afterEach(() => { app.unmount(); cleanup(); vi.unstubAllGlobals(); history.replaceState(null, "", "/"); });
 
-async function enter(role: "member" | "administrator", withBoard = true, loseFirstRename: boolean | "not-committed" = false) {
-  let entries = withBoard ? [{ ...date }] : [];
+async function enter(role: "member" | "administrator", loseFirstRename: boolean | "not-committed" = false) {
+  let entries = [{ ...date }];
   let renameLost = false;
   const receipts = new Map<string, object>();
-  const body = { actorId: actor, csrf: "toy-csrf", role, boardId: withBoard ? board : undefined, teamId,
+  const body = { actorId: actor, csrf: "toy-csrf", role, boardId: board, teamId,
     teams: [{ teamId, name: "Synthetic team", role }], displayName: "Fixture User" };
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === "/api/session") return response(body);
@@ -42,20 +42,19 @@ async function enter(role: "member" | "administrator", withBoard = true, loseFir
       if (!init?.method) return response(path.includes("?") ? entries : entries.filter(row => row.lifecycle === "live"));
     }
     if (path === `/api/boards/${board}`) return response({ id: board, name: date.title, stickies: [] });
-    if (init?.method === "POST" && (path === lifecycle || path === collection)) {
+    if (init?.method === "POST" && path === lifecycle) {
       const command = JSON.parse(String(init.body));
       const outcome = { status: "committed", operationId: command.operationId, action: command.action,
         boardId: command.boardId, committedLifecycleRevision: "2", outcomeCode: "applied" };
       if (command.action === "rename" && loseFirstRename === "not-committed" && !renameLost) { renameLost = true; return response({}, 503); }
       receipts.set(command.operationId, outcome);
-      if (command.action === "create") entries = [{ ...date, boardId: command.boardId, title: command.title }];
       if (command.action === "rename") {
         entries = [{ ...date, title: command.title, lifecycleRevision: "2" }];
         if (loseFirstRename && !renameLost) { renameLost = true; return response({}, 503); }
       }
       if (command.action === "delete") entries = [{ ...date, lifecycle: "deleted", lifecycleRevision: "2" }];
       if (command.action === "restore") entries = [{ ...date, lifecycle: "live", lifecycleRevision: "3" }];
-      return response(outcome, command.action === "create" ? 201 : 200);
+      return response(outcome);
     }
     if (path.includes("/receipts/")) {
       const operationId = path.split("/").at(-1)!;
@@ -90,7 +89,7 @@ it("lists boards with one open link and independently dismissible overflow for m
 it("announces loading in the team region and keeps duplicate preview lines at their own offsets", async () => {
   const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
   const pending = deferredResponse();
-  render(<BoardLibrary teams={teams} csrf="toy-csrf" request={() => pending.promise} signOut={vi.fn()} onAuthLost={vi.fn()} />);
+  render(<BoardLibrary teams={teams} csrf="toy-csrf" request={() => pending.promise} signOut={vi.fn()} onAuthLost={vi.fn()} onOpenBoard={vi.fn()} />);
   const team = screen.getByRole("region", { name: "Synthetic team" });
   expect(within(team).getByRole("status").textContent).toBe("Loading boards…");
   await act(async () => pending.resolve(response([{ ...date,
@@ -110,7 +109,7 @@ it("does not read a receipt for a late failed write after the library scope is r
     if (path === lifecycle && init?.method === "POST") return pending.promise;
     throw new Error(`Unexpected request: ${path}`);
   });
-  const view = render(<BoardLibrary teams={teams} csrf="toy-csrf" request={request} signOut={vi.fn()} onAuthLost={vi.fn()} />);
+  const view = render(<BoardLibrary teams={teams} csrf="toy-csrf" request={request} signOut={vi.fn()} onAuthLost={vi.fn()} onOpenBoard={vi.fn()} />);
   fireEvent.click(await screen.findByRole("button", { name: "More actions for Synthetic research" }));
   fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "Retired title" } });
@@ -137,7 +136,7 @@ it.each(["retired", "current"])("only reports a receipt 401 for the current scop
     if (path.startsWith(`/api/teams/v1/boards/${board}/receipts/`)) { receiptStarted(init?.signal); return pending.promise; }
     throw new Error(`Unexpected request: ${path}`);
   });
-  const props = { csrf: "toy-csrf", request, signOut: vi.fn() };
+  const props = { csrf: "toy-csrf", request, signOut: vi.fn(), onOpenBoard: vi.fn() };
   const view = render(<BoardLibrary {...props} teams={teams} onAuthLost={onAuthLost} />);
   await startRename(date.title, "Updated title");
   await waitFor(() => expect(receiptStarted).toHaveBeenCalledOnce());
@@ -172,7 +171,7 @@ it("does not let an old conflict refresh clear or unlock a replacement write", a
     if (path === `/api/teams/v1/boards/${nextBoard}/lifecycle` && init?.method === "POST") return nextWrite.promise;
     throw new Error(`Unexpected request: ${path}`);
   });
-  const props = { csrf: "toy-csrf", request, signOut: vi.fn(), onAuthLost };
+  const props = { csrf: "toy-csrf", request, signOut: vi.fn(), onAuthLost, onOpenBoard: vi.fn() };
   const view = render(<BoardLibrary {...props} teams={teams} />);
   await startRename(date.title, "Old title");
   await waitFor(() => expect(originalReads).toBe(2));
@@ -196,16 +195,111 @@ it("does not let an old conflict refresh clear or unlock a replacement write", a
   expect(await screen.findByRole("status")).toHaveProperty("textContent", "Board renamed.");
 });
 
-it("requires a valid title and creates from the empty workspace", async () => {
-  const fetch = await enter("member", false);
+async function startCreate(post: (commit: () => Response) => Response | Promise<Response>, withBoard = true) {
+  const teams = libraryTeams.parse([{ teamId, name: "Synthetic team", role: "member" }]);
+  const onOpenBoard = vi.fn();
+  const posts: string[] = [];
+  let receipt: object | undefined;
+  let boardPath: string | undefined;
+  let receiptPath: string | undefined;
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === collection && !init?.method) return response(withBoard ? [date] : []);
+    if (path === collection && init?.method === "POST") {
+      posts.push(String(init.body));
+      const { action, boardId, operationId } = JSON.parse(String(init.body));
+      boardPath = `/?team=${teamId}&board=${boardId}`;
+      receiptPath = `/api/teams/v1/boards/${boardId}/receipts/${operationId}`;
+      return post(() => {
+        receipt = { action, boardId, operationId, committedLifecycleRevision: "1", outcomeCode: "applied", status: "committed" };
+        return response(receipt, 201);
+      });
+    }
+    if (receiptPath && path === receiptPath) return response(receipt ? { state: "committed", receiptKind: "board-lifecycle", outcome: receipt } : { state: "not-recorded" });
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  const props = { teams, csrf: "toy-csrf", request, signOut: vi.fn(), onAuthLost: vi.fn(), onOpenBoard };
+  const view = render(<BoardLibrary {...props} />);
   fireEvent.click(await screen.findByRole("button", { name: /New board/ }));
+  return { ...view, request, onOpenBoard, posts, createdPath: () => boardPath };
+}
+
+function submitCreate() {
+  // Reuse the existing board's title so title-based navigation cannot pass.
+  fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: date.title } });
+  fireEvent.click(screen.getByRole("button", { name: "Create board" }));
+}
+
+it("validates the empty workspace form and opens the exact board after the create commits", async () => {
+  let commitCreate!: () => void;
+  const { onOpenBoard, request, posts, createdPath } = await startCreate(commit => new Promise<Response>(resolve => {
+    commitCreate = () => resolve(commit());
+  }), false);
   fireEvent.click(screen.getByRole("button", { name: "Create board" }));
   expect(await screen.findByText("Enter a title")).toBeTruthy();
-  expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
-  fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "First workspace" } });
-  fireEvent.click(screen.getByRole("button", { name: "Create board" }));
-  expect(await screen.findByRole("link", { name: "First workspace" })).toBeTruthy();
-  expect(screen.getByRole("status").textContent).toBe("Board created.");
+  expect(posts).toHaveLength(0);
+  submitCreate();
+  expect(onOpenBoard).not.toHaveBeenCalled();
+  await act(async () => commitCreate());
+  expect(onOpenBoard).toHaveBeenCalledExactlyOnceWith(createdPath());
+  fireEvent.submit(screen.getByRole("textbox", { name: "Board title" }).closest("form")!);
+  expect(posts).toHaveLength(1);
+  expect(request.mock.calls).toHaveLength(2); // Initial list and create only; no list refresh before navigation.
+  expect(screen.queryByRole("heading", { name: "Your boards" })).toBeNull();
+});
+
+it("opens the created board when its exact receipt confirms a lost response", async () => {
+  const { onOpenBoard, posts, createdPath } = await startCreate(commit => {
+    commit();
+    return response({}, 503);
+  });
+  submitCreate();
+  await waitFor(() => expect(onOpenBoard).toHaveBeenCalledExactlyOnceWith(createdPath()));
+  expect(posts).toHaveLength(1);
+});
+
+it("opens only after retry commits the same create operation", async () => {
+  let first = true;
+  const { onOpenBoard, posts, createdPath } = await startCreate(commit => {
+    if (first) { first = false; return response({}, 503); }
+    return commit();
+  });
+  submitCreate();
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "We couldn’t confirm the result. Check the result before trying another action.");
+  expect(onOpenBoard).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry same change" }));
+  await waitFor(() => expect(onOpenBoard).toHaveBeenCalledExactlyOnceWith(createdPath()));
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toBe(posts[0]);
+});
+
+it("keeps a denied create in the form without opening a board", async () => {
+  const { onOpenBoard, posts } = await startCreate(() => response({}, 403));
+  submitCreate();
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "You no longer have access to this action.");
+  expect(screen.getByRole("textbox", { name: "Board title" })).toHaveProperty("value", date.title);
+  expect(screen.getByRole("button", { name: "Create board" })).toHaveProperty("disabled", false);
+  expect(posts).toHaveLength(1);
+  expect(onOpenBoard).not.toHaveBeenCalled();
+});
+
+it("does not open a board for an unrelated create acknowledgement", async () => {
+  const { onOpenBoard, posts } = await startCreate(() => response({ action: "create", boardId: board,
+    operationId: actor, committedLifecycleRevision: "1", outcomeCode: "applied", status: "committed" }, 201));
+  submitCreate();
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "We couldn’t confirm the result. Check the result before trying another action.");
+  expect(posts).toHaveLength(1);
+  expect(onOpenBoard).not.toHaveBeenCalled();
+});
+
+it("does not open a board when a create acknowledgement arrives after leaving the library", async () => {
+  let commitCreate!: () => void;
+  const { onOpenBoard, unmount } = await startCreate(commit => new Promise<Response>(resolve => {
+    commitCreate = () => resolve(commit());
+  }));
+  submitCreate();
+  unmount();
+  await act(async () => commitCreate());
+  expect(onOpenBoard).not.toHaveBeenCalled();
 });
 
 it("cancels named deletion without writes, then deletes and restores the same board", async () => {
@@ -230,7 +324,7 @@ it("cancels named deletion without writes, then deletes and restores the same bo
 });
 
 it("reconciles a lost rename through its exact receipt and fetches current metadata separately", async () => {
-  const fetch = await enter("member", true, true);
+  const fetch = await enter("member", true);
   fireEvent.click(await screen.findByRole("button", { name: "More actions for Synthetic research" }));
   fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "Renamed research" } });
@@ -244,7 +338,7 @@ it("reconciles a lost rename through its exact receipt and fetches current metad
 });
 
 it("can retry the identical operation after an unsettled rename without assigning another operation ID", async () => {
-  const fetch = await enter("member", true, "not-committed");
+  const fetch = await enter("member", "not-committed");
   fireEvent.click(await screen.findByRole("button", { name: "More actions for Synthetic research" }));
   fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Board title" }), { target: { value: "Retry current title" } });
