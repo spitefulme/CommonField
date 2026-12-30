@@ -26,6 +26,7 @@ type Command = { action: Action; boardId: string; operationId: string; title?: s
 const colors = { yellow: "#ffe275", pink: "#f6abd5", blue: "#add5fb", green: "#b0eccf", orange: "#ffc58a", purple: "#d4c0f6" };
 const collection = (team: Team) => `/api/teams/v1/teams/${team.teamId}/boards${team.role === "administrator" ? "?includeDeleted=true" : ""}`;
 const boardApi = (boardId: string) => `/api/teams/v1/boards/${boardId}`;
+const boardHref = (teamId: string, boardId: string) => `/?team=${teamId}&board=${boardId}`;
 
 function previewTextLines(text: string) {
   const occurrences = new Map<string, number>();
@@ -85,7 +86,7 @@ function BoardCard({ board, team, onAction }: { board: Board; team: Team; onActi
   const choose = (action: "rename" | "delete") => { setOpen(false); trigger.current?.focus(); onAction({ action, board, team }); };
   return <article ref={card} className={`library-card${open ? " library-card-open" : ""}`}>
     <Preview board={board} />
-    <a className="library-card-link" href={`/?team=${team.teamId}&board=${board.boardId}`}>
+    <a className="library-card-link" href={boardHref(team.teamId, board.boardId)}>
       <span>{board.title}</span><svg fill="none" stroke="currentColor" strokeWidth="1.7" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>
     </a>
     <button ref={trigger} type="button" className="library-kebab" aria-label={`More actions for ${board.title}`}
@@ -203,8 +204,9 @@ function focusAfterRender(signal: AbortSignal | undefined, target: () => HTMLEle
   requestAnimationFrame(() => { if (!signal.aborted) target()?.focus(); });
 }
 
-export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, initialNotice }: {
+export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, onOpenBoard, initialNotice }: {
   request: Request; teams: Team[]; csrf: string; name?: string; signOut: () => void; onAuthLost: () => void; initialNotice?: string;
+  onOpenBoard: (href: string) => void;
 }) {
   const [rows, setRows] = useState<Record<string, Board[]>>({});
   const [loadErrors, setLoadErrors] = useState<Record<string, boolean>>({});
@@ -308,20 +310,27 @@ export function BoardLibrary({ request, teams, csrf, name, signOut, onAuthLost, 
       ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
     active.current = true; setPending(true); setIssue("");
+    let openingBoard = false;
     try {
       const result = await resolveCommand(checkOnly, command, intent, signal, fetchWithDeadline);
       if (result === "stop" || signal.aborted) return;
       if (result !== "committed") { setUnconfirmed(command); setIssue(uncertainText); return; }
+      if (intent.action === "create") {
+        onOpenBoard(boardHref(intent.team.teamId, command.boardId));
+        openingBoard = true;
+        return;
+      }
       await readBoards(intent.team, signal);
       if (signal.aborted) return;
       setUnconfirmed(undefined); setIntent(undefined);
       if (intent.action === "restore") setDeletedTeam(undefined);
-      setNotice({ create: "Board created.", rename: "Board renamed.", delete: "Board deleted.", restore: "Board restored." }[intent.action]);
+      setNotice({ rename: "Board renamed.", delete: "Board deleted.", restore: "Board restored." }[intent.action]);
       focusAfterRender(signal, () => heading.current);
     } catch {
       if (!signal.aborted) { setUnconfirmed(command); setIssue(uncertainText); }
     } finally {
-      if (!signal.aborted) {
+      // Keep the form locked until the board navigation replaces this page.
+      if (!signal.aborted && !openingBoard) {
         active.current = false;
         setPending(false);
       }

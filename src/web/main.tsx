@@ -926,6 +926,14 @@ function BoardShellTitle({ hasLibrary, canonical, title }: { hasLibrary: boolean
   </h2>;
 }
 
+function openCreatedBoard(href: string) {
+  window.location.assign(href);
+  // Back can restore the submitting form instead of loading the board list.
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) window.location.reload();
+  });
+}
+
 function App() {
   const [mode, setMode] = useState<"login" | "bootstrap" | "invite" | "board" | "library">(
     () => (location.pathname === "/bootstrap" ? "bootstrap" : "login"),
@@ -2571,7 +2579,8 @@ function App() {
   return (
     <main className={`app-shell mode-${mode}`}>
       {mode === "library" && library && <BoardLibrary request={request} teams={library.teams} csrf={csrf}
-        name={library.displayName ?? ""} initialNotice={library.notice ?? ""} signOut={() => { void logout(); }} onAuthLost={denyBoard} />}
+        name={library.displayName ?? ""} initialNotice={library.notice ?? ""} signOut={() => { void logout(); }}
+        onAuthLost={denyBoard} onOpenBoard={openCreatedBoard} />}
       {mode !== "board" && mode !== "library" && (
         <section className="auth-shell">
           <div className="auth-card">

@@ -19,6 +19,12 @@ vi.mock("node:fs/promises", async importOriginal => {
 
 const socket = process.env.COMMONFIELD_U4_TEST_SOCKET;
 const origin = "http://127.0.0.1:4412";
+async function backToBoardLibrary(page: Page) {
+  // A back/forward-cache restore does not emit a new load event.
+  await page.evaluate(() => history.back());
+  await browserExpect(page).toHaveURL(`${origin}/`);
+  await browserExpect(page.getByRole("heading", { name: "Your boards" })).toBeVisible();
+}
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const oldPassword = "Toy account password original";
 const database = "commonfield_u4_fixture";
@@ -660,6 +666,7 @@ describe("Unit 4 isolated PostgreSQL", () => {
     const profile = await mkdtemp(join(evidence, "chromium-u4-"));
     try {
       const browser = await chromium.launchPersistentContext(profile, { executablePath: "/snap/bin/chromium", chromiumSandbox: true,
+        ignoreDefaultArgs: ["--disable-back-forward-cache"],
         viewport: { width: 1440, height: 900 }, args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
       try {
         await browser.route("**/*", route => route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort());
@@ -721,7 +728,7 @@ describe("Unit 4 isolated PostgreSQL", () => {
         await browserExpect(page.getByText("Only administrator")).toBeVisible();
         expect((await admin.query("SELECT role,status FROM memberships WHERE team_id=$1 AND user_id=$2", [teamId, peerAdmin.id])).rows)
           .toEqual([{ role: "administrator", status: "revoked" }]);
-        await page.goBack();
+        await backToBoardLibrary(page);
         await browserExpect(link).toBeVisible();
         const captureCompact = async (width: number, mode: "single" | "multiple", target = card, button = more) => {
           await page.setViewportSize({ width, height: 844 });
@@ -812,7 +819,7 @@ describe("Unit 4 isolated PostgreSQL", () => {
           page.mouse.click(secondPreview.x + secondPreview.width / 2, secondPreview.y + secondPreview.height / 2)]);
         await browserExpect(page.locator("#board-title")).toHaveText(secondTitle);
         await exerciseBoardAbout(page, evidence);
-        await page.goBack();
+        await backToBoardLibrary(page);
         await browserExpect(link).toBeVisible();
         let cancellations = 0;
         page.on("request", request => { if (request.method() === "POST" && request.url().endsWith("/lifecycle")) cancellations++; });
@@ -829,6 +836,33 @@ describe("Unit 4 isolated PostgreSQL", () => {
         await page.getByRole("button", { name: "Restore board" }).click();
         await browserExpect(link).toBeVisible();
         expect((await admin.query("SELECT id,name,deleted_at FROM boards WHERE id=$1", [boardId])).rows).toEqual([{ id: boardId, name: "Research guild board", deleted_at: null }]);
+        const title = "Research guild board"; // Intentionally duplicate the existing board's title.
+        const created = new Set([boardId]);
+        for (const width of [1440, 320]) {
+          await page.setViewportSize({ width, height: 844 });
+          await page.getByRole("button", { name: "+ New board" }).click();
+          await page.getByRole("textbox", { name: "Board title" }).fill(title);
+          const [ack] = await Promise.all([
+            page.waitForResponse(r => r.request().method() === "POST" && r.url() === `${origin}/api/teams/v1/teams/${teamId}/boards`),
+            page.getByRole("button", { name: "Create board", exact: true }).click(),
+          ]);
+          expect(ack.status()).toBe(201);
+          const command = ack.request().postDataJSON();
+          expect(created.has(command.boardId)).toBe(false);
+          created.add(command.boardId);
+          const target = `${origin}/?team=${teamId}&board=${command.boardId}`;
+          await browserExpect(page).toHaveURL(target, { timeout: 5000 });
+          await browserExpect(page.locator("#board-title")).toHaveText(title);
+          await browserExpect(page.getByRole("heading", { name: "Your boards" })).toHaveCount(0);
+          expect((await admin.query("SELECT id FROM boards WHERE team_id=$1 AND name=$2 ORDER BY id", [teamId, title])).rows)
+            .toEqual([...created].sort().map(id => ({ id })));
+          expect((await admin.query("SELECT board_id, team_id, actor_id, action FROM board_lifecycle_receipts WHERE operation_id=$1", [command.operationId])).rows)
+            .toEqual([{ board_id: command.boardId, team_id: teamId, actor_id: owner.id, action: "create" }]);
+          await page.screenshot({ path: join(evidence, `created-board-${width}.png`) });
+          await backToBoardLibrary(page);
+          await browserExpect(page.locator(`a[href="/?team=${teamId}&board=${command.boardId}"]`)).toBeVisible();
+          console.log("[u4-create-opens-board]", JSON.stringify({ width, status: ack.status(), boardId: command.boardId, url: target, persisted: true, back: true }));
+        }
         expect(errors).toEqual([]);
       } finally { await browser.close(); }
     } finally { await rm(profile, { recursive: true, force: true }); }
